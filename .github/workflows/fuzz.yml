@@ -31,7 +31,7 @@ env:
 jobs:
   fuzz:
     name: Fuzz
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER_LONG || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 150
     steps:
       - name: Checkout
