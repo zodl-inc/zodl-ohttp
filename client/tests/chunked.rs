@@ -25,8 +25,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use zodl_ohttp_client::{
-    collect_response, encapsulate_chunked_request, ChunkedResponseDecoder, ChunkedResponseOpener,
-    Error, KeyConfig, ResponseEvent,
+    collect_response, encapsulate_chunked_request, encapsulate_chunked_request_with_rng,
+    ChunkedResponseDecoder, ChunkedResponseOpener, Error, KeyConfig, ResponseEvent,
 };
 
 use zodl_ohttp_gateway::{
@@ -607,4 +607,333 @@ async fn a_declared_chunk_length_above_the_cap_is_refused_before_buffering() {
     let mut decoder = ChunkedResponseDecoder::from_opener(&opener);
     assert!(matches!(decoder.push(&wire), Err(Error::BhttpFormat(_))));
     assert!(matches!(opener.open(&wire), Err(Error::BhttpFormat(_))));
+}
+
+// ---- The classic suite's wire format, pinned ------------------------------------------------
+//
+// Fixed inputs, fixed outputs: the key document of a fixed key, a request sealed from a fixed
+// ephemeral seed, and the response sealed under a fixed response nonce. A change of the HPKE
+// dependency, of its key schedule or of our framing that alters a single byte fails here. The
+// sealed bytes are also what clients and gateways of earlier releases send, so the test checks
+// both directions: this gateway opens an earlier client's request, and this client opens an
+// earlier gateway's response. `gateway/src/hpke.rs` pins the same vector on the gateway's own
+// dependency set.
+
+/// Not a clamped X25519 scalar (low bits and top bit set): the key document must not depend on
+/// how the HPKE library stores or serializes a private key.
+const PINNED_PRIVATE_KEY: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+const PINNED_KEY_ID: u8 = 7;
+/// `GET /ohttp-configs` for that key, and its fingerprint.
+const PINNED_KEY_DOCUMENT: &str =
+    "0029070020c306fb0ef2bf8b7f93bad98155fa37daec74db0c4cbeda6c6f1dba9d36558252000400010001";
+const PINNED_FINGERPRINT: &str = "ea77bce22cfc5124";
+/// The 32 bytes the sender's ephemeral key pair is derived from (`ikmE`).
+const PINNED_IKM: [u8; 32] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+];
+const PINNED_REQUEST: &[u8] = b"a pinned request";
+/// `hdr || enc || varint(len) || Seal(request) || varint(0) || Seal("", aad "final")`.
+const PINNED_SEALED_REQUEST: &str =
+    "07002000010001b1f1b840de7a3241b02748cf9b05b74dc8c5e8451298738817bd76aa8ebe8c2b20c4e09c205c53154d4e21b96a91859f91d8a96e30bab336a3e68910b3583692600052cfb69b49f2be5328eacb8caa4f64f7";
+const PINNED_RESPONSE_NONCE: [u8; 16] = [0x5a; 16];
+const PINNED_RESPONSE: &[u8] = b"a pinned response";
+/// `response_nonce || varint(len) || Seal(response) || varint(0) || Seal("", aad "final")`.
+const PINNED_SEALED_RESPONSE: &str =
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a21a76c501c1b84716c86ef1dced64da2804a8b128b665edc79b5b8ae11bbb2b834be00e15aae0b81c012c9c18906b0c24770ff";
+
+/// Yields [`PINNED_IKM`] once, as the one 32-byte read HPKE makes for the ephemeral key, and
+/// panics on any other read: the number of random bytes the sender draws is pinned as well.
+struct PinnedIkm(Option<[u8; 32]>);
+
+impl rand_core::RngCore for PinnedIkm {
+    fn next_u32(&mut self) -> u32 {
+        unimplemented!("the sender reads its ephemeral seed as bytes")
+    }
+    fn next_u64(&mut self) -> u64 {
+        unimplemented!("the sender reads its ephemeral seed as bytes")
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        let ikm = self
+            .0
+            .take()
+            .expect("the sender reads its ephemeral seed once");
+        assert_eq!(dest.len(), ikm.len(), "the ephemeral seed is 32 bytes");
+        dest.copy_from_slice(&ikm);
+    }
+}
+
+impl rand_core::CryptoRng for PinnedIkm {}
+
+#[tokio::test]
+async fn the_classic_suite_is_pinned_byte_for_byte() {
+    let gateway = KeyState::new(&gateway_config(PINNED_KEY_ID, PINNED_PRIVATE_KEY)).unwrap();
+    assert_eq!(hex::encode(gateway.public_config()), PINNED_KEY_DOCUMENT);
+    assert_eq!(gateway.fingerprint(), PINNED_FINGERPRINT);
+
+    let key_config = KeyConfig::select(&gateway.public_config()).unwrap();
+    let mut ikm = PinnedIkm(Some(PINNED_IKM));
+    let (sealed, opener) =
+        encapsulate_chunked_request_with_rng(&key_config, PINNED_REQUEST, &mut ikm).unwrap();
+    assert!(ikm.0.is_none(), "the sender used the ephemeral seed");
+    assert_eq!(hex::encode(&sealed), PINNED_SEALED_REQUEST);
+
+    // The gateway opens the pinned request, the bytes an earlier client sends.
+    let pinned_request = hex::decode(PINNED_SEALED_REQUEST).unwrap();
+    let (opened, response_ctx) = decapsulate_chunked_request(&pinned_request[..], &gateway)
+        .await
+        .unwrap();
+    assert_eq!(opened, PINNED_REQUEST);
+
+    let mut sealer =
+        zodl_ohttp_gateway::chunked_stream::ChunkSealer::new(&response_ctx, &PINNED_RESPONSE_NONCE)
+            .unwrap();
+    let mut response = PINNED_RESPONSE_NONCE.to_vec();
+    response.extend_from_slice(&sealer.seal(PINNED_RESPONSE, false).unwrap());
+    response.extend_from_slice(&sealer.seal(&[], true).unwrap());
+    assert_eq!(hex::encode(&response), PINNED_SEALED_RESPONSE);
+
+    // The client opens the pinned response, the bytes an earlier gateway sends.
+    let pinned_response = hex::decode(PINNED_SEALED_RESPONSE).unwrap();
+    assert_eq!(opener.open(&pinned_response).unwrap(), PINNED_RESPONSE);
+}
+
+/// The 32 bytes `start, start + 1, ..., start + 31`: the ephemeral seed of a pinned request.
+const fn pinned_seed(start: u8) -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        seed[i] = start.wrapping_add(i as u8);
+        i += 1;
+    }
+    seed
+}
+
+/// The gateway of the pinned vectors.
+fn pinned_gateway() -> KeyState {
+    KeyState::new(&gateway_config(PINNED_KEY_ID, PINNED_PRIVATE_KEY)).unwrap()
+}
+
+/// A request in four chunks, three non-final ones and a non-empty final one (sequence numbers 0
+/// to 3), sealed to the pinned key from `pinned_seed(0x20)`. The client seals every request as
+/// one chunk; a sender that splits its request this way must still be understood, with each
+/// chunk's nonce the base nonce XOR its sequence number.
+const PINNED_MULTI_CHUNK_REQUEST: &str = "07002000010001693658254630f73ad8da78fb331bf976cd42f90e0e9c9e83f40c51072a6f741721705b035b2b98e15c532554b5b7982e767e16d53d19ee23c0c0c0125b22f5a5e7282276f14e72bf85f6af4f30db3aa94c042a0c38b562fc4d6c073f89f0dd95c90ddfa6c321b064142dc7374d8780162d0ea395278e2c5c1057fa5e07faae1441ad6369bc2b8a00482927e82fedc1d432792f4ffb43b196d0f695f662d8aaa0189e010412c72a0b721f7a";
+const PINNED_MULTI_CHUNK_REQUEST_CHUNKS: [&[u8]; 4] = [
+    b"the first chunk, ",
+    b"the second chunk, ",
+    b"the third chunk, ",
+    b"and the final chunk",
+];
+const PINNED_MULTI_CHUNK_RESPONSE_NONCE: [u8; 16] = [0x3c; 16];
+const PINNED_MULTI_CHUNK_RESPONSE_CHUNKS: [&[u8]; 4] = [
+    b"the first response chunk, ",
+    b"the second response chunk, ",
+    b"the third response chunk, ",
+    b"and the final response chunk",
+];
+/// The response to it in four chunks, three non-final ones and a non-empty final one.
+const PINNED_MULTI_CHUNK_RESPONSE: &str = "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c2a1c4b0c88a4c7ae8062d368bdcb498833cb91641ace3d9b52044ec9c3305204b386f11da668bc3445b1712ba05a754629f618514a85dc6255d7ae5c03927f88bf17cee9f60fa1a962b981e8baea6efd63d3f9e3c395532ac18ef61e0db6aebfb455aa7ca630ecd6cde33a8c6f89486bce034ef77c704fdc19380d754ec8e1f23f1b00fc17075b1148ac89999730c2cc2df259967292f0afbf08ff69ca7eba873e515bc4b124d8b78f42a7d91ca90d";
+
+#[tokio::test]
+async fn a_multi_chunk_exchange_is_pinned_byte_for_byte() {
+    let gateway = pinned_gateway();
+    let pinned_request = hex::decode(PINNED_MULTI_CHUNK_REQUEST).unwrap();
+    let (opened, response_ctx) = decapsulate_chunked_request(&pinned_request[..], &gateway)
+        .await
+        .unwrap();
+    assert_eq!(opened, PINNED_MULTI_CHUNK_REQUEST_CHUNKS.concat());
+
+    let mut sealer = zodl_ohttp_gateway::chunked_stream::ChunkSealer::new(
+        &response_ctx,
+        &PINNED_MULTI_CHUNK_RESPONSE_NONCE,
+    )
+    .unwrap();
+    let mut response = PINNED_MULTI_CHUNK_RESPONSE_NONCE.to_vec();
+    let (last, rest) = PINNED_MULTI_CHUNK_RESPONSE_CHUNKS.split_last().unwrap();
+    for chunk in rest {
+        response.extend_from_slice(&sealer.seal(chunk, false).unwrap());
+    }
+    response.extend_from_slice(&sealer.seal(last, true).unwrap());
+    assert_eq!(hex::encode(&response), PINNED_MULTI_CHUNK_RESPONSE);
+
+    // The client opens it, whole and as it streams. Its opener comes from its own sealing of a
+    // request under the same seed, which must reproduce the pinned request's `enc`.
+    let key_config = KeyConfig::select(&gateway.public_config()).unwrap();
+    let mut seed = PinnedIkm(Some(pinned_seed(0x20)));
+    let (sealed, opener) =
+        encapsulate_chunked_request_with_rng(&key_config, b"x", &mut seed).unwrap();
+    assert_eq!(sealed[..39], pinned_request[..39], "hdr || enc");
+    let pinned_response = hex::decode(PINNED_MULTI_CHUNK_RESPONSE).unwrap();
+    assert_eq!(
+        opener.open(&pinned_response).unwrap(),
+        PINNED_MULTI_CHUNK_RESPONSE_CHUNKS.concat()
+    );
+}
+
+/// An empty request is the final chunk alone, sealed from `pinned_seed(0x40)`.
+const PINNED_EMPTY_REQUEST: &str = "07002000010001b259f6ee92dcba0111850b13b3f6dccc827726f9b08235ab62922b6b3f3f2a1900a954c273e0ced3ece2be2a727c3a20c5";
+const PINNED_EMPTY_RESPONSE_NONCE: [u8; 16] = [0x6d; 16];
+/// An empty response, the final chunk alone.
+const PINNED_EMPTY_RESPONSE: &str =
+    "6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d00c9ee052d297dcafc39a23204263b714f";
+
+#[tokio::test]
+async fn an_empty_exchange_is_pinned_byte_for_byte() {
+    let gateway = pinned_gateway();
+    let key_config = KeyConfig::select(&gateway.public_config()).unwrap();
+    let mut seed = PinnedIkm(Some(pinned_seed(0x40)));
+    let (sealed, opener) =
+        encapsulate_chunked_request_with_rng(&key_config, b"", &mut seed).unwrap();
+    assert!(seed.0.is_none(), "the sender used the ephemeral seed");
+    assert_eq!(hex::encode(&sealed), PINNED_EMPTY_REQUEST);
+
+    let pinned_request = hex::decode(PINNED_EMPTY_REQUEST).unwrap();
+    let (opened, response_ctx) = decapsulate_chunked_request(&pinned_request[..], &gateway)
+        .await
+        .unwrap();
+    assert!(opened.is_empty());
+
+    let mut sealer = zodl_ohttp_gateway::chunked_stream::ChunkSealer::new(
+        &response_ctx,
+        &PINNED_EMPTY_RESPONSE_NONCE,
+    )
+    .unwrap();
+    let mut response = PINNED_EMPTY_RESPONSE_NONCE.to_vec();
+    response.extend_from_slice(&sealer.seal(&[], true).unwrap());
+    assert_eq!(hex::encode(&response), PINNED_EMPTY_RESPONSE);
+
+    let pinned_response = hex::decode(PINNED_EMPTY_RESPONSE).unwrap();
+    assert!(opener.open(&pinned_response).unwrap().is_empty());
+}
+
+/// A Binary HTTP request padded to its size class (4096 bytes: the request is not a
+/// `SendTransaction`), and SHA-256 of it.
+const PINNED_PADDED_MESSAGE_LEN: usize = 4096;
+const PINNED_PADDED_MESSAGE_SHA256: &str =
+    "fa089b540491d55642d9e4043bd6e9df91e6c14c126f2f859577df0fe6d85f64";
+/// The padded message sealed from `pinned_seed(0x60)`: its length and SHA-256 (the 4170 bytes
+/// are compared whole through the digest).
+const PINNED_PADDED_REQUEST_LEN: usize = 4170;
+const PINNED_PADDED_REQUEST_SHA256: &str =
+    "8b245f7cfd5d2c1576a87e68fefc0d596694c9eed3a04ba2c64a66197b512dae";
+const PINNED_PADDED_RESPONSE_NONCE: [u8; 16] = [0x99; 16];
+const PINNED_PADDED_RESPONSE: &[u8] = b"a response to a padded request";
+const PINNED_PADDED_SEALED_RESPONSE: &str = "99999999999999999999999999999999008496f9408c48f68ced0aaa6828048d7708321af28555ae3ae57000ab79b1ff5ffbe5ac7e2831d1a203bfca120d1a";
+
+#[tokio::test]
+async fn a_padded_request_is_pinned_byte_for_byte() {
+    use sha2::Digest;
+
+    let request = zodl_ohttp_client::BhttpRequest::new(
+        "POST",
+        "backend.example",
+        "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo",
+    );
+    let message = zodl_ohttp_client::encode_bhttp_request(
+        &request,
+        &zodl_ohttp_client::EncodeOptions::LOWERCASE,
+    )
+    .unwrap();
+    assert_eq!(message.len(), PINNED_PADDED_MESSAGE_LEN);
+    assert_eq!(
+        hex::encode(sha2::Sha256::digest(&message)),
+        PINNED_PADDED_MESSAGE_SHA256
+    );
+
+    let gateway = pinned_gateway();
+    let key_config = KeyConfig::select(&gateway.public_config()).unwrap();
+    let mut seed = PinnedIkm(Some(pinned_seed(0x60)));
+    let (sealed, opener) =
+        encapsulate_chunked_request_with_rng(&key_config, &message, &mut seed).unwrap();
+    assert!(seed.0.is_none(), "the sender used the ephemeral seed");
+    assert_eq!(sealed.len(), PINNED_PADDED_REQUEST_LEN);
+    assert_eq!(
+        hex::encode(sha2::Sha256::digest(&sealed)),
+        PINNED_PADDED_REQUEST_SHA256
+    );
+
+    let (opened, response_ctx) = decapsulate_chunked_request(&sealed[..], &gateway)
+        .await
+        .unwrap();
+    assert_eq!(opened, message);
+
+    let mut sealer = zodl_ohttp_gateway::chunked_stream::ChunkSealer::new(
+        &response_ctx,
+        &PINNED_PADDED_RESPONSE_NONCE,
+    )
+    .unwrap();
+    let mut response = PINNED_PADDED_RESPONSE_NONCE.to_vec();
+    response.extend_from_slice(&sealer.seal(PINNED_PADDED_RESPONSE, true).unwrap());
+    assert_eq!(hex::encode(&response), PINNED_PADDED_SEALED_RESPONSE);
+    let pinned_response = hex::decode(PINNED_PADDED_SEALED_RESPONSE).unwrap();
+    assert_eq!(
+        opener.open(&pinned_response).unwrap(),
+        PINNED_PADDED_RESPONSE
+    );
+}
+
+/// Malformed key documents are refused with the same errors: a document cut short, a public key
+/// of 31 or 33 bytes, a KEM other than X25519 (skipped, so nothing is left, or refused), and a
+/// public key HPKE refuses (the all-zero point, checked at selection or when sealing).
+#[test]
+fn malformed_key_documents_are_refused_with_pinned_errors() {
+    use zodl_ohttp_client::{KeySelection, UnsupportedKem};
+
+    let document = hex::decode(PINNED_KEY_DOCUMENT).unwrap();
+    let refused = |document: &[u8], selection: &KeySelection| match KeyConfig::select_with(
+        document, selection,
+    ) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("accepted {}", hex::encode(document)),
+    };
+    let library = KeySelection::LIBRARY;
+
+    assert_eq!(
+        refused(&document[..document.len() - 1], &library),
+        "key configuration: truncated"
+    );
+
+    let mut short_key = document.clone();
+    short_key.remove(10);
+    short_key[1] = 0x28;
+    assert_eq!(
+        refused(&short_key, &library),
+        "key configuration: malformed"
+    );
+
+    let mut long_key = document.clone();
+    long_key.insert(10, 0xa1);
+    long_key[1] = 0x2a;
+    assert_eq!(refused(&long_key, &library), "key configuration: malformed");
+
+    let mut other_kem = document.clone();
+    other_kem[3..5].copy_from_slice(&0x0010u16.to_be_bytes());
+    assert_eq!(
+        refused(&other_kem, &library),
+        "key configuration: no configuration offers X25519, HKDF-SHA256 and AES-128-GCM"
+    );
+    let reject = KeySelection {
+        unsupported_kem: UnsupportedKem::Reject,
+        ..KeySelection::LIBRARY
+    };
+    assert_eq!(
+        refused(&other_kem, &reject),
+        "key configuration: unsupported KEM 0x0010"
+    );
+
+    let mut zero_key = document.clone();
+    zero_key[5..37].fill(0);
+    assert_eq!(
+        refused(&zero_key, &library),
+        "key configuration: the gateway's key is not a usable X25519 key"
+    );
+    // Without the check at selection, sealing to it fails, after the one 32-byte read.
+    let key_config = KeyConfig::select_with(&zero_key, &KeySelection::IOS).unwrap();
+    let mut seed = PinnedIkm(Some(pinned_seed(0x80)));
+    let Err(e) = encapsulate_chunked_request_with_rng(&key_config, b"x", &mut seed) else {
+        panic!("sealed to the all-zero key");
+    };
+    assert_eq!(e.to_string(), "sealing failed: Encapsulation failed");
+    assert!(seed.0.is_none());
 }
