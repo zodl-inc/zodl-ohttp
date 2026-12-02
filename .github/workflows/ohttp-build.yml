@@ -60,6 +60,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # The compiler pinned by rust-toolchain.toml (with rustfmt and clippy). Recent rustup
+      # versions do not install it on first use.
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+
       # Signing, verification and the release path (which runs only on a tag push), against a
       # fake registry with stub tools and throwaway signing keys: no network, no secrets.
       - name: Test verify-image
@@ -132,6 +139,9 @@ jobs:
           unpacked="$RUNNER_TEMP/client-package"
           mkdir -p "$unpacked"
           tar -xzf target/package/zodl-ohttp-client-*.crate -C "$unpacked"
+          # Outside the repository rust-toolchain.toml does not apply: keep the same compiler.
+          RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d' ' -f1)
+          export RUSTUP_TOOLCHAIN
           cd "$unpacked"/zodl-ohttp-client-*/
           # The lock file cargo package wrote for the crate (dev-dependency on the gateway
           # stripped): the published crate's tests run on exactly the versions it resolved.

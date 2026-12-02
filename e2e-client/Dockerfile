@@ -1,7 +1,7 @@
 # ohttp-e2e image: the e2e client for manual checks, or for a periodic scripted loop that runs one
 # real exchange through each relay. Build context: repository root (the client crate is a path
 # dependency). Python stays in the runtime image so that such a loop can be scripted.
-FROM rust:1-slim@sha256:f47a8de237dcbb0b0ce1099901e60a89728e3d51f24e664b40e947171538ade7 AS builder
+FROM rust:1.100.1-slim@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS builder
 WORKDIR /build
 COPY client ./client
 COPY e2e-client ./e2e-client
