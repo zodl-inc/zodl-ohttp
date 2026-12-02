@@ -94,7 +94,7 @@ nightly.
 
 ### Prerequisites
 
-- Rust 1.88+ (the client crate's `rust-version`)
+- Rust 1.89+ (the client crate's `rust-version`)
 - Docker 27+ (images)
 
 ### Local Development

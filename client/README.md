@@ -31,7 +31,7 @@ Wallet → Relay (independent operator) → OHTTP Gateway → lightwalletd / all
   `cargo build --no-default-features` builds it without reqwest or tokio.
 
 HPKE suite: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM. Minimum supported Rust version:
-1.88.
+1.89.
 
 ## Usage
 

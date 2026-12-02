@@ -84,6 +84,18 @@ jobs:
           OHTTP_FAILOVER_REDIS: "1"
         run: cargo test --locked
 
+      # The gateway only opens requests: hpke's own random source (its `getrandom` feature) is
+      # for the tests, enabled by a dev-dependency, and must not reach the release build.
+      - name: Gateway release build without hpke's random source
+        working-directory: gateway
+        run: |
+          features=$(cargo tree --locked -e features,no-dev -i hpke)
+          printf '%s\n' "$features"
+          if printf '%s\n' "$features" | grep -q getrandom; then
+            echo "::error title=hpke::the gateway's release build enables hpke's getrandom feature"
+            exit 1
+          fi
+
       - name: Integrations (fmt, clippy, tests)
         working-directory: integrations
         run: |

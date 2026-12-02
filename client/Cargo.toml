@@ -3,8 +3,8 @@ name = "zodl-ohttp-client"
 version = "2.6.0"
 license = "AGPL-3.0-only"
 edition = "2021"
-# reqwest's dependency tree (url, idna, icu) needs 1.88.
-rust-version = "1.88"
+# hpke 0.15's AES (aes 0.9.3 and later) needs 1.89.
+rust-version = "1.89"
 description = "Oblivious HTTP (RFC 9458) client for the ZODL gateway"
 repository = "https://github.com/zodl-inc/zodl-ohttp"
 documentation = "https://docs.rs/zodl-ohttp-client"
@@ -26,13 +26,13 @@ name = "zodl_ohttp_client"
 
 [dependencies]
 # The gateway's suite, on the gateway's releases: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256,
-# AES-128-GCM. Held at hpke 0.13 / sha2 0.10: wallets link this next to librustzcash, whose
-# RustCrypto pre-release pins do not resolve with hpke 0.14 / sha2 0.11.
-hpke = { version = "0.13", default-features = false, features = ["alloc", "x25519"] }
+# AES-128-GCM (`aes`). No random source of its own: the crate passes its RNG to every call.
+# The wallet dependency graphs (Android SDK, Swift SDK, slipstream) resolve with hpke 0.15.
+hpke = { version = "0.15", default-features = false, features = ["alloc", "x25519", "aes"] }
 aes-gcm = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"
-# The RNG hpke 0.13 takes.
+# The RNG of the crate's API (`encapsulate_chunked_request_with_rng`) and its own draws.
 rand_core = { version = "0.9", features = ["os_rng"] }
 zeroize = "1.7"
 # The signed key-configuration envelope (/ohttp-configs/signed).

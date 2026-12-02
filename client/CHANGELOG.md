@@ -2,6 +2,16 @@
 
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+### Changed
+
+- hpke 0.15 (was 0.13), with no change on the wire: the same suite, key schedule, chunked framing,
+  padding and response keys. hpke 0.15 clamps an X25519 private key when it parses it; the public
+  key and the shared secret are the same. The public API is unchanged
+  (`encapsulate_chunked_request_with_rng` keeps its rand_core 0.9 bounds).
+- Minimum supported Rust version 1.89 (was 1.88), for the AES crate hpke 0.15 brings.
+
 ## 2.6.0
 
 No breaking change (a minor release: new public items, and two behaviour changes below).

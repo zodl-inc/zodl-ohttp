@@ -24,7 +24,7 @@ use hkdf::Hkdf;
 use hpke::aead::AesGcm128;
 use hpke::kdf::HkdfSha256;
 use hpke::kem::X25519HkdfSha256;
-use hpke::rand_core::{CryptoRng, RngCore};
+use hpke::rand_core::{TryCryptoRng, TryRng};
 use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
 use sha2::Sha256;
 use zodl_ohttp_client::{
@@ -45,21 +45,23 @@ fn hex(s: &str) -> Vec<u8> {
 /// An RNG that yields `bytes` and then fails: what hpke's `gen_keypair` reads as `ikmE`.
 struct Fixed(Vec<u8>);
 
-impl RngCore for Fixed {
-    fn next_u32(&mut self) -> u32 {
+impl TryRng for Fixed {
+    type Error = std::convert::Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
         unimplemented!("hpke reads bytes")
     }
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
         unimplemented!("hpke reads bytes")
     }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
         assert!(dest.len() <= self.0.len(), "the fixed RNG ran dry");
         let rest = self.0.split_off(dest.len());
         dest.copy_from_slice(&self.0);
         self.0 = rest;
+        Ok(())
     }
 }
-impl CryptoRng for Fixed {}
+impl TryCryptoRng for Fixed {}
 
 /// RFC 9180 Appendix A.1.1: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM, base mode.
 /// The dependency that does the HPKE under `encapsulate_chunked_request` reproduces the
@@ -74,7 +76,7 @@ fn rfc_9180_a_1_1_known_answers() {
     let pt = hex("4265617574792069732074727574682c20747275746820626561757479");
 
     let pk_r = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(&pk_rm).unwrap();
-    let (enc, mut sender) = hpke::setup_sender::<AesGcm128, HkdfSha256, X25519HkdfSha256, _>(
+    let (enc, mut sender) = hpke::setup_sender_with_rng::<AesGcm128, HkdfSha256, X25519HkdfSha256>(
         &OpModeS::Base,
         &pk_r,
         &info,
