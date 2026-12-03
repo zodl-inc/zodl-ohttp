@@ -60,12 +60,15 @@ jobs:
         with:
           persist-credentials: false
 
-      # The compiler pinned by rust-toolchain.toml (with rustfmt and clippy). Recent rustup
-      # versions do not install it on first use.
+      # The compiler pinned by rust-toolchain.toml (with rustfmt and clippy), installed explicitly:
+      # rustup 1.28.0 stopped installing a missing toolchain on first use (1.28.1 restored it),
+      # so a runner image must not be relied on to have it, or to do the install itself. The
+      # check fails the job if anything else (an override, a runner default) selects the compiler.
       - name: Install the pinned Rust toolchain
         run: |
           rustup toolchain install
           rustc --version
+          rustc --version | grep -q '^rustc 1\.100\.1 '
 
       # Signing, verification and the release path (which runs only on a tag push), against a
       # fake registry with stub tools and throwaway signing keys: no network, no secrets.
@@ -140,9 +143,13 @@ jobs:
           mkdir -p "$unpacked"
           tar -xzf target/package/zodl-ohttp-client-*.crate -C "$unpacked"
           # Outside the repository rust-toolchain.toml does not apply: keep the same compiler.
+          set -o pipefail
           RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d' ' -f1)
           export RUSTUP_TOOLCHAIN
+          test -n "$RUSTUP_TOOLCHAIN"
           cd "$unpacked"/zodl-ohttp-client-*/
+          rustc --version
+          rustc --version | grep -q '^rustc 1\.100\.1 '
           # The lock file cargo package wrote for the crate (dev-dependency on the gateway
           # stripped): the published crate's tests run on exactly the versions it resolved.
           cargo test --locked
@@ -153,6 +160,44 @@ jobs:
         run: |
           cargo build --locked
           cargo test --locked
+
+  # The client crate's declared MSRV (rust-version in client/Cargo.toml), on the crate as it is
+  # published: packaged, unpacked and built with the lock file cargo package wrote. The compiler
+  # is chosen with `cargo +1.89`, which beats rust-toolchain.toml and RUSTUP_TOOLCHAIN. This
+  # is the only job (with fuzz, which pins its own nightly) that does not use 1.100.1.
+  msrv:
+    name: Client MSRV (1.89)
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      # The pinned compiler packages the crate; 1.89 checks it.
+      - name: Install the pinned Rust toolchain and 1.89
+        run: |
+          rustup toolchain install
+          rustup toolchain install 1.89 --profile minimal
+          rustc --version | grep -q '^rustc 1\.100\.1 '
+          rustc +1.89 --version
+          rustc +1.89 --version | grep -q '^rustc 1\.89\.'
+
+      - name: Client (packaged crate on 1.89)
+        working-directory: client
+        run: |
+          set -o pipefail
+          cargo package --locked --no-verify
+          unpacked="$RUNNER_TEMP/client-msrv"
+          mkdir -p "$unpacked"
+          tar -xzf target/package/zodl-ohttp-client-*.crate -C "$unpacked"
+          cd "$unpacked"/zodl-ohttp-client-*/
+          rustc +1.89 --version | grep -q '^rustc 1\.89\.'
+          cargo +1.89 check --locked --all-features
+          cargo +1.89 check --locked --no-default-features
+          cargo +1.89 test --locked
+          cargo +1.89 test --locked --no-default-features
 
   # One build per image and platform, each on a runner of its own architecture (no emulation: Rust
   # builds under QEMU are many times slower). A push build pushes every platform image by digest
@@ -228,8 +273,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           # Pull requests build without pushing (no output).
           outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0}/{1},push-by-digest=true,name-canonical=true,push=true', env.ECR_REGISTRY, matrix.image.name) || '' }}
-          cache-from: type=gha,scope=${{ matrix.image.short }}-${{ matrix.arch.suffix }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image.short }}-${{ matrix.arch.suffix }}
+          cache-from: type=gha,scope=${{ matrix.image.short }}-${{ matrix.arch.suffix }}-${{ hashFiles('rust-toolchain.toml') }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.short }}-${{ matrix.arch.suffix }}-${{ hashFiles('rust-toolchain.toml') }}
 
       - name: Export digest
         if: github.event_name != 'pull_request'

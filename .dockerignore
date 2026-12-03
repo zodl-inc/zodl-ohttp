@@ -4,3 +4,5 @@
 fuzz/corpus
 fuzz/artifacts
 gateway/local
+# The image builds use the compiler of the pinned base image, never the repository's pin file.
+rust-toolchain.toml
