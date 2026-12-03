@@ -23,8 +23,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # cargo-fuzz needs nightly (-Zsanitizer); this job only.
+  # cargo-fuzz needs nightly (-Zsanitizer); this job only. RUSTUP_TOOLCHAIN beats the
+  # repository's rust-toolchain.toml (1.100.1) for every cargo call of the job, and every cargo
+  # command also names the toolchain (`cargo +"$FUZZ_TOOLCHAIN"`).
   FUZZ_TOOLCHAIN: nightly-2026-10-01
+  RUSTUP_TOOLCHAIN: nightly-2026-10-01
   CARGO_FUZZ_VERSION: 0.13.2
   CARGO_TERM_COLOR: always
 
@@ -42,6 +45,9 @@ jobs:
       - name: Install the toolchain and cargo-fuzz
         run: |
           rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+          test "$RUSTUP_TOOLCHAIN" = "$FUZZ_TOOLCHAIN"
+          rustc --version
+          rustc --version | grep -q -- '-nightly '
           cargo +"$FUZZ_TOOLCHAIN" install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
 
       - name: Seed corpora

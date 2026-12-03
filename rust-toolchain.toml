@@ -1,0 +1,7 @@
+# The compiler for CI, local builds and the gateway image (gateway/Dockerfile uses the same
+# version). The client crate's MSRV (rust-version in client/Cargo.toml) is separate and unchanged.
+# The fuzz job pins its own nightly.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

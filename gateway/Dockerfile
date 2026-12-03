@@ -1,7 +1,10 @@
 # Multi-stage build for OHTTP Gateway (Rust)
 
 # Build stage
-FROM rust:1-alpine@sha256:7cc1c22d77d9432f7fe012a70e6d3e555af54c2a6832700ed7d553f1769ae89f AS builder
+FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
+
+# The compiler of the pinned image (rust-toolchain.toml names the same version).
+RUN rustc --version | grep -q '^rustc 1\.100\.1 '
 
 # Install build dependencies
 RUN apk add --no-cache musl-dev openssl-dev openssl-libs-static pkgconfig
