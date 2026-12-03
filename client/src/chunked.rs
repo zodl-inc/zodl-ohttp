@@ -122,13 +122,14 @@ pub fn encapsulate_chunked_request_with_rng<R: CryptoRng + RngCore>(
 
     let public_key = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(config.public_key())
         .map_err(seal_error)?;
-    let (enc, mut context) = hpke::setup_sender::<AesGcm128, HkdfSha256, X25519HkdfSha256, _>(
-        &OpModeS::Base,
-        &public_key,
-        &info,
-        rng,
-    )
-    .map_err(seal_error)?;
+    let (enc, mut context) =
+        hpke::setup_sender_with_rng::<AesGcm128, HkdfSha256, X25519HkdfSha256>(
+            &OpModeS::Base,
+            &public_key,
+            &info,
+            &mut HpkeRng(rng),
+        )
+        .map_err(seal_error)?;
 
     // Seal the single chunk (non-final)
     let sealed_chunk = if request.is_empty() {
@@ -170,6 +171,29 @@ pub fn encapsulate_chunked_request_with_rng<R: CryptoRng + RngCore>(
 
     Ok((out, opener))
 }
+
+/// The caller's RNG (the `rand_core` traits of this crate's API) as the RNG `hpke` takes. Every
+/// call is passed through as it is, so a request draws the same bytes from the caller's RNG.
+struct HpkeRng<'a, R>(&'a mut R);
+
+impl<R: RngCore> hpke::rand_core::TryRng for HpkeRng<'_, R> {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.0.next_u32())
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.0.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.fill_bytes(dst);
+        Ok(())
+    }
+}
+
+impl<R: CryptoRng + RngCore> hpke::rand_core::TryCryptoRng for HpkeRng<'_, R> {}
 
 /// Opens chunked OHTTP responses.
 pub struct ChunkedResponseOpener {

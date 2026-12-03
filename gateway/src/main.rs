@@ -3495,7 +3495,6 @@ mod handler_tests {
         Serializable,
     };
     use aes_gcm::aead::{Aead, KeyInit, Payload};
-    use rand_core::TryRngCore;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const SEND_TX: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/SendTransaction";
@@ -3671,12 +3670,10 @@ mod handler_tests {
         info.push(0);
         info.extend_from_slice(&hdr);
         let pk = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(&key_config[5..37]).unwrap();
-        let mut rng = rand_core::OsRng.unwrap_err();
-        let (enc, mut ctx) = ::hpke::setup_sender::<AesGcm128, HkdfSha256, X25519HkdfSha256, _>(
+        let (enc, mut ctx) = ::hpke::setup_sender::<AesGcm128, HkdfSha256, X25519HkdfSha256>(
             &OpModeS::Base,
             &pk,
             &info,
-            &mut rng,
         )
         .unwrap();
         let sealed = ctx.seal(request, b"").unwrap();

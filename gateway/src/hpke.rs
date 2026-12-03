@@ -421,6 +421,210 @@ mod tests {
         assert!(result.is_err(), "a huge declared chunk must be refused");
     }
 
+    /// The classic suite's wire format, pinned on the gateway's own dependency set: the key
+    /// document of a fixed key (not a clamped X25519 scalar, so the document must not depend on
+    /// how the HPKE library stores a private key), a request a client sealed from a fixed
+    /// ephemeral seed, and the response sealed under a fixed response nonce. The same vector as
+    /// `the_classic_suite_is_pinned_byte_for_byte` in `client/tests/chunked.rs`, which also
+    /// produces the request with the client.
+    #[tokio::test]
+    async fn test_the_classic_suite_is_pinned_byte_for_byte() {
+        const PRIVATE_KEY: &str =
+            "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        const KEY_DOCUMENT: &str =
+            "0029070020c306fb0ef2bf8b7f93bad98155fa37daec74db0c4cbeda6c6f1dba9d36558252000400010001";
+        const FINGERPRINT: &str = "ea77bce22cfc5124";
+        const REQUEST: &[u8] = b"a pinned request";
+        const SEALED_REQUEST: &str =
+            "07002000010001b1f1b840de7a3241b02748cf9b05b74dc8c5e8451298738817bd76aa8ebe8c2b20c4e09c205c53154d4e21b96a91859f91d8a96e30bab336a3e68910b3583692600052cfb69b49f2be5328eacb8caa4f64f7";
+        const RESPONSE_NONCE: [u8; 16] = [0x5a; 16];
+        const RESPONSE: &[u8] = b"a pinned response";
+        const SEALED_RESPONSE: &str =
+            "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a21a76c501c1b84716c86ef1dced64da2804a8b128b665edc79b5b8ae11bbb2b834be00e15aae0b81c012c9c18906b0c24770ff";
+
+        let state = KeyState::from_keys(&[(7, PRIVATE_KEY.to_string())], &[]).unwrap();
+        assert_eq!(hex::encode(state.public_config()), KEY_DOCUMENT);
+        assert_eq!(state.fingerprint(), FINGERPRINT);
+
+        let sealed = hex::decode(SEALED_REQUEST).unwrap();
+        let (opened, response_ctx) =
+            crate::ohttp_chunked::decapsulate_chunked_request(std::io::Cursor::new(sealed), &state)
+                .await
+                .unwrap();
+        assert_eq!(opened, REQUEST);
+
+        let mut sealer =
+            crate::chunked_stream::ChunkSealer::new(&response_ctx, &RESPONSE_NONCE).unwrap();
+        let mut response = RESPONSE_NONCE.to_vec();
+        response.extend_from_slice(&sealer.seal(RESPONSE, false).unwrap());
+        response.extend_from_slice(&sealer.seal(&[], true).unwrap());
+        assert_eq!(hex::encode(&response), SEALED_RESPONSE);
+    }
+
+    /// A request in four chunks (three non-final ones and a non-empty final one, sequence
+    /// numbers 0 to 3) and its four-chunk response, pinned on the gateway's own dependency set.
+    /// The same vector as `a_multi_chunk_exchange_is_pinned_byte_for_byte` in
+    /// `client/tests/chunked.rs`.
+    #[tokio::test]
+    async fn test_a_multi_chunk_exchange_is_pinned_byte_for_byte() {
+        const PRIVATE_KEY: &str =
+            "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        const SEALED_REQUEST: &str = "07002000010001693658254630f73ad8da78fb331bf976cd42f90e0e9c9e83f40c51072a6f741721705b035b2b98e15c532554b5b7982e767e16d53d19ee23c0c0c0125b22f5a5e7282276f14e72bf85f6af4f30db3aa94c042a0c38b562fc4d6c073f89f0dd95c90ddfa6c321b064142dc7374d8780162d0ea395278e2c5c1057fa5e07faae1441ad6369bc2b8a00482927e82fedc1d432792f4ffb43b196d0f695f662d8aaa0189e010412c72a0b721f7a";
+        const REQUEST: &[u8] =
+            b"the first chunk, the second chunk, the third chunk, and the final chunk";
+        const RESPONSE_NONCE: [u8; 16] = [0x3c; 16];
+        const RESPONSE_CHUNKS: [&[u8]; 4] = [
+            b"the first response chunk, ",
+            b"the second response chunk, ",
+            b"the third response chunk, ",
+            b"and the final response chunk",
+        ];
+        const SEALED_RESPONSE: &str = "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c2a1c4b0c88a4c7ae8062d368bdcb498833cb91641ace3d9b52044ec9c3305204b386f11da668bc3445b1712ba05a754629f618514a85dc6255d7ae5c03927f88bf17cee9f60fa1a962b981e8baea6efd63d3f9e3c395532ac18ef61e0db6aebfb455aa7ca630ecd6cde33a8c6f89486bce034ef77c704fdc19380d754ec8e1f23f1b00fc17075b1148ac89999730c2cc2df259967292f0afbf08ff69ca7eba873e515bc4b124d8b78f42a7d91ca90d";
+
+        let state = KeyState::from_keys(&[(7, PRIVATE_KEY.to_string())], &[]).unwrap();
+        let sealed = hex::decode(SEALED_REQUEST).unwrap();
+        let (opened, response_ctx) =
+            crate::ohttp_chunked::decapsulate_chunked_request(std::io::Cursor::new(sealed), &state)
+                .await
+                .unwrap();
+        assert_eq!(opened, REQUEST);
+
+        let mut sealer =
+            crate::chunked_stream::ChunkSealer::new(&response_ctx, &RESPONSE_NONCE).unwrap();
+        let mut response = RESPONSE_NONCE.to_vec();
+        let (last, rest) = RESPONSE_CHUNKS.split_last().unwrap();
+        for chunk in rest {
+            response.extend_from_slice(&sealer.seal(chunk, false).unwrap());
+        }
+        response.extend_from_slice(&sealer.seal(last, true).unwrap());
+        assert_eq!(hex::encode(&response), SEALED_RESPONSE);
+    }
+
+    /// An empty request (the final chunk alone) and an empty response, pinned on the gateway's
+    /// own dependency set: the vector of `an_empty_exchange_is_pinned_byte_for_byte` in
+    /// `client/tests/chunked.rs`.
+    #[tokio::test]
+    async fn test_an_empty_exchange_is_pinned_byte_for_byte() {
+        const PRIVATE_KEY: &str =
+            "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        const SEALED_REQUEST: &str = "07002000010001b259f6ee92dcba0111850b13b3f6dccc827726f9b08235ab62922b6b3f3f2a1900a954c273e0ced3ece2be2a727c3a20c5";
+        const RESPONSE_NONCE: [u8; 16] = [0x6d; 16];
+        const SEALED_RESPONSE: &str =
+            "6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d00c9ee052d297dcafc39a23204263b714f";
+
+        let state = KeyState::from_keys(&[(7, PRIVATE_KEY.to_string())], &[]).unwrap();
+        let sealed = hex::decode(SEALED_REQUEST).unwrap();
+        let (opened, response_ctx) =
+            crate::ohttp_chunked::decapsulate_chunked_request(std::io::Cursor::new(sealed), &state)
+                .await
+                .unwrap();
+        assert!(opened.is_empty());
+
+        let mut sealer =
+            crate::chunked_stream::ChunkSealer::new(&response_ctx, &RESPONSE_NONCE).unwrap();
+        let mut response = RESPONSE_NONCE.to_vec();
+        response.extend_from_slice(&sealer.seal(&[], true).unwrap());
+        assert_eq!(hex::encode(&response), SEALED_RESPONSE);
+    }
+
+    /// Private keys: a wrong length or bad hex is refused with the same error, and keys that
+    /// are not clamped X25519 scalars (all zero, all ones) give the same public key, so the
+    /// same key document, whatever the HPKE library does with the private key bytes.
+    #[test]
+    fn test_private_keys_are_parsed_as_pinned() {
+        let refused = |key: String| match KeyState::from_keys(&[(7, key)], &[]) {
+            Err(e) => format!("{e:#}"),
+            Ok(_) => panic!("accepted"),
+        };
+        let expected = "Invalid X25519 private key in HPKE_KEYS for key_id 7 (expected 32 bytes)";
+        assert_eq!(refused("a1".repeat(31)), expected);
+        assert_eq!(refused("a1".repeat(33)), expected);
+        assert_eq!(
+            refused("zz".repeat(32)),
+            "Invalid HPKE_KEYS hex for key_id 7: Invalid character 'z' at position 0"
+        );
+
+        let document = |key: &str| {
+            hex::encode(
+                KeyState::from_keys(&[(7, key.repeat(32))], &[])
+                    .unwrap()
+                    .public_config(),
+            )
+        };
+        assert_eq!(
+            document("00"),
+            "00290700202fe57da347cd62431528daac5fbb290730fff684afc4cfc2ed90995f58cb3b74000400010001"
+        );
+        assert_eq!(
+            document("ff"),
+            "0029070020847c0d2c375234f365e660955187a3735a0f7613d1609d3a6a4d8c53aeaa5a22000400010001"
+        );
+    }
+
+    /// Malformed requests are refused with the same errors: another suite in the header, an
+    /// unknown key id, a header cut short, an encapsulated key HPKE refuses (the all-zero
+    /// point), and a flipped bit in a sealed chunk or in the final chunk's tag.
+    #[tokio::test]
+    async fn test_malformed_requests_are_refused_with_pinned_errors() {
+        const PRIVATE_KEY: &str =
+            "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        // The request of `test_the_classic_suite_is_pinned_byte_for_byte`.
+        const SEALED_REQUEST: &str =
+            "07002000010001b1f1b840de7a3241b02748cf9b05b74dc8c5e8451298738817bd76aa8ebe8c2b20c4e09c205c53154d4e21b96a91859f91d8a96e30bab336a3e68910b3583692600052cfb69b49f2be5328eacb8caa4f64f7";
+
+        let state = KeyState::from_keys(&[(7, PRIVATE_KEY.to_string())], &[]).unwrap();
+        let pinned = hex::decode(SEALED_REQUEST).unwrap();
+        let refused = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut request = pinned.clone();
+            change(&mut request);
+            let state = &state;
+            async move {
+                match crate::ohttp_chunked::decapsulate_chunked_request(
+                    std::io::Cursor::new(request),
+                    state,
+                )
+                .await
+                {
+                    Err(e) => format!("{e:#}"),
+                    Ok(_) => panic!("opened"),
+                }
+            }
+        };
+
+        assert_eq!(
+            refused(&|r| r[2] = 0x10).await,
+            "Unsupported HPKE suite kem=0x0010 kdf=0x0001 aead=0x0001"
+        );
+        assert_eq!(
+            refused(&|r| r[4] = 0x02).await,
+            "Unsupported HPKE suite kem=0x0020 kdf=0x0002 aead=0x0001"
+        );
+        assert_eq!(
+            refused(&|r| r[6] = 0x03).await,
+            "Unsupported HPKE suite kem=0x0020 kdf=0x0001 aead=0x0003"
+        );
+        assert_eq!(
+            refused(&|r| r[0] = 9).await,
+            "Unknown key_id 9 (configured keys: [7], accept-only: [])"
+        );
+        assert_eq!(
+            refused(&|r| r.truncate(20)).await,
+            "Failed to read chunked request header: early eof"
+        );
+        assert_eq!(
+            refused(&|r| r[7..39].fill(0)).await,
+            "HPKE setup_receiver failed: DecapError"
+        );
+        assert_eq!(
+            refused(&|r| r[45] ^= 1).await,
+            "HPKE open failed: OpenError"
+        );
+        assert_eq!(
+            refused(&|r| *r.last_mut().unwrap() ^= 1).await,
+            "HPKE open failed: OpenError"
+        );
+    }
+
     /// Key rotation: an accept-only key opens requests but is not in `/ohttp-configs`, so it can be
     /// accepted before it is advertised and after it stops being advertised.
     #[test]

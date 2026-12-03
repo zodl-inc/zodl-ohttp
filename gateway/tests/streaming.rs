@@ -32,7 +32,6 @@ use hpke::{
     aead::AesGcm128, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, Kem, OpModeS,
     Serializable,
 };
-use rand_core::TryRngCore;
 use sha2::Sha256;
 use std::collections::HashMap;
 use zodl_ohttp_gateway::chunked_stream::{chunk_nonce, encode_response_stream, UpFrame};
@@ -108,14 +107,9 @@ fn seal_chunked_request(key_config: &[u8], request: &[u8]) -> (Vec<u8>, Vec<u8>,
     info.push(0);
     info.extend_from_slice(&hdr);
     let pk = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(pk_bytes).unwrap();
-    let mut rng = rand_core::OsRng.unwrap_err();
-    let (enc, mut ctx) = hpke::setup_sender::<AesGcm128, HkdfSha256, X25519HkdfSha256, _>(
-        &OpModeS::Base,
-        &pk,
-        &info,
-        &mut rng,
-    )
-    .unwrap();
+    let (enc, mut ctx) =
+        hpke::setup_sender::<AesGcm128, HkdfSha256, X25519HkdfSha256>(&OpModeS::Base, &pk, &info)
+            .unwrap();
     let sealed = ctx.seal(request, b"").unwrap();
     let fin = ctx.seal(&[], b"final").unwrap();
     let mut out = hdr;
