@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use zodl_ohttp_gateway::chunked_stream::{chunk_nonce, encode_response_stream, UpFrame};
 use zodl_ohttp_gateway::config::Config;
 use zodl_ohttp_gateway::hpke::{KeyState, ResponseContext, N_K, N_N};
-use zodl_ohttp_gateway::ohttp_chunked::decapsulate_chunked_request;
+use zodl_ohttp_gateway::ohttp_chunked::{open_chunked_request, OpenedRequest};
 
 const TAG: usize = 16;
 
@@ -246,9 +246,11 @@ fn slow_upstream(
 async fn open_request(gateway: &KeyState) -> (ResponseContext, Vec<u8>, [u8; N_K]) {
     let request = b"POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange";
     let (sealed, enc, secret) = seal_chunked_request(&gateway.public_config(), request);
-    let (plaintext, ctx) = decapsulate_chunked_request(&sealed[..], gateway)
-        .await
-        .unwrap();
+    let OpenedRequest {
+        plaintext,
+        response_ctx: ctx,
+        ..
+    } = open_chunked_request(&sealed[..], gateway).unwrap();
     assert_eq!(plaintext, request);
     // The gateway derives the same chunk keys the client will.
     let nonce = [9u8; 16];

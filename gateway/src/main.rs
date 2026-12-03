@@ -35,7 +35,6 @@ use axum::{
 };
 use futures_util::Stream;
 use parking_lot::RwLock;
-use sha2::Digest;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1664,16 +1663,16 @@ async fn ohttp_configs_signed_handler(
     }
 }
 
-/// Decapsulate the Encapsulated Request `body` (`ohttp_chunked`): the plaintext and the context
-/// its answer is sealed under, or the outer answer when it cannot be opened (503 without HPKE
-/// keys, 400 otherwise; neither can be encrypted).
-async fn open_request(
+/// Decapsulate the Encapsulated Request `body` (`ohttp_chunked`): the plaintext, the context
+/// its answer is sealed under and its replay identity, or the outer answer when it cannot be
+/// opened (503 without HPKE keys, 400 otherwise; neither can be encrypted).
+fn open_request(
     state: &AppState,
     body: &bytes::Bytes,
     request_id: Uuid,
     network: &str,
     relay: &str,
-) -> Result<(Vec<u8>, hpke::ResponseContext), axum::response::Response> {
+) -> Result<ohttp_chunked::OpenedRequest, axum::response::Response> {
     let Some(hpke_state) = &state.hpke else {
         warn!(
             request_id = %request_id,
@@ -1685,12 +1684,8 @@ async fn open_request(
         );
         return Err((StatusCode::SERVICE_UNAVAILABLE, "OHTTP mode disabled").into_response());
     };
-    match ohttp_chunked::decapsulate_chunked_request(
-        std::io::Cursor::new(body.to_vec()),
-        hpke_state,
-    )
-    .await
-    {
+    // `body` is bounded by `MAX_ENCAPSULATED_REQUEST_BYTES` (`enforcement::read_body`).
+    match ohttp_chunked::open_chunked_request(body, hpke_state) {
         Ok(v) => Ok(v),
         Err(e) => {
             warn!(
@@ -2198,24 +2193,22 @@ async fn handle_ohttp(
         );
     }
 
-    // A forwarded WRITE is opened first (no side effects): one this gateway cannot open (keys
-    // that differ from the read origin's, e.g. during a rotation) is answered before its nonce
-    // is taken, so the read origin can still decide it itself.
-    let mut opened = None;
-    if let Entry::Forwarded { .. } = &entry {
-        match open_request(&state, &body, request_id, &network, relay_name).await {
-            Ok(v) => opened = Some(v),
-            Err(response) => return response,
-        }
-    }
-
-    // Replay protection: check if this exact request body has been seen before.
-    // Compute sha256(body) and check against Redis replay cache.
-    let body_hash = {
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(&body);
-        hasher.finalize()
+    // Stage 1: Chunked OHTTP decapsulation (failures here cannot be encrypted). The request is
+    // fully decapsulated, every chunk and the final one included, before the replay check: a
+    // request that does not decapsulate is an outer 400 and creates no replay entry, whatever
+    // the state of the security store (with the store down, a request that opens gets the
+    // outer 503 below, or the peer stores decide it under the unavailable fallback). A
+    // forwarded WRITE this gateway cannot open (keys that differ from the read origin's, e.g.
+    // during a rotation) is answered before any replay entry exists, so the read origin can
+    // still decide it itself.
+    let opened = match open_request(&state, &body, request_id, &network, relay_name) {
+        Ok(v) => v,
+        Err(response) => return response,
     };
+
+    // Replay protection: the replay identity of the opened request
+    // (`ohttp_chunked::OpenedRequest::replay_id`) is checked against the security Redis.
+    let replay_id = opened.replay_id;
     // The local store gave no verdict and the unavailable fallback decides at the peer stores
     // once the inner request is classified (GW-REPLAY-INNER below).
     let mut local_unavailable = false;
@@ -2225,7 +2218,7 @@ async fn handle_ohttp(
     // recorded once the inner request is classified.
     let local_started = Instant::now();
     if let Some(ref cache) = state.cache {
-        let checked = cache.check_replay_detailed(&body_hash).await;
+        let checked = cache.check_replay_detailed(&replay_id).await;
         let verdict = checked
             .as_ref()
             .map(|c| c.verdict())
@@ -2319,15 +2312,11 @@ async fn handle_ohttp(
 
     let local_elapsed = local_started.elapsed();
 
-    // Stage 1: Chunked OHTTP decapsulation (failures here cannot be encrypted); a forwarded
-    // WRITE was opened before the replay check.
-    let (plaintext, response_ctx) = match opened.take() {
-        Some(v) => v,
-        None => match open_request(&state, &body, request_id, &network, relay_name).await {
-            Ok(v) => v,
-            Err(response) => return response,
-        },
-    };
+    let ohttp_chunked::OpenedRequest {
+        plaintext,
+        response_ctx,
+        ..
+    } = opened;
 
     // Every answer from here on is sealed under this request's context.
     let responder = ChunkedResponder::new(response_ctx, &state.config, inflight_permit);
@@ -3495,6 +3484,7 @@ mod handler_tests {
         Serializable,
     };
     use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use sha2::Digest;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const SEND_TX: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/SendTransaction";
@@ -3895,8 +3885,21 @@ mod handler_tests {
         cfg.allow_unauthenticated_relay = false;
         cfg.relay_secrets = config::parse_relay_secrets("edge-a=secret-a,edge-b=secret-b").unwrap();
         let state = app_state_with(cfg, read_routes_origin(), None);
+        // A request that opens: the replay check comes after decapsulation.
+        let key_config = state.hpke.as_ref().unwrap().public_config();
+        let (sealed, _, _) = seal(
+            &key_config,
+            &bhttp(
+                "POST",
+                "lwd.example.com",
+                LIGHTD_INFO,
+                "application/grpc",
+                b"",
+            ),
+        );
         let send = |secrets: &[&str], content_type: &str| {
             let state = state.clone();
+            let sealed = sealed.clone();
             let mut headers = axum::http::HeaderMap::new();
             headers.insert("content-type", content_type.parse().unwrap());
             for s in secrets {
@@ -3907,7 +3910,7 @@ mod handler_tests {
                     State(state),
                     axum::extract::ConnectInfo("127.0.0.1:9".parse().unwrap()),
                     headers,
-                    Body::from(vec![0u8; 8]),
+                    Body::from(sealed),
                 )
                 .await
                 .into_response()
@@ -4206,6 +4209,314 @@ mod handler_tests {
 
         assert_eq!(tp_hits.load(Ordering::SeqCst), 0, "nothing forwarded");
         assert_eq!(lwd_hits.load(Ordering::SeqCst), 0, "nothing forwarded");
+    }
+
+    /// Send `bytes` as an Encapsulated Request: the outer status, headers and body.
+    async fn post_outer(
+        state: &Arc<AppState>,
+        bytes: Vec<u8>,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "content-type",
+            ohttp_chunked::CONTENT_TYPE_CHUNKED_REQ.parse().unwrap(),
+        );
+        let response = gateway_handler(
+            State(state.clone()),
+            axum::extract::ConnectInfo("127.0.0.1:9".parse().unwrap()),
+            headers,
+            Body::from(bytes),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 24)
+            .await
+            .unwrap();
+        (status, headers, body.to_vec())
+    }
+
+    /// Requests that do not decapsulate, each built from `sealed` (one chunk, then the final
+    /// one, as `seal` frames it).
+    fn malformed(sealed: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        let at = 7 + hpke::N_ENC;
+        let (len, rest) = read_varint(&sealed[at..]);
+        let prefix = sealed.len() - at - rest.len();
+        let chunk_end = at + prefix + len as usize;
+        assert_eq!(sealed[chunk_end], 0, "the final marker");
+        let mut cases = Vec::new();
+        // Non-shortest encodings are refused.
+        let mut v = sealed[..at].to_vec();
+        v.extend_from_slice(&(len | 0xc000_0000_0000_0000).to_be_bytes());
+        v.extend_from_slice(rest);
+        cases.push(("non-minimal chunk length", v));
+        let mut v = sealed[..chunk_end].to_vec();
+        v.extend_from_slice(&[0x40, 0x00]);
+        v.extend_from_slice(&sealed[chunk_end + 1..]);
+        cases.push(("non-minimal final marker", v));
+        let mut v = sealed[..at].to_vec();
+        v.push(0x40);
+        cases.push(("truncated varint", v));
+        cases.push(("truncated ciphertext", sealed[..chunk_end - 1].to_vec()));
+        cases.push(("missing final chunk", sealed[..chunk_end].to_vec()));
+        let mut v = sealed.to_vec();
+        v.push(0);
+        cases.push(("appended bytes", v));
+        let mut v = sealed.to_vec();
+        v[at + prefix] ^= 1;
+        cases.push(("tampered non-final chunk", v));
+        let mut v = sealed.to_vec();
+        *v.last_mut().unwrap() ^= 1;
+        cases.push(("tampered final chunk", v));
+        for i in 0..7 {
+            let mut v = sealed.to_vec();
+            v[i] ^= 1;
+            cases.push(("tampered hdr byte", v));
+        }
+        let mut v = sealed.to_vec();
+        v[at - 1] ^= 0x80;
+        cases.push(("enc with bit 255 flipped", v));
+        cases.push(("truncated header", sealed[..at - 1].to_vec()));
+        cases.push(("not a request", vec![0u8; 8]));
+        cases
+    }
+
+    /// The replay check runs on the fully decapsulated request: every request that does not
+    /// decapsulate gets the same outer 400 (status, headers and body), creates no replay entry
+    /// and reaches no upstream; the request itself is admitted under the SHA-256 of its bytes,
+    /// the same bytes again are a replay, and another encapsulation of the same inner request
+    /// is a new request.
+    #[tokio::test]
+    async fn the_replay_check_runs_on_the_decapsulated_request() {
+        let up = store_up("redis://127.0.0.1:6379", "the test Redis").await;
+        // Never skipped in CI: there `store_up` fails the test rather than return false.
+        assert!(
+            up || std::env::var_os("CI").is_none(),
+            "the test Redis is required in CI"
+        );
+        if !up {
+            return;
+        }
+        health::init_metrics();
+        // Its own network: the test counts every replay entry of it.
+        let net = format!("testnet-handler-replay-{}", Uuid::new_v4().simple());
+        let (tp, tp_hits) = upstream(true).await;
+        let (lwd, lwd_hits) = upstream(false).await;
+        let config = config(&net, "redis://127.0.0.1:6379/1", &lwd, &tp);
+        let cache = own_store_cache(&config).await;
+        let state = app_state(config, read_routes_origin(), cache);
+        let inner = third_party_write(&Uuid::new_v4().to_string());
+        let key_config = state.hpke.as_ref().unwrap().public_config();
+        let (sealed, enc, secret) = seal(&key_config, &inner);
+        let cases = malformed(&sealed);
+
+        let store = redis::aio::ConnectionManager::new(
+            redis::Client::open("redis://127.0.0.1:6379/1").unwrap(),
+        )
+        .await
+        .unwrap();
+        let replay_entries = || {
+            let mut store = store.clone();
+            let pattern = format!("replay:{net}:*");
+            async move {
+                let mut keys: Vec<String> = redis::cmd("KEYS")
+                    .arg(pattern)
+                    .query_async(&mut store)
+                    .await
+                    .unwrap();
+                keys.sort();
+                keys
+            }
+        };
+
+        let mut first: Option<(axum::http::HeaderMap, Vec<u8>)> = None;
+        let mut refused =
+            |status: StatusCode, headers: axum::http::HeaderMap, body: Vec<u8>, what: &str| {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{what}");
+                match &first {
+                    None => first = Some((headers, body)),
+                    Some((h, b)) => {
+                        assert_eq!(&headers, h, "{what}: the same headers as every other 400");
+                        assert_eq!(&body, b, "{what}: the same body as every other 400");
+                    }
+                }
+            };
+        for (what, bytes) in &cases {
+            let (status, headers, body) = post_outer(&state, bytes.clone()).await;
+            refused(status, headers, body, what);
+        }
+        assert_eq!(
+            replay_entries().await,
+            Vec::<String>::new(),
+            "no replay entry"
+        );
+        assert_eq!(tp_hits.load(Ordering::SeqCst), 0, "no upstream call");
+        assert_eq!(lwd_hits.load(Ordering::SeqCst), 0, "no upstream call");
+
+        let (status, wire) = post_sealed(&state, sealed.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let (inner_status, _, body) = open(&enc, &secret, &wire);
+        assert_eq!(inner_status, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body, b"ok");
+        assert_eq!(tp_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            replay_entries().await,
+            vec![format!(
+                "replay:{net}:{}",
+                hex::encode(sha2::Sha256::digest(&sealed))
+            )],
+            "one replay entry, the SHA-256 of the bytes"
+        );
+
+        let (status, _) = post_sealed(&state, sealed.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "the same bytes again: a replay"
+        );
+        for (what, bytes) in &cases {
+            let (status, headers, body) = post_outer(&state, bytes.clone()).await;
+            refused(status, headers, body, what);
+        }
+        assert_eq!(tp_hits.load(Ordering::SeqCst), 1, "upstream reached once");
+        assert_eq!(replay_entries().await.len(), 1);
+        assert_eq!(
+            counter(
+                "ohttp_requests_total",
+                &[("network", net.as_str()), ("status", "decrypt_error")]
+            ),
+            (2 * cases.len()) as f64,
+            "every malformed request is counted as decrypt_error"
+        );
+
+        let (inner_status, _, body) = post(&state, inner).await;
+        assert_eq!(inner_status, 200, "another encapsulation: a new request");
+        assert_eq!(body, b"ok");
+        assert_eq!(tp_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(replay_entries().await.len(), 2);
+        assert_eq!(lwd_hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// Without the security store: a request that does not decapsulate is the outer 400 in
+    /// either store state; one that decapsulates is the outer 503 (replay protection
+    /// unavailable).
+    #[tokio::test]
+    async fn without_the_security_store_only_requests_that_open_get_503() {
+        health::init_metrics();
+        let (tp, tp_hits) = upstream(true).await;
+        let config = config(
+            "testnet-handler-replay-no-store",
+            "redis://127.0.0.1:1",
+            "127.0.0.1:1",
+            &tp,
+        );
+        let state = app_state_with(config, read_routes_origin(), None);
+        let key_config = state.hpke.as_ref().unwrap().public_config();
+        let (sealed, _, _) = seal(&key_config, &third_party_write("no-store"));
+        let mut bad_request = None;
+        for (what, bytes) in malformed(&sealed) {
+            let (status, headers, body) = post_outer(&state, bytes).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{what}");
+            let seen = bad_request.get_or_insert_with(|| (headers.clone(), body.clone()));
+            assert_eq!(seen, &(headers, body), "{what}: the same 400");
+        }
+        let (status, _, body) = post_outer(&state, sealed).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, b"Replay protection unavailable");
+        assert_eq!(tp_hits.load(Ordering::SeqCst), 0, "no upstream call");
+    }
+
+    /// A TCP link to the test Redis that the test can cut: its connections close and new ones
+    /// are refused.
+    struct Link {
+        url: String,
+        cut: Arc<std::sync::atomic::AtomicBool>,
+        tasks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    }
+
+    impl Link {
+        async fn start(target: &'static str, db: u8) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("redis://{}/{db}", listener.local_addr().unwrap());
+            let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (c, t) = (cut.clone(), tasks.clone());
+            let accept = tokio::spawn(async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    if c.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let conn = tokio::spawn(async move {
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                    t.lock().unwrap().push(conn.abort_handle());
+                }
+            });
+            tasks.lock().unwrap().push(accept.abort_handle());
+            Self { url, cut, tasks }
+        }
+
+        fn cut(&self) {
+            self.cut.store(true, Ordering::SeqCst);
+            for task in self.tasks.lock().unwrap().drain(..) {
+                task.abort();
+            }
+        }
+    }
+
+    /// A configured security store that stops answering (unavailable fallback off): a request
+    /// that does not decapsulate is the same outer 400 in either store state; one that
+    /// decapsulates is the outer 503 and reaches no upstream.
+    #[tokio::test]
+    async fn a_security_store_that_stops_answering_refuses_requests_that_open_with_503() {
+        let up = store_up("redis://127.0.0.1:6379", "the test Redis").await;
+        assert!(
+            up || std::env::var_os("CI").is_none(),
+            "the test Redis is required in CI"
+        );
+        if !up {
+            return;
+        }
+        health::init_metrics();
+        let link = Link::start("127.0.0.1:6379", 1).await;
+        let (tp, tp_hits) = upstream(true).await;
+        let net = format!("testnet-handler-replay-cut-{}", Uuid::new_v4().simple());
+        let mut config = config(&net, &link.url, "127.0.0.1:1", &tp);
+        config.redis_op_timeout_ms = 300;
+        let cache = own_store_cache(&config)
+            .await
+            .with_unavailable_fallback(false);
+        let state = app_state(config, read_routes_origin(), cache);
+
+        // While the store answers, a request is admitted.
+        let (inner_status, _, body) =
+            post(&state, third_party_write(&Uuid::new_v4().to_string())).await;
+        assert_eq!(inner_status, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(tp_hits.load(Ordering::SeqCst), 1);
+
+        link.cut();
+        let key_config = state.hpke.as_ref().unwrap().public_config();
+        let (sealed, _, _) = seal(&key_config, &third_party_write(&Uuid::new_v4().to_string()));
+        let mut bad_request = None;
+        for (what, bytes) in malformed(&sealed) {
+            let (status, headers, body) = post_outer(&state, bytes).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{what}");
+            let seen = bad_request.get_or_insert_with(|| (headers.clone(), body.clone()));
+            assert_eq!(seen, &(headers, body), "{what}: the same 400");
+        }
+        let (status, _, body) = post_outer(&state, sealed).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(body, b"Replay protection unavailable");
+        assert_eq!(tp_hits.load(Ordering::SeqCst), 1, "nothing more upstream");
     }
 
     /// A coinbase alias through the OHTTP handler: answered by its provider (the upstream gets

@@ -142,8 +142,81 @@ pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
+/// A deterministic random source for `hpke` (xorshift64), so that sealed seeds reproduce.
+struct SeedRng(u64);
+
+impl hpke::rand_core::TryRng for SeedRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.try_next_u64()? as u32)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        Ok(self.0)
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        for chunk in dst.chunks_mut(8) {
+            let bytes = self.try_next_u64()?.to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+impl hpke::rand_core::TryCryptoRng for SeedRng {}
+
+/// `chunks` (non-final, each with the shortest length prefix) and `last` (the final chunk)
+/// sealed to the gateway's key as one chunked request, deterministically.
+pub fn seal_chunks(chunks: &[&[u8]], last: &[u8]) -> Vec<u8> {
+    use hpke::{
+        aead::AesGcm128, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, Kem, OpModeS,
+        Serializable,
+    };
+    let config = key_state().public_config();
+    let mut out = vec![config[2], 0x00, 0x20, 0x00, 0x01, 0x00, 0x01];
+    let mut info = b"message/bhttp chunked request".to_vec();
+    info.push(0);
+    info.extend_from_slice(&out);
+    let pk = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(&config[5..37])
+        .expect("the gateway's public key");
+    let (enc, mut ctx) = hpke::setup_sender_with_rng::<AesGcm128, HkdfSha256, X25519HkdfSha256>(
+        &OpModeS::Base,
+        &pk,
+        &info,
+        &mut SeedRng(0x2545_f491_4f6c_dd1d),
+    )
+    .expect("sealing to the gateway's key");
+    out.extend_from_slice(&enc.to_bytes());
+    for chunk in chunks {
+        let sealed = ctx.seal(chunk, b"").expect("sealing a chunk");
+        let len = sealed.len() as u64;
+        match len {
+            0..=0x3f => out.push(len as u8),
+            0x40..=0x3fff => out.extend_from_slice(&(len as u16 | 0x4000).to_be_bytes()),
+            _ => out.extend_from_slice(&(len as u32 | 0x8000_0000).to_be_bytes()),
+        }
+        out.extend_from_slice(&sealed);
+    }
+    out.push(0);
+    out.extend_from_slice(&ctx.seal(last, b"final").expect("sealing the final chunk"));
+    out
+}
+
+/// The gateway's decapsulation of `sealed`; every request it accepts has the SHA-256 of its
+/// bytes as replay identity.
 pub fn decapsulate(sealed: &[u8]) -> anyhow::Result<(Vec<u8>, ResponseContext)> {
-    block_on(zodl_ohttp_gateway::ohttp_chunked::decapsulate_chunked_request(sealed, key_state()))
+    let opened = zodl_ohttp_gateway::ohttp_chunked::open_chunked_request(sealed, key_state())?;
+    assert_eq!(
+        opened.replay_id,
+        <[u8; 32]>::from(sha2::Sha256::digest(sealed)),
+        "the replay identity of an accepted request is the SHA-256 of its bytes"
+    );
+    Ok((opened.plaintext, opened.response_ctx))
 }
 
 /// One fixed exchange: the gateway's response context and the client's opener for it.

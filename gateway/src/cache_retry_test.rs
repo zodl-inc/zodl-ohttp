@@ -83,7 +83,7 @@ mod tests {
         assert_eq!(epoch, 0, "epoch should be 0 when no Redis connection");
 
         // check_replay should now fail closed (return Err when security_conn is None)
-        let is_replay = cache.check_replay(b"test_body_hash").await;
+        let is_replay = cache.check_replay(b"test_replay_id").await;
         assert!(
             is_replay.is_err(),
             "check_replay should error when security_conn is None (fail-closed)"

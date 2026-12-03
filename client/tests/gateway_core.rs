@@ -33,7 +33,7 @@ use zodl_ohttp_gateway::chunked_stream::{
 use zodl_ohttp_gateway::config::Config;
 use zodl_ohttp_gateway::hpke::{KeyState, ResponseContext};
 use zodl_ohttp_gateway::ohttp::{self as gateway, InnerResponse};
-use zodl_ohttp_gateway::ohttp_chunked::decapsulate_chunked_request;
+use zodl_ohttp_gateway::ohttp_chunked::{open_chunked_request, OpenedRequest};
 use zodl_ohttp_gateway::signing::SigningState;
 
 const SIGNING_SEED: &str = "2222222222222222222222222222222222222222222222222222222222222222";
@@ -149,9 +149,11 @@ async fn every_profile_selects_the_gateways_preferred_key_and_round_trips() {
             .body(br#"{"a":1}"#.to_vec());
         let (sealed, opener) = seal(&key, &request, &profile);
 
-        let (plain, context) = decapsulate_chunked_request(&sealed[..], &keys)
-            .await
-            .unwrap();
+        let OpenedRequest {
+            plaintext: plain,
+            response_ctx: context,
+            ..
+        } = open_chunked_request(&sealed[..], &keys).unwrap();
         let inner = gateway::parse_inner_request(&plain).unwrap();
         assert_eq!(inner.method, "POST");
         assert_eq!(inner.authority, "lwd.example");
@@ -230,7 +232,7 @@ async fn an_unknown_key_id_is_a_request_the_gateway_cannot_open() {
         &BhttpRequest::new("GET", "a.example", "/"),
         &ClientProfile::LIBRARY,
     );
-    let Err(error) = decapsulate_chunked_request(&sealed[..], &new).await else {
+    let Err(error) = open_chunked_request(&sealed[..], &new) else {
         panic!("a request sealed to a retired key opened");
     };
     assert!(error.to_string().contains("Unknown key_id"));
@@ -256,9 +258,9 @@ async fn every_client_profile_is_fresh_at_the_gateway() {
             "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock",
         );
         let (sealed, _) = seal(&key, &request, &profile);
-        let (plain, _) = decapsulate_chunked_request(&sealed[..], &keys)
-            .await
-            .unwrap();
+        let OpenedRequest {
+            plaintext: plain, ..
+        } = open_chunked_request(&sealed[..], &keys).unwrap();
         let inner = gateway::parse_inner_request(&plain).unwrap();
         let verdict = freshness::check(
             &inner.headers,

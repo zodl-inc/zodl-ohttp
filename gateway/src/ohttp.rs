@@ -15,7 +15,7 @@
 // Commercial licensing: see COMMERCIAL-LICENSE.md.
 
 // OHTTP (Oblivious HTTP, RFC 9458) inner messages: the Binary HTTP request (RFC 9292) a chunked
-// request carries once `ohttp_chunked::decapsulate_chunked_request` has opened it, and the inner
+// request carries once `ohttp_chunked::open_chunked_request` has opened it, and the inner
 // response `chunked_stream::encode_response_stream` seals.
 
 use anyhow::{anyhow, Result};

@@ -593,7 +593,7 @@ mod tests {
     fn ctx() -> ResponseContext {
         ResponseContext {
             enc: vec![7u8; 32],
-            secret: vec![9u8; N_K],
+            secret: zeroize::Zeroizing::new(vec![9u8; N_K]),
         }
     }
 
