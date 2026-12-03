@@ -163,11 +163,19 @@ configuration that offers the suite.
 
 ## Replay protection and freshness
 
-The gateway stores SHA-256 of every Encapsulated Request in the security Redis
-(`REDIS_SECURITY_URL`, no eviction) for 600 s; the same body again within that time is a replay
-(outer 409). The check fails closed: without the security Redis no request is served (outer
-503). Because a client seals every attempt afresh (new ephemeral key, new ciphertext), a
-legitimate retry never collides with its predecessor.
+The replay check runs after the Encapsulated Request has been fully decapsulated, every chunk and
+the final one included. The gateway then stores the request's replay identity in the security Redis
+(`REDIS_SECURITY_URL`, no eviction) for 600 s; the same request again within that time is a replay
+(outer 409). The replay identity is the SHA-256 of the request (`hdr || enc`, every chunk with its
+length prefix, the final marker and the final chunk). Chunk lengths and final markers must use the
+shortest varint encoding, an acceptance policy of this gateway that is stricter than RFC 9000 §16
+(the first-party client always writes the shortest encoding); any other is an outer 400. A request
+that does not decapsulate is an outer 400 and creates no replay entry. The check fails closed:
+while the security Redis gives no verdict, a request that decapsulates gets the outer 503, unless
+`REPLAY_UNAVAILABLE_FALLBACK` lets the peer stores decide it (see below); a request that does not
+decapsulate gets the outer 400 in either case. Because a client seals every attempt afresh (new
+ephemeral key, new ciphertext), a legitimate retry never collides with its predecessor. Upgrading
+needs no store migration.
 
 Inner requests carry `ohttp-freshness: <unix seconds>`, the client's estimate of the gateway
 clock; every sealed response carries `ohttp-server-time`, from which the client learns its

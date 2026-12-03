@@ -33,7 +33,7 @@ use zodl_ohttp_gateway::{
     chunked_stream::{encode_response_stream, encode_response_stream_padded, UpFrame},
     config::Config,
     hpke::{KeyState, ResponseContext},
-    ohttp_chunked::decapsulate_chunked_request,
+    ohttp_chunked::{open_chunked_request, OpenedRequest},
 };
 
 /// The gateway's configuration with only its HPKE keys set.
@@ -104,10 +104,11 @@ async fn exchange(gateway: &KeyState) -> (ResponseContext, ChunkedResponseOpener
     let request_plaintext = b"GET /test HTTP/1.1\r\nHost: backend.example\r\n\r\n";
     let (sealed_request, opener) =
         encapsulate_chunked_request(&key_config, request_plaintext).unwrap();
-    let (decrypted_request, response_ctx) =
-        decapsulate_chunked_request(&sealed_request[..], gateway)
-            .await
-            .unwrap();
+    let OpenedRequest {
+        plaintext: decrypted_request,
+        response_ctx,
+        ..
+    } = open_chunked_request(&sealed_request[..], gateway).unwrap();
     assert_eq!(decrypted_request, request_plaintext);
     (response_ctx, opener)
 }
@@ -471,9 +472,9 @@ async fn an_empty_request_is_the_final_chunk_alone() {
     // hdr (7) || enc (32) || varint(0) || Seal("", aad "final") (16)
     assert_eq!(sealed.len(), 7 + 32 + 1 + 16);
     assert_eq!(sealed[39], 0);
-    let (opened, _) = decapsulate_chunked_request(&sealed[..], &gateway)
-        .await
-        .unwrap();
+    let OpenedRequest {
+        plaintext: opened, ..
+    } = open_chunked_request(&sealed[..], &gateway).unwrap();
     assert!(opened.is_empty());
 }
 
@@ -680,9 +681,11 @@ async fn the_classic_suite_is_pinned_byte_for_byte() {
 
     // The gateway opens the pinned request, the bytes an earlier client sends.
     let pinned_request = hex::decode(PINNED_SEALED_REQUEST).unwrap();
-    let (opened, response_ctx) = decapsulate_chunked_request(&pinned_request[..], &gateway)
-        .await
-        .unwrap();
+    let OpenedRequest {
+        plaintext: opened,
+        response_ctx,
+        ..
+    } = open_chunked_request(&pinned_request[..], &gateway).unwrap();
     assert_eq!(opened, PINNED_REQUEST);
 
     let mut sealer =
@@ -739,9 +742,11 @@ const PINNED_MULTI_CHUNK_RESPONSE: &str = "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c2a1c4
 async fn a_multi_chunk_exchange_is_pinned_byte_for_byte() {
     let gateway = pinned_gateway();
     let pinned_request = hex::decode(PINNED_MULTI_CHUNK_REQUEST).unwrap();
-    let (opened, response_ctx) = decapsulate_chunked_request(&pinned_request[..], &gateway)
-        .await
-        .unwrap();
+    let OpenedRequest {
+        plaintext: opened,
+        response_ctx,
+        ..
+    } = open_chunked_request(&pinned_request[..], &gateway).unwrap();
     assert_eq!(opened, PINNED_MULTI_CHUNK_REQUEST_CHUNKS.concat());
 
     let mut sealer = zodl_ohttp_gateway::chunked_stream::ChunkSealer::new(
@@ -789,9 +794,11 @@ async fn an_empty_exchange_is_pinned_byte_for_byte() {
     assert_eq!(hex::encode(&sealed), PINNED_EMPTY_REQUEST);
 
     let pinned_request = hex::decode(PINNED_EMPTY_REQUEST).unwrap();
-    let (opened, response_ctx) = decapsulate_chunked_request(&pinned_request[..], &gateway)
-        .await
-        .unwrap();
+    let OpenedRequest {
+        plaintext: opened,
+        response_ctx,
+        ..
+    } = open_chunked_request(&pinned_request[..], &gateway).unwrap();
     assert!(opened.is_empty());
 
     let mut sealer = zodl_ohttp_gateway::chunked_stream::ChunkSealer::new(
@@ -853,9 +860,11 @@ async fn a_padded_request_is_pinned_byte_for_byte() {
         PINNED_PADDED_REQUEST_SHA256
     );
 
-    let (opened, response_ctx) = decapsulate_chunked_request(&sealed[..], &gateway)
-        .await
-        .unwrap();
+    let OpenedRequest {
+        plaintext: opened,
+        response_ctx,
+        ..
+    } = open_chunked_request(&sealed[..], &gateway).unwrap();
     assert_eq!(opened, message);
 
     let mut sealer = zodl_ohttp_gateway::chunked_stream::ChunkSealer::new(

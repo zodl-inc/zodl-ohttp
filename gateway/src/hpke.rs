@@ -99,10 +99,19 @@ fn parse_advertised_keys(keys: &[(u8, String)]) -> Result<Vec<SingleKey>> {
 }
 
 /// Per-request state needed to seal the chunked response (draft-ietf-ohai-chunked-ohttp-08 §6.2).
-#[derive(Debug)]
+/// The exported secret is cleared when the context is dropped.
 pub struct ResponseContext {
     pub(crate) enc: Vec<u8>,
-    pub(crate) secret: Vec<u8>,
+    pub(crate) secret: zeroize::Zeroizing<Vec<u8>>,
+}
+
+/// Never prints the secret.
+impl std::fmt::Debug for ResponseContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseContext")
+            .field("enc", &hex::encode(&self.enc))
+            .finish_non_exhaustive()
+    }
 }
 
 impl KeyState {
@@ -270,7 +279,7 @@ impl KeyState {
         key_id: u8,
         hdr: &[u8],
         enc: &[u8],
-    ) -> Result<(ChunkOpener, Vec<u8>)> {
+    ) -> Result<(ChunkOpener, zeroize::Zeroizing<Vec<u8>>)> {
         let key = self
             .keys
             .iter()
@@ -303,7 +312,7 @@ impl KeyState {
 
         // Export secret for response encryption
         let response_label = b"message/bhttp chunked response";
-        let mut secret = vec![0u8; N_K];
+        let mut secret = zeroize::Zeroizing::new(vec![0u8; N_K]);
         ctx.export(response_label, &mut secret)
             .map_err(|e| anyhow!("HPKE export failed: {:?}", e))?;
 
@@ -415,9 +424,7 @@ mod tests {
         let mut body = vec![doc[2], 0x00, 0x20, 0x00, 0x01, 0x00, 0x01];
         body.extend_from_slice(&doc[5..37]);
         body.extend_from_slice(&[0xff; 8]);
-        let result =
-            crate::ohttp_chunked::decapsulate_chunked_request(std::io::Cursor::new(body), &state)
-                .await;
+        let result = crate::ohttp_chunked::open_chunked_request(&body, &state);
         assert!(result.is_err(), "a huge declared chunk must be refused");
     }
 
@@ -447,10 +454,11 @@ mod tests {
         assert_eq!(state.fingerprint(), FINGERPRINT);
 
         let sealed = hex::decode(SEALED_REQUEST).unwrap();
-        let (opened, response_ctx) =
-            crate::ohttp_chunked::decapsulate_chunked_request(std::io::Cursor::new(sealed), &state)
-                .await
-                .unwrap();
+        let crate::ohttp_chunked::OpenedRequest {
+            plaintext: opened,
+            response_ctx,
+            ..
+        } = crate::ohttp_chunked::open_chunked_request(&sealed, &state).unwrap();
         assert_eq!(opened, REQUEST);
 
         let mut sealer =
@@ -483,10 +491,11 @@ mod tests {
 
         let state = KeyState::from_keys(&[(7, PRIVATE_KEY.to_string())], &[]).unwrap();
         let sealed = hex::decode(SEALED_REQUEST).unwrap();
-        let (opened, response_ctx) =
-            crate::ohttp_chunked::decapsulate_chunked_request(std::io::Cursor::new(sealed), &state)
-                .await
-                .unwrap();
+        let crate::ohttp_chunked::OpenedRequest {
+            plaintext: opened,
+            response_ctx,
+            ..
+        } = crate::ohttp_chunked::open_chunked_request(&sealed, &state).unwrap();
         assert_eq!(opened, REQUEST);
 
         let mut sealer =
@@ -514,10 +523,11 @@ mod tests {
 
         let state = KeyState::from_keys(&[(7, PRIVATE_KEY.to_string())], &[]).unwrap();
         let sealed = hex::decode(SEALED_REQUEST).unwrap();
-        let (opened, response_ctx) =
-            crate::ohttp_chunked::decapsulate_chunked_request(std::io::Cursor::new(sealed), &state)
-                .await
-                .unwrap();
+        let crate::ohttp_chunked::OpenedRequest {
+            plaintext: opened,
+            response_ctx,
+            ..
+        } = crate::ohttp_chunked::open_chunked_request(&sealed, &state).unwrap();
         assert!(opened.is_empty());
 
         let mut sealer =
@@ -579,12 +589,7 @@ mod tests {
             change(&mut request);
             let state = &state;
             async move {
-                match crate::ohttp_chunked::decapsulate_chunked_request(
-                    std::io::Cursor::new(request),
-                    state,
-                )
-                .await
-                {
+                match crate::ohttp_chunked::open_chunked_request(&request, state) {
                     Err(e) => format!("{e:#}"),
                     Ok(_) => panic!("opened"),
                 }
@@ -609,7 +614,7 @@ mod tests {
         );
         assert_eq!(
             refused(&|r| r.truncate(20)).await,
-            "Failed to read chunked request header: early eof"
+            "Failed to read chunked request header: truncated: 39 bytes needed, 20 remain"
         );
         assert_eq!(
             refused(&|r| r[7..39].fill(0)).await,

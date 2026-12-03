@@ -3618,11 +3618,11 @@ impl ResponseCache {
     /// until `replicas` replicas have it. Fail-closed: fewer acknowledgements, an error or a
     /// timeout is an `Err` (outer 503), like an unavailable replay store. No-op when disabled.
     #[cfg(test)]
-    pub async fn confirm_nonce_replicated(&self, body_hash: &[u8]) -> anyhow::Result<()> {
+    pub async fn confirm_nonce_replicated(&self, replay_id: &[u8]) -> anyhow::Result<()> {
         let Some(ww) = self.write_wait.as_ref() else {
             return Ok(());
         };
-        let key = self.nonce_key(body_hash);
+        let key = self.nonce_key(replay_id);
         match self.wait_local(ww, &key).await {
             LocalWait::Acked => Ok(()),
             LocalWait::Short(e) | LocalWait::Unavailable(e) | LocalWait::Failed(e) => Err(e),
@@ -5416,8 +5416,8 @@ impl ResponseCache {
     /// on `REPLAY_ONE_SIDED_WRITE_ROUTES` only (`WritePolicy`). Unit tests only: it drops what
     /// the later admission steps need (`LocalCheck`).
     #[cfg(test)]
-    pub async fn check_replay(&self, body_hash: &[u8]) -> anyhow::Result<bool> {
-        let local = self.check_replay_detailed(body_hash).await?;
+    pub async fn check_replay(&self, replay_id: &[u8]) -> anyhow::Result<bool> {
+        let local = self.check_replay_detailed(replay_id).await?;
         if local.sync_strict {
             anyhow::bail!(
                 "Replay check failed at a peer origin (REPLAY_PEER_FAIL_CLOSED): a peer timed out"
@@ -5437,8 +5437,8 @@ impl ResponseCache {
     /// `LocalReplayCheck::Unavailable` instead of an error when the unavailable fallback can
     /// decide the request at the peer stores (`admit_without_local`, after the inner request
     /// is classified); any other failure is an error (fail-closed).
-    pub async fn check_replay_detailed(&self, body_hash: &[u8]) -> anyhow::Result<LocalCheck> {
-        let key = self.nonce_key(body_hash);
+    pub async fn check_replay_detailed(&self, replay_id: &[u8]) -> anyhow::Result<LocalCheck> {
+        let key = self.nonce_key(replay_id);
 
         let Some(sec) = self.security_conn.as_ref() else {
             anyhow::bail!("Replay protection unavailable: REDIS_SECURITY_URL not configured");
@@ -5603,11 +5603,11 @@ impl ResponseCache {
     #[cfg(test)]
     pub async fn replicate_nonce(
         &self,
-        body_hash: &[u8],
+        replay_id: &[u8],
         class: RouteClass,
         policy: WritePolicy,
     ) -> anyhow::Result<bool> {
-        let local = LocalCheck::assume_new(self.nonce_key(body_hash));
+        let local = LocalCheck::assume_new(self.nonce_key(replay_id));
         Ok(self
             .replicate_nonce_checked(&local, class, policy)
             .await?
@@ -5666,8 +5666,8 @@ impl ResponseCache {
         }
     }
 
-    fn nonce_key(&self, body_hash: &[u8]) -> String {
-        format!("replay:{}:{}", self.network, hex::encode(body_hash))
+    fn nonce_key(&self, replay_id: &[u8]) -> String {
+        format!("replay:{}:{}", self.network, hex::encode(replay_id))
     }
 
     /// A WRITE under `WritePolicy::BOTH_STORES` reached a path that would admit it on one
@@ -10888,12 +10888,12 @@ mod tests {
         // The store never answers: the production-sized timeout keeps the test short.
         cache.redis_timeout = Duration::from_millis(250);
 
-        let body_hash = {
+        let replay_id = {
             let mut h = sha2::Sha256::new();
             h.update(b"test-request-body");
             h.finalize()
         };
-        let result = cache.check_replay(&body_hash).await;
+        let result = cache.check_replay(&replay_id).await;
         assert!(
             result.is_err(),
             "check_replay should return Err when security Redis is unreachable (fail closed)"

@@ -44,7 +44,7 @@ use zodl_ohttp_gateway::chunked_stream::{collected_upstream, encode_response_str
 use zodl_ohttp_gateway::config::Config;
 use zodl_ohttp_gateway::hpke::KeyState;
 use zodl_ohttp_gateway::ohttp::{self as gateway, InnerResponse};
-use zodl_ohttp_gateway::ohttp_chunked::decapsulate_chunked_request;
+use zodl_ohttp_gateway::ohttp_chunked::open_chunked_request;
 use zodl_ohttp_gateway::signing::SigningState;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -206,8 +206,8 @@ async fn relay(
         return response;
     }
     let keys = gw.opens_with.lock().unwrap().clone();
-    let (plain, context) = match decapsulate_chunked_request(&body[..], &keys).await {
-        Ok(opened) => opened,
+    let (plain, context) = match open_chunked_request(&body[..], &keys) {
+        Ok(opened) => (opened.plaintext, opened.response_ctx),
         Err(e) if e.to_string().contains("Unknown key_id") => {
             return StatusCode::UNPROCESSABLE_ENTITY.into_response()
         }

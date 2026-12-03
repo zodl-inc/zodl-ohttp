@@ -1507,6 +1507,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "hex",
+ "hpke",
  "http",
  "libfuzzer-sys",
  "rand_core 0.9.5",

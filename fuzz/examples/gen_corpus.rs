@@ -20,7 +20,8 @@
 use std::path::Path;
 
 use ohttp_fuzz::{
-    key_state, seal_request, seal_response, signed_envelope, ALIASES, GATEWAY_HOST, VECTOR_NOW,
+    key_state, seal_chunks, seal_request, seal_response, signed_envelope, ALIASES, GATEWAY_HOST,
+    VECTOR_NOW,
 };
 use zodl_ohttp_client::{encode_bhttp_request, BhttpRequest, EncodeOptions};
 use zodl_ohttp_gateway::{
@@ -187,6 +188,15 @@ fn main() {
         .map(|r| cat(&[0], &seal_request(r).0))
         .collect();
     sealed.extend(prefixed(&[1], &requests));
+    // Several chunks (1-, 2- and 4-byte length prefixes), the final chunk alone, and a final
+    // chunk that carries data.
+    let multi: [&[u8]; 3] = [&[1; 10], &[2; 100], &[3; 20_000]];
+    let one: [&[u8]; 1] = [&[5; 30]];
+    let seeds: [(&[&[u8]], &[u8]); 4] =
+        [(&multi, &[]), (&[], &[]), (&[], &[4; 40]), (&one, &[6; 70])];
+    for (chunks, last) in seeds {
+        sealed.push(cat(&[0], &seal_chunks(chunks, last)));
+    }
     write(dir, "gateway_chunked_request", &sealed);
 
     let frames = [

@@ -21,6 +21,12 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- Chunk lengths and final markers must use the shortest varint encoding (an acceptance policy of
+  the gateway, stricter than RFC 9000 §16; the first-party client always writes it); any other is
+  an outer 400. The replay check runs after the request has been fully decapsulated; a request
+  that does not decapsulate is an outer 400 whatever the state of the security store. Replay
+  entries use `replay:<network>:<hex>`, where `<hex>` is the request's replay identity, with a
+  600-second TTL; no store migration is needed.
 - `ohttp_send_tx_results_total{network, relay, result}`: every `SendTransaction` by the verdict in
   lightwalletd's `SendResponse` (`accepted`, `duplicate`, `mined`, `expired`, `double_spend`, `fee`,
   `invalid`, `malformed`, `unavailable`, `cancelled`, `other`, `no_answer`). lightwalletd answers
