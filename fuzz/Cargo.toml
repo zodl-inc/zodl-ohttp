@@ -13,7 +13,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 zodl-ohttp-gateway = { path = "../gateway", features = ["fuzzing"] }
 zodl-ohttp-integrations = { path = "../integrations" }
-zodl-ohttp-client = { path = "../client", default-features = false }
+zodl-ohttp-client = { path = "../client", default-features = false, features = ["unstable-anti-rollback"] }
+slh-dsa = { version = "=0.2.0", default-features = false }
 tokio = { version = "1", features = ["rt"] }
 bytes = "1"
 http = "1"
@@ -114,6 +115,13 @@ bench = false
 [[bin]]
 name = "client_key_config"
 path = "fuzz_targets/client_key_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_envelope_v2"
+path = "fuzz_targets/client_envelope_v2.rs"
 test = false
 doc = false
 bench = false

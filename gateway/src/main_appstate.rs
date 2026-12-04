@@ -32,6 +32,7 @@ pub struct AppState {
     pub flights: Arc<crate::singleflight::RpcFlights>,
     pub sources: Arc<crate::lwd::LwdSources>,
     pub signing: Option<crate::signing::SigningState>,
+    pub signing_v2: Option<Arc<crate::signing_v2::EnvelopeV2Signer>>,
     pub global_semaphore: Arc<Semaphore>,
     pub per_backend_semaphores: Arc<RwLock<HashMap<String, Arc<Semaphore>>>>,
     pub lwd_semaphore: Arc<Semaphore>,

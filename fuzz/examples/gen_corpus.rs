@@ -208,6 +208,37 @@ fn main() {
     hybrid.push(cat(&[3], &[0x5a; 64]));
     write(dir, "gateway_hybrid_request", &hybrid);
 
+    // The version 2 envelope: a valid one (and truncated), and a DNS manifest with its parts.
+    {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        let envelope = ohttp_fuzz::envelope_v2();
+        let text = base64::engine::general_purpose::STANDARD.encode(&envelope);
+        let chunks: Vec<&str> = text
+            .as_bytes()
+            .chunks(3_900)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        let n = chunks.len();
+        let mut dns = format!(
+            "v=2;g={};n={n};l={}",
+            hex::encode(Sha256::digest(text.as_bytes())),
+            text.len()
+        );
+        for (i, c) in chunks.iter().enumerate() {
+            dns.push_str(&format!("\n{i}/{n}:{c}"));
+        }
+        write(
+            dir,
+            "client_envelope_v2",
+            &[
+                cat(&[0], &envelope),
+                cat(&[0], &envelope[..envelope.len() / 2]),
+                cat(&[1], dns.as_bytes()),
+            ],
+        );
+    }
+
     let frames = [
         rpc_cache::grpc_block_id(3_000_000, &[0x11; 32]),
         BlockRangeRequest::grpc_body(10, 20, &[]),

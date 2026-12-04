@@ -205,3 +205,70 @@ The gateway's interoperability tests use a second implementation (`hpke-rs` with
 backend, dev-dependencies only). Its lock entries name `bindgen`, `clang-sys` and `crabgrind`, which
 `libcrux-secrets` declares only for `cfg(valgrind_ct_test)`: they are never built, not even for the
 tests, and CI checks that no gateway build (normal, build or dev dependencies) includes them.
+
+## Crates of the version 2 envelope
+
+The crates of the version 2 envelope's SLH-DSA-SHA2-256s signature, in the gateway (which signs)
+and in the client builds with the feature `unstable-anti-rollback` (which verify); without the
+feature the client does not depend on them. `scripts/check-pq-pins.sh --envelope-v2` checks them
+in the lock files of those builds. SLH-DSA-SHA2-256s hashes with the `sha2` 0.11, `hmac` 0.13
+and `digest` 0.11 releases of the table above (SHA-256, SHA-512 and HMAC of FIPS 205 §11.2). Not
+listed: `zerocopy` (the byte views of the hash addresses), `pkcs8`, `const-oid`, `der`, `spki`
+(key encodings never used here).
+
+| Crate | Version | Checksum | What it computes |
+|---|---|---|---|
+| slh-dsa | 0.2.0 | `0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8` | SLH-DSA-SHA2-256s (FIPS 205): the version 2 envelope's second signature |
+| signature | 3.0.0 | `28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5` | the signature traits SLH-DSA implements |
+
+## Crate of the version 2 envelope's signer
+
+The gateway makes the SLH-DSA-SHA2-256s signature with `fips205` (key generation from the stored
+seeds with `keygen_from_seed`, deterministic pure signing with a context) and checks it before
+publishing with `slh-dsa`, the crate the clients verify with. `scripts/check-pq-pins.sh --signer`
+checks it in the gateway's lock files (the client has it as a test dependency only). It hashes
+with `sha2` 0.10.9 of the table above; its `sha3` (SHAKE parameter sets) is not used by
+SLH-DSA-SHA2-256s.
+
+| Crate | Version | Checksum | What it computes |
+|---|---|---|---|
+| fips205 | 0.5.0 | `4a5a5dcc490a93ad15deabf0534af8b2b6e9d20e01e8066f6fcba4da7e316100` | SLH-DSA-SHA2-256s key generation and signing on the gateway |
+
+Review status, as recorded on 2026-12-04: neither crate has been independently audited. `slh-dsa`
+says so in its README. `fips205` claims no audit. Its constant-time claim for key generation and
+signing (no branch, loop bound or memory index on secret data; the same number of hash calls per
+signature) is the crate's own: its README cites source review, counts of hash calls in every
+parameter set and `dudect` measurements, at the source level only. Its private key derives
+`Zeroize` and `ZeroizeOnDrop`. Verification uses public data only, so clients make no
+constant-time demand on `slh-dsa`. The two implementations check each other in the tests: the
+ACVP vectors on both, and the gateway's signatures made again byte for byte with `slh-dsa`.
+
+## SLH-DSA-SHA2-256s (the version 2 envelope)
+
+The version 2 key-configuration envelope is signed with Ed25519 and SLH-DSA-SHA2-256s (FIPS 205,
+Table 2: public key 64 bytes, signature 29,792 bytes): the pure variant (`slh_sign`, Algorithm
+22; not HashSLH-DSA), deterministic (`opt_rand = PK.seed`, §9.2), with the context string
+`zodl-ohttp-envelope-v2`, verified with `slh_verify` (Algorithm 24). The gateway signs with
+`fips205` 0.5.0 and checks with `slh-dsa` 0.2.0; the client verifies with `slh-dsa` (tables
+above). A signing key is stored as
+`SK.seed || SK.prf || PK.seed`, the inputs of `slh_keygen_internal` (Algorithm 18); `PK.root` is
+recomputed at load and must equal the configured public key.
+
+Known answers: `docs/vectors/slh-dsa-sha2-256s-acvp.json` holds the SLH-DSA-SHA2-256s groups of
+NIST's ACVP vectors (`usnistgov/ACVP-Server` at commit
+`c719d09ba78c58c8a2083f0967c23fafb2e088bc`, `gen-val/json-files/*/internalProjection.json`, the
+SHA-256 of each source file recorded in the JSON), extracted by
+`scripts/extract-slh-dsa-acvp.py` (the extract's SHA-256:
+`0b13f16ca037e26d2f028aa2601a55447351c0ded9258eba3f753c4b24063ed0`; source files:
+keyGen `37e3005b8c9592ea602157e46eb7d9cd17d95455b9c5fc0c1a1a4726609c8592`, sigGen
+`88ebee9d9aa95a38cd4ecf6c0bb63668782c3af9a931acbcd6364f86e6693347`, sigVer
+`fc63f0985992bad1e68d24a74b3eec2b82199b4a94b06ba7195b61c44ec092d0`). CI fetches the three files
+at that commit, checks them, extracts again and compares byte for byte
+(`scripts/check-slh-dsa-acvp.sh`); the client's test checks the extract's SHA-256. The extract
+holds every key generation test (10), every deterministic pure
+signature test with a context (7) and two hedged ones, and every pure verification test (14,
+2 valid and 12 invalid: modified message, modified signature parts, wrong lengths). They pass in
+`slh-dsa` and in `fips205` (`client/tests/slh_dsa_acvp.rs`; the gateway's own key generation and
+signing through `fips205` in `src/signing_v2.rs`). `slh-dsa` verifies every envelope the gateway
+issues and signs the same bytes deterministically (`client/tests/envelope_v2.rs`).
+

@@ -38,6 +38,7 @@ pub mod query_value_sources;
 pub mod relay_weights;
 pub mod request_id;
 pub mod signing;
+pub mod signing_v2;
 
 // Re-export AppState for use in other modules
 pub use crate::main_module::AppState;

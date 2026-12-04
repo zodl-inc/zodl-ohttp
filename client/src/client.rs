@@ -72,6 +72,12 @@ pub enum KeyConfigSource {
         /// The gateway's configuration-signing key.
         signer: VerifyingKey,
     },
+    /// The gateway's version 2 envelope, signed with Ed25519 and SLH-DSA-SHA2-256s, checked by
+    /// the network's [`crate::EnvelopeV2Verifier`] (both signatures, then the anti-rollback
+    /// state, persisted before the envelope is used). Only [`Client::with_envelope_v2`] builds
+    /// it (its contents are private). Only with the feature `unstable-anti-rollback`.
+    #[cfg(feature = "unstable-anti-rollback")]
+    SignedV2(EnvelopeV2Source),
 }
 
 impl std::fmt::Debug for KeyConfigSource {
@@ -88,6 +94,12 @@ impl std::fmt::Debug for KeyConfigSource {
                 .field("network", network)
                 .field("signer", &format_args!("<set>"))
                 .finish(),
+            #[cfg(feature = "unstable-anti-rollback")]
+            KeyConfigSource::SignedV2(source) => f
+                .debug_struct("SignedV2")
+                .field("url", &format_args!("<set>"))
+                .field("verifier", &source.verifier)
+                .finish(),
         }
     }
 }
@@ -98,7 +110,28 @@ impl KeyConfigSource {
             #[cfg(feature = "insecure-plain-key-config")]
             KeyConfigSource::Plain { url } => url,
             KeyConfigSource::Signed { url, .. } => url,
+            #[cfg(feature = "unstable-anti-rollback")]
+            KeyConfigSource::SignedV2(source) => &source.url,
         }
+    }
+}
+
+/// The version 2 key source of [`KeyConfigSource::SignedV2`]: the envelope URL and the network's
+/// verifier. Not constructible outside the crate.
+#[cfg(feature = "unstable-anti-rollback")]
+#[derive(Clone)]
+pub struct EnvelopeV2Source {
+    url: String,
+    verifier: std::sync::Arc<crate::EnvelopeV2Verifier>,
+}
+
+/// A version 2 source handed to a constructor: only [`Client::with_envelope_v2`] builds one, from
+/// the client's own envelope URLs and network.
+#[cfg(feature = "unstable-anti-rollback")]
+fn v2_source_refused() -> Error {
+    Error::Setup {
+        what: "key configuration source",
+        rule: "must not be a version 2 source (use Client::with_envelope_v2)",
     }
 }
 
@@ -428,6 +461,104 @@ impl Client {
         self.pq_floor
     }
 
+    /// This client reading the version 2 envelope instead of the version 1 one: from each
+    /// envelope URL with the path segment `v2` added ([`crate::envelope_v2_url`]), checked by an
+    /// [`crate::EnvelopeV2Verifier`] of `keys` and `rollback` (the anti-rollback state of the
+    /// client's network, persisted before an envelope is used). A version 1 envelope, or anything
+    /// else that is no valid version 2 envelope, is then a failed source: the client never falls
+    /// back to version 1. Its floor becomes the higher of its own and the state's compiled one;
+    /// the relay weights block of version 1 envelopes is no longer read (the configured shares
+    /// apply). At most [`crate::ENVELOPE_V2_VERIFICATIONS_PER_WINDOW`] SLH-DSA verifications run
+    /// per [`crate::ENVELOPE_V2_VERIFICATION_WINDOW`] (only envelopes that passed every cheaper
+    /// check count, the anti-rollback verdict included), the bytes of the last accepted envelope
+    /// are not verified again (only their time and the state), and an envelope refused for good
+    /// is not checked again; outcomes that may change (time, storage, budget) are never
+    /// remembered.
+    ///
+    /// The DNS last-resort source goes through [`Client::accept_envelope_v2_from_dns`], which
+    /// shares the verifier. Once a client reads version 2, the version 1 DNS record
+    /// ([`crate::envelope_from_doh_json`]) must not be used for it.
+    ///
+    /// [`Error::Setup`] when the client reads no signed envelope (the unsigned test source, or
+    /// version 2 already), an envelope URL takes no path segment, or `rollback` is the state of
+    /// another network. Only with the feature `unstable-anti-rollback`.
+    #[cfg(feature = "unstable-anti-rollback")]
+    pub fn with_envelope_v2(
+        mut self,
+        keys: crate::EnvelopeV2Keys,
+        rollback: std::sync::Arc<crate::AntiRollback>,
+    ) -> Result<Self, Error> {
+        let (url, network) = match &self.keys {
+            KeyConfigSource::Signed { url, network, .. } => (url.clone(), *network),
+            _ => {
+                return Err(Error::Setup {
+                    what: "key configuration source",
+                    rule: "must be the version 1 signed envelope to move to version 2",
+                })
+            }
+        };
+        let verifier =
+            std::sync::Arc::new(crate::EnvelopeV2Verifier::new(network, keys, rollback)?);
+        self.pq_floor = self.pq_floor.max(verifier.rollback().compiled().pq_floor);
+        let mut others = Vec::with_capacity(self.other_key_urls.len());
+        for other in &self.other_key_urls {
+            others.push(crate::envelope_v2_url(other)?);
+        }
+        self.keys = KeyConfigSource::SignedV2(EnvelopeV2Source {
+            url: crate::envelope_v2_url(&url)?,
+            verifier,
+        });
+        self.other_key_urls = others;
+        self.weights_config = None;
+        let cache = self.config.get_mut().unwrap_or_else(|e| e.into_inner());
+        cache.kept = None;
+        cache.generation += 1;
+        Ok(self)
+    }
+
+    /// The version 2 envelope `envelope` from the DNS last-resort source (assembled by
+    /// [`crate::EnvelopeV2Manifest`]), checked by this client's verifier (the same budget and
+    /// anti-rollback state as its HTTPS fetches) and, when accepted, kept as the configuration to
+    /// seal to. [`Error::Setup`] when the client does not read version 2
+    /// ([`Client::with_envelope_v2`]).
+    #[cfg(feature = "unstable-anti-rollback")]
+    pub fn accept_envelope_v2_from_dns(&self, envelope: &[u8]) -> Result<(), Error> {
+        let KeyConfigSource::SignedV2(source) = &self.keys else {
+            return Err(Error::Setup {
+                what: "key configuration source",
+                rule: "must be the version 2 envelope to take one from DNS",
+            });
+        };
+        let generation = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
+        let fetched = self.fetched_v2(&source.verifier, envelope)?;
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .install(generation, fetched, unix_now());
+        Ok(())
+    }
+
+    /// The configuration of the version 2 envelope `body`, once `verifier` accepted it.
+    #[cfg(feature = "unstable-anti-rollback")]
+    fn fetched_v2(
+        &self,
+        verifier: &crate::EnvelopeV2Verifier,
+        body: &[u8],
+    ) -> Result<Fetched, Error> {
+        let accepted = verifier.accept(body, unix_now())?;
+        Ok(Fetched {
+            config: SuiteKeyConfig::select(
+                accepted.configs(),
+                self.pq_floor.max(accepted.floor()),
+            )?,
+            not_after: Some(accepted.not_after()),
+        })
+    }
+
     /// A client without the checks of [`Client::new`]: `http://` URLs and the unsigned source
     /// are used as given. Only with the feature `insecure-plain-key-config`, for tests against a
     /// gateway on the local machine. A plain-HTTP relay exposes the client's requests to anyone
@@ -465,6 +596,8 @@ impl Client {
             KeyConfigSource::Signed { url, .. } => {
                 check_https_url(url, "key-configuration URL")?;
             }
+            #[cfg(feature = "unstable-anti-rollback")]
+            KeyConfigSource::SignedV2(_) => return Err(v2_source_refused()),
         }
         Self::assemble(relay_url, keys, builder, true)
     }
@@ -475,6 +608,10 @@ impl Client {
         builder: reqwest::ClientBuilder,
         https_only: bool,
     ) -> Result<Self, Error> {
+        #[cfg(feature = "unstable-anti-rollback")]
+        if matches!(keys, KeyConfigSource::SignedV2(_)) {
+            return Err(v2_source_refused());
+        }
         let http = builder
             .redirect(redirect::Policy::none())
             // No retries inside the HTTP stack either (by default it sends a request again
@@ -868,6 +1005,8 @@ impl Client {
             #[cfg(feature = "insecure-plain-key-config")]
             KeyConfigSource::Plain { .. } => OuterHeaders::LIBRARY.key_fetch_plain(None),
             KeyConfigSource::Signed { .. } => OuterHeaders::LIBRARY.key_fetch_signed(None),
+            #[cfg(feature = "unstable-anti-rollback")]
+            KeyConfigSource::SignedV2(_) => OuterHeaders::LIBRARY.key_fetch_envelope_v2(None),
         };
         let mut get = self.http.get(url);
         for (name, value) in headers {
@@ -886,7 +1025,12 @@ impl Client {
                 .get(reqwest::header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
         );
-        let body = read_limited(resp, Limits::LIBRARY.key_config_guard()).await?;
+        let guard = match &self.keys {
+            #[cfg(feature = "unstable-anti-rollback")]
+            KeyConfigSource::SignedV2(_) => SizeGuard::new(Some(crate::MAX_ENVELOPE_V2_BYTES)),
+            _ => Limits::LIBRARY.key_config_guard(),
+        };
+        let body = read_limited(resp, guard).await?;
         match &self.keys {
             #[cfg(feature = "insecure-plain-key-config")]
             KeyConfigSource::Plain { .. } => Ok(Fetched {
@@ -914,6 +1058,8 @@ impl Client {
                     not_after: Some(keys.not_after),
                 })
             }
+            #[cfg(feature = "unstable-anti-rollback")]
+            KeyConfigSource::SignedV2(source) => self.fetched_v2(&source.verifier, &body),
         }
     }
 }
@@ -2509,6 +2655,277 @@ mod tests {
         assert!(matches!(
             config.relay_weights(),
             crate::RelayWeightsStatus::Block(_)
+        ));
+    }
+
+    /// A client of the version 2 envelope against a TLS server serving `v2` on the v2 path and
+    /// a valid version 1 envelope on the version 1 path, which must never be used.
+    #[cfg(feature = "unstable-anti-rollback")]
+    async fn v2_client(
+        v2: Vec<u8>,
+        keys: crate::EnvelopeV2Keys,
+        rollback: std::sync::Arc<crate::AntiRollback>,
+    ) -> (Client, std::sync::Arc<std::sync::Mutex<Vec<String>>>, u16) {
+        let (v1, signer) = signed_envelope();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let (port, _) = tls::serve(
+            true,
+            std::sync::Arc::new(move |path: &str| {
+                log.lock().unwrap().push(path.to_string());
+                Some(match path {
+                    "/ohttp-configs/signed/v2" => tls::response(
+                        "200 OK",
+                        &[("content-type", "application/octet-stream")],
+                        &v2,
+                    ),
+                    "/ohttp-configs/signed" => {
+                        tls::response("200 OK", &[("content-type", "application/json")], &v1)
+                    }
+                    _ => tls::response("503 Service Unavailable", &[], b""),
+                })
+            }),
+        )
+        .await;
+        let base = format!("https://localhost:{port}");
+        let client = Client::checked(
+            format!("{base}/relay"),
+            signed_at(format!("{base}/ohttp-configs/signed"), signer),
+            tls::builder(),
+        )
+        .unwrap()
+        .with_envelope_v2(keys, rollback)
+        .unwrap();
+        (client, seen, port)
+    }
+
+    #[cfg(feature = "unstable-anti-rollback")]
+    fn v2_rollback(network: Network) -> std::sync::Arc<crate::AntiRollback> {
+        std::sync::Arc::new(crate::AntiRollback::new(
+            network,
+            crate::CompiledFloors::new(PqFloor::Pq1, 0),
+            Box::new(crate::rollback::MemoryRollbackStorage::new()),
+        ))
+    }
+
+    #[cfg(feature = "unstable-anti-rollback")]
+    fn v2_envelope(signer: &crate::envelope_v2::tests::TestSigner, kg: u64) -> Vec<u8> {
+        let doc = crate::envelope_v2::tests::hybrid_doc_with(1, 2);
+        signer.sign(&crate::EnvelopeV2Fields {
+            network: "testnet",
+            signing_generation: signer.generation,
+            min_signing_generation: 0,
+            keyset_generation: kg,
+            policy_version: crate::ENVELOPE_V2_POLICY_VERSION,
+            pq_floor: 1,
+            not_before: unix_now() - 300,
+            not_after: unix_now() + 21_300,
+            configs: &doc,
+            weights: &[],
+        })
+    }
+
+    /// The version 2 envelope is fetched from its own path, accepted by the anti-rollback state
+    /// and sealed to under the hybrid suite; the version 1 path is never requested.
+    #[cfg(feature = "unstable-anti-rollback")]
+    #[tokio::test]
+    async fn a_v2_client_reads_only_the_v2_envelope() {
+        let signer = crate::envelope_v2::tests::TestSigner::new(7, 1);
+        let keys = crate::envelope_v2::tests::keys_of(&[&signer]);
+        let rollback = v2_rollback(Network::Testnet);
+        let (client, seen, _) = v2_client(v2_envelope(&signer, 3), keys, rollback.clone()).await;
+        assert_eq!(client.pq_floor(), PqFloor::Pq1);
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        let Err(Error::Refused { status: 503 }) =
+            client.send(&request, Duration::from_secs(20)).await
+        else {
+            panic!("the relay's refusal was not reported");
+        };
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/ohttp-configs/signed/v2".to_string(), "/relay".to_string()]
+        );
+        assert_eq!(rollback.state().unwrap().position(), Some((1, 3)));
+        assert!(!format!("{:?}", client.keys).contains("localhost"));
+    }
+
+    /// A version 1 envelope (or any other answer) on the version 2 path is a failed source,
+    /// and so is an older key set than the state holds: nothing is sent.
+    #[cfg(feature = "unstable-anti-rollback")]
+    #[tokio::test]
+    async fn a_v2_client_never_falls_back() {
+        let signer = crate::envelope_v2::tests::TestSigner::new(7, 1);
+        let keys = crate::envelope_v2::tests::keys_of(&[&signer]);
+        let (v1, _) = signed_envelope();
+        let (client, seen, _) = v2_client(v1, keys.clone(), v2_rollback(Network::Testnet)).await;
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        assert!(matches!(
+            client.send(&request, Duration::from_secs(20)).await,
+            Err(Error::KeyConfig(_))
+        ));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/ohttp-configs/signed/v2".to_string()]
+        );
+        // The state holds key set 5; the relay hands out key set 4.
+        let rollback = v2_rollback(Network::Testnet);
+        crate::EnvelopeV2Verifier::new(Network::Testnet, keys.clone(), rollback.clone())
+            .unwrap()
+            .accept(&v2_envelope(&signer, 5), unix_now())
+            .unwrap();
+        let (client, seen, _) = v2_client(v2_envelope(&signer, 4), keys, rollback).await;
+        assert!(matches!(
+            client.send(&request, Duration::from_secs(20)).await,
+            Err(Error::Rollback(crate::RollbackError::Rollback))
+        ));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/ohttp-configs/signed/v2".to_string()]
+        );
+    }
+
+    #[cfg(feature = "unstable-anti-rollback")]
+    #[tokio::test]
+    async fn a_v2_client_needs_the_state_of_its_network() {
+        let signer = crate::envelope_v2::tests::TestSigner::new(7, 1);
+        let keys = crate::envelope_v2::tests::keys_of(&[&signer]);
+        let (_, v1_signer) = signed_envelope();
+        let client = Client::checked(
+            "https://relay.example/relay".into(),
+            signed_at(
+                "https://relay.example/ohttp-configs/signed".into(),
+                v1_signer,
+            ),
+            tls::builder(),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.with_envelope_v2(keys, v2_rollback(Network::Mainnet)),
+            Err(Error::Setup { .. })
+        ));
+    }
+
+    /// A storage that loads nothing and refuses every write.
+    #[cfg(feature = "unstable-anti-rollback")]
+    struct RefusingStorage;
+
+    #[cfg(feature = "unstable-anti-rollback")]
+    impl crate::RollbackStorage for RefusingStorage {
+        fn load(&self) -> Result<Option<Vec<u8>>, crate::StorageError> {
+            Ok(None)
+        }
+        fn compare_and_swap(
+            &self,
+            _: u64,
+            _: &[u8],
+        ) -> Result<crate::CasOutcome, crate::StorageError> {
+            Err(crate::StorageError("disk full".into()))
+        }
+        fn confirm(&self, _: u64) -> Result<crate::CasOutcome, crate::StorageError> {
+            Err(crate::StorageError("disk full".into()))
+        }
+    }
+
+    /// When the anti-rollback state cannot be written, the envelope is not used: nothing is
+    /// sealed or sent.
+    #[cfg(feature = "unstable-anti-rollback")]
+    #[tokio::test]
+    async fn a_v2_envelope_whose_state_cannot_be_stored_is_not_used() {
+        let signer = crate::envelope_v2::tests::TestSigner::new(7, 1);
+        let keys = crate::envelope_v2::tests::keys_of(&[&signer]);
+        let rollback = std::sync::Arc::new(crate::AntiRollback::new(
+            Network::Testnet,
+            crate::CompiledFloors::new(PqFloor::Pq1, 0),
+            Box::new(RefusingStorage),
+        ));
+        let (client, seen, _) = v2_client(v2_envelope(&signer, 1), keys, rollback).await;
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        assert!(matches!(
+            client.send(&request, Duration::from_secs(20)).await,
+            Err(Error::Rollback(crate::RollbackError::Storage(_)))
+        ));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/ohttp-configs/signed/v2".to_string()]
+        );
+    }
+
+    /// The DNS source shares the verifier: its envelope is accepted into the same state and
+    /// used for the next request (no HTTPS fetch then), and it cannot bypass the state.
+    #[cfg(feature = "unstable-anti-rollback")]
+    #[tokio::test]
+    async fn the_dns_source_shares_the_verifier_and_the_state() {
+        let signer = crate::envelope_v2::tests::TestSigner::new(7, 1);
+        let keys = crate::envelope_v2::tests::keys_of(&[&signer]);
+        let rollback = v2_rollback(Network::Testnet);
+        let (client, seen, _) = v2_client(v2_envelope(&signer, 1), keys, rollback.clone()).await;
+        // A key set HTTPS took, then the same from DNS, then a newer one.
+        crate::EnvelopeV2Verifier::new(
+            Network::Testnet,
+            crate::envelope_v2::tests::keys_of(&[&signer]),
+            rollback.clone(),
+        )
+        .unwrap()
+        .accept(&v2_envelope(&signer, 1), unix_now())
+        .unwrap();
+        client
+            .accept_envelope_v2_from_dns(&v2_envelope(&signer, 1))
+            .unwrap();
+        client
+            .accept_envelope_v2_from_dns(&v2_envelope(&signer, 6))
+            .unwrap();
+        assert_eq!(rollback.state().unwrap().position(), Some((1, 6)));
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        let Err(Error::Refused { status: 503 }) =
+            client.send(&request, Duration::from_secs(20)).await
+        else {
+            panic!("the relay's refusal was not reported");
+        };
+        assert_eq!(*seen.lock().unwrap(), vec!["/relay".to_string()]);
+        // An older key set from DNS is refused by the same state.
+        assert!(matches!(
+            client.accept_envelope_v2_from_dns(&v2_envelope(&signer, 2)),
+            Err(Error::Rollback(crate::RollbackError::Rollback))
+        ));
+        // A version 1 client has no DNS version 2 entry.
+        let (_, v1_signer) = signed_envelope();
+        let v1 = Client::checked(
+            "https://relay.example/relay".into(),
+            signed_at(
+                "https://relay.example/ohttp-configs/signed".into(),
+                v1_signer,
+            ),
+            tls::builder(),
+        )
+        .unwrap();
+        assert!(matches!(
+            v1.accept_envelope_v2_from_dns(&v2_envelope(&signer, 7)),
+            Err(Error::Setup { .. })
+        ));
+        // A version 2 source cannot be handed to a constructor, and a version 2 client cannot
+        // be turned into one again (no way back to a version 1 source either).
+        let source = client.keys.clone();
+        assert!(matches!(
+            Client::checked(
+                "https://relay.example/relay".into(),
+                source.clone(),
+                tls::builder()
+            ),
+            Err(Error::Setup { .. })
+        ));
+        assert!(matches!(
+            Client::assemble(
+                "https://relay.example/relay".into(),
+                source,
+                tls::builder(),
+                false
+            ),
+            Err(Error::Setup { .. })
+        ));
+        let keys = crate::envelope_v2::tests::keys_of(&[&signer]);
+        assert!(matches!(
+            client.with_envelope_v2(keys, rollback),
+            Err(Error::Setup { .. })
         ));
     }
 }

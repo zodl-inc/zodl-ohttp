@@ -17,7 +17,8 @@
 #
 # Negative fixtures for check-pq-pins.sh: the repository's own lock file passes, and each
 # changed copy of it fails: a second release on a pinned line, a wrong checksum, another release
-# of a line the table pins (sha2 0.10.8 beside 0.11.3), a pinned crate missing.
+# of a line the table pins (sha2 0.10.8 beside 0.11.3), a pinned crate missing; the version 2
+# envelope's table is checked only with --envelope-v2.
 #
 #   check-pq-pins-test.sh
 set -euo pipefail
@@ -28,9 +29,9 @@ lock="$root/gateway/Cargo.lock"
 dir="$(mktemp -d)"
 trap 'rm -rf "$dir"' EXIT
 
-expect() { # <pass|fail> <name> <lock file>
+expect() { # <pass|fail> <name> <lock file> [option]
   local want=$1 name=$2 file=$3 out rc=0
-  out="$(bash "$check" "$file" 2>&1)" || rc=$?
+  out="$(bash "$check" ${4:+"$4"} "$file" 2>&1)" || rc=$?
   if [[ $want == pass && $rc -ne 0 ]] || [[ $want == fail && $rc -eq 0 ]]; then
     echo "check-pq-pins-test: $name: expected $want, got exit $rc"; echo "$out"; exit 1
   fi
@@ -60,5 +61,13 @@ expect fail "sha2 0.10.8 instead of 0.10.9" "$dir/sha2-only-0108.lock"
 
 grep -v '^name = "primefield"$' "$lock" > "$dir/missing.lock"
 expect fail "a pinned crate missing" "$dir/missing.lock"
+
+expect pass "the repository's lock file with the version 2 envelope's crates" "$lock" --envelope-v2
+grep -v '^name = "slh-dsa"$' "$lock" > "$dir/no-slh-dsa.lock"
+expect pass "a lock file without the version 2 envelope (a wallet build)" "$dir/no-slh-dsa.lock"
+expect fail "the version 2 envelope's crate missing" "$dir/no-slh-dsa.lock" --envelope-v2
+expect pass "the gateway's lock file with the signer's crate" "$lock" --signer
+grep -v '^name = "fips205"$' "$lock" > "$dir/no-fips205.lock"
+expect fail "the signer's crate missing" "$dir/no-fips205.lock" --signer
 
 echo "check-pq-pins-test: all fixtures behave"

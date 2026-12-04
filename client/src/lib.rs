@@ -118,6 +118,8 @@ mod client;
 mod config;
 mod dns;
 pub mod encapsulation;
+#[cfg(feature = "unstable-anti-rollback")]
+mod envelope_v2;
 pub mod freshness;
 #[cfg(feature = "client")]
 mod http_error;
@@ -146,6 +148,8 @@ pub use chunked::{
     ChunkedResponseDecoder, ChunkedResponseOpener, PreparedChunkedRequest, ResponseEvent, SuitePin,
     CONTENT_TYPE_CHUNKED_REQ, CONTENT_TYPE_CHUNKED_RES,
 };
+#[cfg(all(feature = "client", feature = "unstable-anti-rollback"))]
+pub use client::EnvelopeV2Source;
 #[cfg(feature = "client")]
 pub use client::{Client, KeyConfigSource, ResponseStream, DEFAULT_LIST_CONNECT_TIMEOUT};
 pub use config::{
@@ -153,15 +157,34 @@ pub use config::{
     RelayWeightsKeyError,
 };
 pub use dns::{doh_query_url, envelope_from_doh_json, DOH_RESOLVERS};
+#[cfg(feature = "unstable-anti-rollback")]
+pub use dns::{
+    envelope_v2_manifest_name, EnvelopeV2Manifest, ENVELOPE_V2_DNS_MAX_CHARS,
+    ENVELOPE_V2_DNS_MAX_MANIFEST_CHARS, ENVELOPE_V2_DNS_MAX_PARTS, ENVELOPE_V2_DNS_MAX_PART_CHARS,
+};
 /// The key type of [`open_signed_config`]'s signer, so callers need not pin `ed25519-dalek`.
 pub use ed25519_dalek::VerifyingKey;
 pub use encapsulation::{
     EntryLayout, HybridKeyConfig, KeyConfig, KeySelection, SuiteKeyConfig, UnsupportedKem,
     HYBRID_KEY_BYTES, HYBRID_PUBLIC_KEY_BYTES, KEY_BYTES,
 };
+#[cfg(feature = "unstable-anti-rollback")]
+pub use envelope_v2::{
+    bench_open_envelope_v2, envelope_v2_ed25519_message, envelope_v2_url, AcceptedEnvelopeV2,
+    EnvelopeV2Fields, EnvelopeV2Keys, EnvelopeV2Verifier, ENVELOPE_V2_CLOCK_SKEW_SECS,
+    ENVELOPE_V2_CONTEXT, ENVELOPE_V2_MAGIC, ENVELOPE_V2_MAX_VALIDITY_SECS,
+    ENVELOPE_V2_POLICY_VERSION, ENVELOPE_V2_VERIFICATIONS_PER_WINDOW,
+    ENVELOPE_V2_VERIFICATION_WINDOW, ENVELOPE_V2_VERSION, KEY_ALG_ED25519,
+    KEY_ALG_SLH_DSA_SHA2_256S, MAX_ENVELOPE_V2_BYTES, MAX_ENVELOPE_V2_CONFIGS_BYTES,
+    MAX_ENVELOPE_V2_KEY_PAIRS, MAX_ENVELOPE_V2_WEIGHTS_BYTES, SIG_ALG_ED25519,
+    SIG_ALG_SLH_DSA_SHA2_256S, SLH_DSA_SHA2_256S_PUBLIC_KEY_BYTES,
+    SLH_DSA_SHA2_256S_SIGNATURE_BYTES,
+};
 #[cfg(feature = "client")]
 pub use http_error::{HttpError, HttpErrorKind};
 pub use message::{decode_response, encode_request, encode_request_for_suite, Request, Response};
+#[cfg(feature = "unstable-anti-rollback")]
+pub use outer::ENVELOPE_V2_MEDIA_TYPE;
 pub use outer::{
     check_size, classify_outer_response, retry_after_delay, signed_config_url, unsigned_cache_secs,
     CachePolicy, Limits, OuterHeaders, OuterOutcome, OuterPolicy, OuterResponse, RelayBackoff,
@@ -184,7 +207,7 @@ pub use rollback::FileRollbackStorage;
 #[cfg(feature = "unstable-anti-rollback")]
 pub use rollback::{
     rollback_blob_version, AntiRollback, CasOutcome, CompiledFloors, EnvelopeCandidate,
-    RollbackError, RollbackState, RollbackStorage, StorageError,
+    RollbackError, RollbackState, RollbackStorage, StorageError, TIME_SKEW_SECS,
 };
 pub use signed::{
     open_signed_config, verify_signed_config, verify_signed_config_with, Base64Decoding,
@@ -284,6 +307,12 @@ pub enum Error {
     /// held. Shows a status or a fixed text only.
     #[error("no third-party host list: {0}")]
     NoHostList(NoHostList),
+    /// A version 2 envelope checked out but the network's anti-rollback state refused it (an
+    /// older position, a revoked signing generation, another key set at the accepted position,
+    /// an unknown or unmet floor) or could not be stored: it is not used.
+    #[cfg(feature = "unstable-anti-rollback")]
+    #[error("anti-rollback: {0}")]
+    Rollback(RollbackError),
 }
 
 /// A transport error of `Client`, reduced to its kind ([`HttpError`]).

@@ -20,16 +20,41 @@
 # other release of the same semver-compatible line (`0.x`, or the major version from 1 on). A crate
 # of two lines in the table (`sha2 0.10` and `0.11`) has a row for each.
 #
-#   check-pq-pins.sh <Cargo.lock>...
+# With `--envelope-v2` the crates of the version 2 envelope (table "Crates of the version 2
+# envelope") are checked too: for the lock files of builds with the client's feature
+# `unstable-anti-rollback`, and the gateway's; with `--signer` the crate the gateway signs it with
+# (table "Crate of the version 2 envelope's signer"), for the gateway's lock files.
+#
+#   check-pq-pins.sh [--envelope-v2] [--signer] <Cargo.lock>...
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-pins="$(awk '/^## Crates/{on=1} on && /^\| [a-z0-9-]+ \| [0-9]/{gsub(/`/,""); print $2" "$4" "$6}' "$root/docs/pq-pins.md")"
+table() { # <heading>
+  awk -v h="$1" '/^## /{on=($0 == h)} on && /^\| [a-z0-9-]+ \| [0-9]/{gsub(/`/,""); print $2" "$4" "$6}' "$root/docs/pq-pins.md"
+}
+pins="$(table "## Crates")"
 if [[ -z "$pins" ]]; then
   echo "::error title=pq-pins::no crate table in docs/pq-pins.md"
   exit 1
 fi
-[[ $# -gt 0 ]] || { echo "usage: check-pq-pins.sh <Cargo.lock>..." >&2; exit 2; }
+added=""
+add() { # <heading>, once
+  local rows
+  [[ "$added" == *"[$1]"* ]] && return
+  added+="[$1]"
+  rows="$(table "$1")"
+  [[ -n "$rows" ]] || { echo "::error title=pq-pins::no table \"$1\" in docs/pq-pins.md"; exit 1; }
+  pins+=$'\n'"$rows"
+}
+while [[ "${1:-}" == --* ]]; do
+  case "$1" in
+    --envelope-v2) add "## Crates of the version 2 envelope" ;;
+    --signer) add "## Crate of the version 2 envelope's signer" ;;
+    *) echo "usage: check-pq-pins.sh [--envelope-v2] [--signer] <Cargo.lock>..." >&2; exit 2 ;;
+  esac
+  shift
+done
+[[ $# -gt 0 ]] || { echo "usage: check-pq-pins.sh [--envelope-v2] [--signer] <Cargo.lock>..." >&2; exit 2; }
 
 # The semver-compatible line of a version: 0.0.z, 0.y, or x.
 line() {

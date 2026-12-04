@@ -85,15 +85,20 @@ mod write_fallback;
 mod write_forward;
 
 mod signing;
+mod signing_v2;
 use config::Config;
 
 fn main() -> anyhow::Result<()> {
     // The command line: no flag serves; `backfill`; the configuration file actions, which
     // print and exit (diagnostics on stderr).
-    // `zodl-ohttp-gateway keygen ...`: generate a hybrid HPKE key into a file and exit.
+    // `zodl-ohttp-gateway keygen ...`: generate a hybrid HPKE key (`--kem`) or a key of the
+    // version 2 envelope's key pair (`--sig`) into a file and exit.
     let args: Vec<String> = std::env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    if let Some(code) = signing_v2::keygen_command(&args) {
+        std::process::exit(code);
+    }
     if let Some(code) = hpke::keygen_command(&args) {
         std::process::exit(code);
     }
@@ -371,6 +376,20 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
              Set BACKENDS_POLICY or BACKENDS_POLICY_DEFAULT=allow."
         );
     }
+
+    // The version 2 envelope's settings, read and checked against every other key (the version 1
+    // seed, the HPKE keys) while the configuration still holds them; its key pair is wiped from
+    // the settings in force once read (the signer holds it).
+    let v2_settings = if config.mode == "ohttp" {
+        let settings = signing_v2::Settings::from_env()?;
+        if let Some(settings) = &settings {
+            settings.check_separation(&signing_v2::other_secrets(&config)?)?;
+        }
+        settings
+    } else {
+        None
+    };
+    config_source::wipe_settings(&[signing_v2::KEYS_SETTING], Some(&mut policy_source));
 
     let hpke_state = if config.mode == "ohttp" {
         // HPKE_KEYS (or HPKE_PRIVATE_KEY) is required: settings::startup_checks.
@@ -698,6 +717,41 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
         }
         None
     };
+    // The version 2 envelope (`/ohttp-configs/signed/v2`): only with its key pair configured.
+    // Its first envelope is signed (and verified) before the gateway serves; a supervised task
+    // then keeps the current and the next slot issued.
+    let signing_v2 = match (&hpke_state, v2_settings) {
+        (Some(ks), Some(settings)) => {
+            let signer = Arc::new(signing_v2::EnvelopeV2Signer::new(
+                &config.network,
+                &settings,
+                ks.public_config_all(),
+                signing_v2::advertises_hybrid(ks),
+            )?);
+            drop(settings);
+            signer.issue_current().await?;
+            tokio::spawn(signer.clone().run());
+            health::set_envelope_v2_info(
+                &config.network,
+                signer.generation(),
+                signer.keyset_generation(),
+                &signer.configs_fingerprint(),
+            );
+            info!(
+                network = %config.network,
+                signing_generation = signer.generation(),
+                keyset_generation = signer.keyset_generation(),
+                configs_sha256 = %signer.configs_fingerprint(),
+                public_keys = ?signer.public_keys(),
+                "Version 2 key-configuration envelope enabled at {} (Ed25519 + SLH-DSA-SHA2-256s, each slot verified before it is served, the next one signed {} s ahead of each {} s slot)",
+                signing_v2::ENVELOPE_V2_PATH,
+                signing_v2::PRESIGN_LEAD_SECS,
+                signing::ISSUANCE_SLOT_SECS
+            );
+            Some(signer)
+        }
+        _ => None,
+    };
     if let Some(ks) = &hpke_state {
         health::record_key_config_info(
             &config.network,
@@ -956,6 +1010,7 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
         flights,
         sources,
         signing: signing_state,
+        signing_v2,
         global_semaphore: Arc::new(Semaphore::new(config.max_inflight_upstream)),
         per_backend_semaphores: Arc::new(RwLock::new(HashMap::new())),
         lwd_semaphore,
@@ -1148,6 +1203,10 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
             get(ohttp_configs_signed_handler).fallback(ohttp_required_handler),
         )
         .route(
+            signing_v2::ENVELOPE_V2_PATH,
+            get(ohttp_configs_signed_v2_handler).fallback(ohttp_required_handler),
+        )
+        .route(
             "/gateway",
             post(gateway_handler).fallback(ohttp_required_handler),
         )
@@ -1276,6 +1335,9 @@ pub struct AppState {
     /// Direct upstream (SendTransaction, which is never coalesced).
     pub sources: Arc<lwd::LwdSources>,
     pub signing: Option<signing::SigningState>,
+    /// The version 2 envelope's signer (`/ohttp-configs/signed/v2`), when its key pair is
+    /// configured.
+    pub signing_v2: Option<Arc<signing_v2::EnvelopeV2Signer>>,
     /// Global upstream request limit
     pub global_semaphore: Arc<Semaphore>,
     /// Per-backend request limits
@@ -1660,10 +1722,19 @@ async fn ohttp_configs_signed_handler(
     if let Some(response) = key_config_unauthorized(&state, &headers) {
         return response;
     }
+    signed_config_response(&state, None)
+}
+
+/// The answer of `/ohttp-configs/signed` once the request is admitted: at `now` (Unix seconds)
+/// for the tests, at the clock's time as before for `None`.
+fn signed_config_response(state: &AppState, now: Option<u64>) -> axum::response::Response {
     match (&state.hpke, &state.signing) {
         (Some(hpke_state), Some(signing_state)) => {
             let configs_bytes = hpke_state.public_config();
-            let signed_config = signing_state.envelope(&configs_bytes);
+            let signed_config = match now {
+                Some(now) => signing_state.envelope_at(&configs_bytes, now),
+                None => signing_state.envelope(&configs_bytes),
+            };
 
             match serde_json::to_vec(&signed_config) {
                 Ok(json_bytes) => (
@@ -1696,6 +1767,41 @@ async fn ohttp_configs_signed_handler(
             StatusCode::SERVICE_UNAVAILABLE,
             [("Content-Type", "text/plain")],
             b"Signing not configured".to_vec(),
+        )
+            .into_response(),
+    }
+}
+
+// GET /ohttp-configs/signed/v2 — the version 2 envelope (application/octet-stream), signed
+// ahead of its slot; 404 when its key pair is not configured. The version 1 envelope above is
+// not changed by it.
+async fn ohttp_configs_signed_v2_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if let Some(response) = key_config_unauthorized(&state, &headers) {
+        return response;
+    }
+    match state.signing_v2.as_ref().map(|s| s.current()) {
+        Some(Some(envelope)) => (
+            StatusCode::OK,
+            [
+                ("Content-Type", signing_v2::ENVELOPE_V2_MEDIA_TYPE),
+                ("Cache-Control", "max-age=300"),
+            ],
+            envelope,
+        )
+            .into_response(),
+        Some(None) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("Content-Type", "text/plain"), ("Retry-After", "5")],
+            b"Envelope not issued yet".to_vec(),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            [("Content-Type", "text/plain")],
+            b"Version 2 envelope not configured".to_vec(),
         )
             .into_response(),
     }
@@ -4070,6 +4176,7 @@ mod handler_tests {
             flights: Arc::new(singleflight::RpcFlights::new(sources.clone(), network)),
             sources,
             signing: None,
+            signing_v2: None,
             global_semaphore: Arc::new(Semaphore::new(config.max_inflight_upstream)),
             per_backend_semaphores: Arc::new(RwLock::new(HashMap::new())),
             lwd_semaphore,
@@ -4122,6 +4229,123 @@ mod handler_tests {
             (9, format!("{}:{}", hpke::HYBRID_KEY_TAG, "b2".repeat(32))),
         ];
         config
+    }
+
+    /// The body of a key-configuration GET of `path` through the router's handlers.
+    async fn key_config_get(state: &Arc<AppState>, v2: bool) -> (StatusCode, Vec<u8>) {
+        let headers = axum::http::HeaderMap::new();
+        let response = if v2 {
+            ohttp_configs_signed_v2_handler(State(state.clone()), headers).await
+        } else {
+            ohttp_configs_signed_handler(State(state.clone()), headers)
+                .await
+                .into_response()
+        };
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, body.to_vec())
+    }
+
+    /// `state` with the version 1 signing seed and, with `v2`, the version 2 key pair.
+    fn with_signing(state: Arc<AppState>, v2: bool) -> Arc<AppState> {
+        let mut state = Arc::try_unwrap(state).ok().unwrap();
+        state.signing = Some(
+            signing::SigningState::new(&"22".repeat(32), state.config.network.clone()).unwrap(),
+        );
+        if v2 {
+            let keys = state.hpke.as_ref().unwrap();
+            let signer = signing_v2::tests::test_signer(keys.public_config_all());
+            signer
+                .issue_at(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                )
+                .unwrap();
+            state.signing_v2 = Some(Arc::new(signer));
+        }
+        Arc::new(state)
+    }
+
+    /// The version 1 answer at a fixed time, status, headers and body pinned: the bytes of the
+    /// gateway before the version 2 envelope existed, with a hybrid key and the version 2
+    /// envelope configured.
+    #[tokio::test]
+    async fn the_v1_answer_is_pinned_with_v2_configured() {
+        let mut cfg = config("mainnet", NO_PEER, "127.0.0.1:1", "http://127.0.0.1:1");
+        cfg.hpke_key_id = 1;
+        cfg.hpke_keys = vec![
+            (1, "5a".repeat(32)),
+            (2, "6b".repeat(32)),
+            (9, format!("{}:{}", hpke::HYBRID_KEY_TAG, "b2".repeat(32))),
+        ];
+        let state = with_signing(app_state_with(cfg, origin_env("sync", true), None), true);
+        let response = signed_config_response(&state, Some(1_700_000_000));
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                ("content-type".to_string(), "application/json".to_string()),
+                ("cache-control".to_string(), "max-age=300".to_string()),
+            ]
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            r#"{"v":1,"network":"mainnet","configs":"ACkBACCw0I81tGgzgUia+zKCXlkVLUfRm8ngUNbVqVSYTJ0eLAAEAAEAAQApAgAghGL7PweY+f4sOfOCO7Qc0+/+cLtcgXNb5GoUMTXFhFQABAABAAE=","not_before":1699998900,"not_after":1700020500,"key_id":"1325b850","sig":"rYSTYhDrPI1As5F9wSk1hvo5b/YO17NjIJcGQ2aOVOTSGtGAv6BClKujNghgTsvNMGnXiIiZ+UVEyHIzI+P+Bw=="}"#
+        );
+    }
+
+    /// The version 2 envelope is served on its own path only when its key pair is configured,
+    /// lists every advertised key (the hybrid one included), and leaves the version 1 envelope
+    /// byte for byte as it is without it: classic keys only.
+    #[tokio::test]
+    async fn the_v2_envelope_has_its_own_path_and_leaves_v1_unchanged() {
+        let net = "testnet";
+        let plain = with_signing(
+            app_state_with(hybrid_config(net), origin_env("sync", true), None),
+            false,
+        );
+        let both = with_signing(
+            app_state_with(hybrid_config(net), origin_env("sync", true), None),
+            true,
+        );
+        let (status, v1_plain) = key_config_get(&plain, false).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, v1_both) = key_config_get(&both, false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            v1_plain, v1_both,
+            "the v1 envelope does not change with v2 configured"
+        );
+        let v1: serde_json::Value = serde_json::from_slice(&v1_both).unwrap();
+        use base64::Engine as _;
+        let v1_configs = base64::engine::general_purpose::STANDARD
+            .decode(v1["configs"].as_str().unwrap())
+            .unwrap();
+        let keys = both.hpke.as_ref().unwrap();
+        assert_eq!(v1_configs, keys.public_config(), "classic keys only in v1");
+        assert!(v1.get("e2").is_none() && v1.as_object().unwrap().len() == 7);
+        // Not configured: 404. Configured: the envelope with every advertised key.
+        let (status, _) = key_config_get(&plain, true).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, v2) = key_config_get(&both, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&v2[..8], b"ZOHTTPE2");
+        let all = keys.public_config_all();
+        assert!(all.len() > keys.public_config().len());
+        assert!(v2.windows(all.len()).any(|w| w == all.as_slice()));
+        assert_eq!(v2.len(), 60 + 4 + all.len() + 4 + 97 + 29_825);
     }
 
     /// A flood of invalid requests is refused by the cheap checks before it waits for a

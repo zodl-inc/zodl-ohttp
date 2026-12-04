@@ -55,6 +55,10 @@ fn doh_query_url_for(resolver: &str, name: &str) -> String {
 /// presentation-format `data` fields (one or more quoted strings, `\"` / `\\` / `\DDD` escapes)
 /// are concatenated and base64-decoded. Enforces the 64 KiB envelope limit. Errors on 0 or >1
 /// distinct TXT values, and always when OHTTP is off for `network`.
+///
+/// This is the version 1 envelope. A client that reads the version 2 envelope must not use it:
+/// its DNS source is the version 2 manifest and parts (`EnvelopeV2Manifest`, feature
+/// `unstable-anti-rollback`), handed to `Client::accept_envelope_v2_from_dns`.
 pub fn envelope_from_doh_json(
     networks: &OhttpNetworks,
     body: &[u8],
@@ -66,7 +70,34 @@ pub fn envelope_from_doh_json(
 
 /// [`envelope_from_doh_json`] for the TXT record `expected_name`.
 fn envelope_from_doh_json_for(body: &[u8], expected_name: &str) -> Result<Vec<u8>, Error> {
+    let txt = txt_value_from_doh_json(body, expected_name, None)?;
+    envelope_from_txt(&txt)
+}
+
+/// Bounds on a DoH response, checked before it is parsed or its TXT data decoded: the body's
+/// length, the number of answers, and the characters of the TXT value.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "unstable-anti-rollback"), allow(dead_code))]
+struct DohLimits {
+    body_bytes: usize,
+    answers: usize,
+    txt_chars: usize,
+}
+
+/// The one TXT value of the record `expected_name` in the DoH JSON response `body` (its strings
+/// concatenated): `Status` 0, at least one TXT answer of that name, all of them the same value.
+/// With `limits`, a response or a value beyond them is refused before it is parsed.
+fn txt_value_from_doh_json(
+    body: &[u8],
+    expected_name: &str,
+    limits: Option<DohLimits>,
+) -> Result<String, Error> {
     let refused = |why: String| Error::KeyConfig(format!("DoH response: {why}"));
+    if let Some(limits) = limits {
+        if body.len() > limits.body_bytes {
+            return Err(refused(format!("longer than {} bytes", limits.body_bytes)));
+        }
+    }
 
     let response: DohResponse = serde_json::from_slice(body).map_err(|e| {
         refused(format!(
@@ -87,6 +118,11 @@ fn envelope_from_doh_json_for(body: &[u8], expected_name: &str) -> Result<Vec<u8
     if answers.is_empty() {
         return Err(refused("no TXT answers".into()));
     }
+    if let Some(limits) = limits {
+        if answers.len() > limits.answers {
+            return Err(refused(format!("more than {} answers", limits.answers)));
+        }
+    }
 
     let mut txt_values = Vec::new();
 
@@ -102,8 +138,23 @@ fn envelope_from_doh_json_for(body: &[u8], expected_name: &str) -> Result<Vec<u8
             continue;
         }
 
+        // Every TXT character takes at most 4 characters of presentation (`\DDD`), plus quotes
+        // and spaces per 255-character string.
+        if let Some(limits) = limits {
+            if answer.data.len() > limits.txt_chars.saturating_mul(4).saturating_add(1024) {
+                return Err(refused("TXT data too long".into()));
+            }
+        }
         let txt =
             parse_txt_presentation(&answer.data).map_err(|e| refused(format!("TXT data: {e}")))?;
+        if let Some(limits) = limits {
+            if txt.len() > limits.txt_chars {
+                return Err(refused(format!(
+                    "a TXT value longer than {} characters",
+                    limits.txt_chars
+                )));
+            }
+        }
         txt_values.push(txt);
     }
 
@@ -119,8 +170,12 @@ fn envelope_from_doh_json_for(body: &[u8], expected_name: &str) -> Result<Vec<u8
         )));
     }
 
-    let concatenated = txt_values[0].as_str();
+    Ok(txt_values.swap_remove(0))
+}
 
+/// The envelope in the base64 TXT value `concatenated` of the old-name record.
+fn envelope_from_txt(concatenated: &str) -> Result<Vec<u8>, Error> {
+    let refused = |why: String| Error::KeyConfig(format!("DoH response: {why}"));
     if concatenated.len() > MAX_KEY_CONFIG_BYTES.div_ceil(3).saturating_mul(4) {
         return Err(refused(format!(
             "base64 text longer than {} bytes",
@@ -213,6 +268,210 @@ struct DohAnswer {
     #[serde(rename = "type")]
     typ: u16,
     data: String,
+}
+
+/// The most parts a version 2 envelope's DNS generation may have.
+#[cfg(feature = "unstable-anti-rollback")]
+pub const ENVELOPE_V2_DNS_MAX_PARTS: usize = 24;
+/// The most characters of the envelope's base64 one part may carry.
+#[cfg(feature = "unstable-anti-rollback")]
+pub const ENVELOPE_V2_DNS_MAX_PART_CHARS: usize = 3_900;
+/// The most characters of base64 a generation may carry in all.
+#[cfg(feature = "unstable-anti-rollback")]
+pub const ENVELOPE_V2_DNS_MAX_CHARS: usize =
+    ENVELOPE_V2_DNS_MAX_PARTS * ENVELOPE_V2_DNS_MAX_PART_CHARS;
+/// The most characters of the manifest record.
+#[cfg(feature = "unstable-anti-rollback")]
+pub const ENVELOPE_V2_DNS_MAX_MANIFEST_CHARS: usize = 255;
+
+/// The bounds of the DoH answer for the manifest.
+#[cfg(feature = "unstable-anti-rollback")]
+const MANIFEST_DOH_LIMITS: DohLimits = DohLimits {
+    body_bytes: 4 * 1024,
+    answers: 8,
+    txt_chars: ENVELOPE_V2_DNS_MAX_MANIFEST_CHARS,
+};
+/// The bounds of the DoH answer for a part (`<i>/<n>:` and the chunk).
+#[cfg(feature = "unstable-anti-rollback")]
+const PART_DOH_LIMITS: DohLimits = DohLimits {
+    body_bytes: 24 * 1024,
+    answers: 8,
+    txt_chars: ENVELOPE_V2_DNS_MAX_PART_CHARS + 8,
+};
+
+/// The TXT name of the version 2 manifest of the keys DNS name `keys_dns_name`
+/// ([`crate::OhttpConfig::keys_dns_name`]): `pq.<keys_dns_name>`. The record under the keys DNS
+/// name itself keeps the version 1 envelope.
+#[cfg(feature = "unstable-anti-rollback")]
+pub fn envelope_v2_manifest_name(keys_dns_name: &str) -> String {
+    format!("pq.{keys_dns_name}")
+}
+
+/// The manifest of a generation of the version 2 envelope in DNS, the last-resort source.
+///
+/// The envelope (its bytes as standard base64) is published as `n` immutable parts, TXT
+/// `p<i>.<g32>.<keys DNS name>` = `"<i>/<n>:<chunk>"` for `i` from 0 to `n - 1`, each chunk at
+/// most [`ENVELOPE_V2_DNS_MAX_PART_CHARS`] characters, and then a manifest, TXT
+/// `pq.<keys DNS name>` = `"v=2;g=<64 hex>;n=<n>;l=<total characters>"`, where `g` is the SHA-256
+/// of the whole base64 text and `<g32>` its first 32 hex digits. A client reads the manifest,
+/// fetches exactly the `n` parts it names ([`EnvelopeV2Manifest::part_names`]), and assembles
+/// them ([`EnvelopeV2Manifest::assemble_from_doh_json`]): every index once and no other, the
+/// chunks concatenating to exactly `l` characters whose SHA-256 is `g`. `g` gives integrity
+/// across the parts and nothing more: the envelope's signatures are what authenticates it.
+#[cfg(feature = "unstable-anti-rollback")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvelopeV2Manifest {
+    generation: [u8; 32],
+    parts: usize,
+    length: usize,
+    keys_dns_name: String,
+}
+
+#[cfg(feature = "unstable-anti-rollback")]
+impl EnvelopeV2Manifest {
+    /// The manifest in the DoH JSON response `body` to the query of
+    /// [`envelope_v2_manifest_name`]`(keys_dns_name)`.
+    pub fn from_doh_json(body: &[u8], keys_dns_name: &str) -> Result<Self, Error> {
+        let txt = txt_value_from_doh_json(
+            body,
+            &envelope_v2_manifest_name(keys_dns_name),
+            Some(MANIFEST_DOH_LIMITS),
+        )?;
+        Self::parse(&txt, keys_dns_name)
+    }
+
+    /// The manifest of the TXT value `txt` (`v=2;g=<64 hex>;n=<n>;l=<l>`, exactly; lower-case
+    /// hex, decimal numbers without leading zeros), for the keys DNS name `keys_dns_name`.
+    pub fn parse(txt: &str, keys_dns_name: &str) -> Result<Self, Error> {
+        let refused = |why: &str| Error::KeyConfig(format!("v2 DNS manifest: {why}"));
+        if txt.len() > ENVELOPE_V2_DNS_MAX_MANIFEST_CHARS {
+            return Err(refused("too long"));
+        }
+        let mut fields = txt.split(';');
+        let (Some("v=2"), Some(g), Some(n), Some(l), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(refused("not a version 2 manifest"));
+        };
+        let g = g.strip_prefix("g=").ok_or_else(|| refused("no g"))?;
+        if g.len() != 64 || !g.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(refused("g is not 64 lower-case hex digits"));
+        }
+        let mut generation = [0u8; 32];
+        hex::decode_to_slice(g, &mut generation).map_err(|_| refused("g"))?;
+        let number = |text: Option<&str>, what: &str| -> Result<usize, Error> {
+            let digits = text.ok_or_else(|| refused(what))?;
+            if digits.is_empty()
+                || digits.len() > 6
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+                || (digits.len() > 1 && digits.starts_with('0'))
+            {
+                return Err(refused(what));
+            }
+            digits.parse().map_err(|_| refused(what))
+        };
+        let parts = number(n.strip_prefix("n="), "n")?;
+        let length = number(l.strip_prefix("l="), "l")?;
+        if parts == 0 || parts > ENVELOPE_V2_DNS_MAX_PARTS {
+            return Err(refused("n out of range"));
+        }
+        if length > ENVELOPE_V2_DNS_MAX_CHARS
+            || length > parts * ENVELOPE_V2_DNS_MAX_PART_CHARS
+            || length < parts
+        {
+            return Err(refused("l out of range"));
+        }
+        Ok(Self {
+            generation,
+            parts,
+            length,
+            keys_dns_name: keys_dns_name.to_owned(),
+        })
+    }
+
+    /// The number of parts.
+    pub fn parts(&self) -> usize {
+        self.parts
+    }
+
+    /// The total characters of base64.
+    pub fn length(&self) -> usize {
+        self.length
+    }
+
+    /// The TXT names of the parts, in index order: `p<i>.<g32>.<keys DNS name>`.
+    pub fn part_names(&self) -> Vec<String> {
+        let g32 = hex::encode(&self.generation[..16]);
+        (0..self.parts)
+            .map(|i| format!("p{i}.{g32}.{}", self.keys_dns_name))
+            .collect()
+    }
+
+    /// The envelope (its bytes, for [`crate::accept_envelope_v2`]) from the DoH JSON responses
+    /// to the queries of [`EnvelopeV2Manifest::part_names`], in that order.
+    pub fn assemble_from_doh_json(&self, bodies: &[&[u8]]) -> Result<Vec<u8>, Error> {
+        if bodies.len() != self.parts {
+            return Err(Error::KeyConfig(
+                "v2 DNS parts: not one answer per part".into(),
+            ));
+        }
+        let names = self.part_names();
+        let mut values = Vec::with_capacity(self.parts);
+        for (body, name) in bodies.iter().zip(&names) {
+            values.push(txt_value_from_doh_json(body, name, Some(PART_DOH_LIMITS))?);
+        }
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        self.assemble(&values)
+    }
+
+    /// The envelope from the TXT values of the parts, in index order: each must be
+    /// `"<i>/<n>:<chunk>"` with its own index and this manifest's `n`, each chunk at most
+    /// [`ENVELOPE_V2_DNS_MAX_PART_CHARS`] characters, all of them exactly `l` characters whose
+    /// SHA-256 is `g`, then standard base64 of at most [`crate::MAX_ENVELOPE_V2_BYTES`] bytes.
+    pub fn assemble(&self, values: &[&str]) -> Result<Vec<u8>, Error> {
+        use sha2::{Digest, Sha256};
+        let refused = |why: String| Error::KeyConfig(format!("v2 DNS parts: {why}"));
+        if values.len() != self.parts {
+            return Err(refused(format!(
+                "{} parts, expected {}",
+                values.len(),
+                self.parts
+            )));
+        }
+        let mut text = String::with_capacity(self.length);
+        for (i, value) in values.iter().enumerate() {
+            let prefix = format!("{i}/{}:", self.parts);
+            let chunk = value
+                .strip_prefix(prefix.as_str())
+                .ok_or_else(|| refused(format!("part {i} is not part {i} of {}", self.parts)))?;
+            if chunk.is_empty() || chunk.len() > ENVELOPE_V2_DNS_MAX_PART_CHARS {
+                return Err(refused(format!("part {i} of the wrong length")));
+            }
+            if text.len() + chunk.len() > self.length {
+                return Err(refused("longer than the manifest says".into()));
+            }
+            text.push_str(chunk);
+        }
+        if text.len() != self.length {
+            return Err(refused("shorter than the manifest says".into()));
+        }
+        if <[u8; 32]>::from(Sha256::digest(text.as_bytes())) != self.generation {
+            return Err(refused("not the generation the manifest names".into()));
+        }
+        let envelope = base64::engine::general_purpose::STANDARD
+            .decode(&text)
+            .map_err(|e| refused(format!("base64: {e}")))?;
+        if envelope.len() > crate::MAX_ENVELOPE_V2_BYTES {
+            return Err(Error::TooLarge {
+                max: crate::MAX_ENVELOPE_V2_BYTES,
+            });
+        }
+        Ok(envelope)
+    }
 }
 
 #[cfg(test)]
@@ -593,6 +852,164 @@ mod tests {
                 panic!("{body} was accepted");
             };
             assert!(!msg.contains("RELAY") && !msg.contains('\n'), "{msg}");
+        }
+    }
+
+    /// A publisher of the tests: the manifest and the part values of `envelope`, split into
+    /// chunks of `chunk` characters.
+    #[cfg(feature = "unstable-anti-rollback")]
+    fn publish(envelope: &[u8], chunk: usize) -> (String, Vec<String>) {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        let text = base64::engine::general_purpose::STANDARD.encode(envelope);
+        let g = hex::encode(Sha256::digest(text.as_bytes()));
+        let chunks: Vec<&str> = text
+            .as_bytes()
+            .chunks(chunk)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        let n = chunks.len();
+        let manifest = format!("v=2;g={g};n={n};l={}", text.len());
+        let parts = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{i}/{n}:{c}"))
+            .collect();
+        (manifest, parts)
+    }
+
+    /// A DoH JSON answer for `name` whose TXT value is `value`, in strings of 255 characters.
+    #[cfg(feature = "unstable-anti-rollback")]
+    fn doh_answer(name: &str, value: &str) -> Vec<u8> {
+        let data: Vec<String> = value
+            .as_bytes()
+            .chunks(255)
+            .map(|c| format!("\"{}\"", std::str::from_utf8(c).unwrap()))
+            .collect();
+        serde_json::json!({
+            "Status": 0,
+            "Answer": [{"name": format!("{name}."), "type": 16, "data": data.join(" ")}],
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[cfg(feature = "unstable-anti-rollback")]
+    #[test]
+    fn a_v2_envelope_is_assembled_from_its_parts() {
+        let envelope: Vec<u8> = (0..36_500u32).map(|i| (i % 251) as u8).collect();
+        let (manifest_txt, parts) = publish(&envelope, ENVELOPE_V2_DNS_MAX_PART_CHARS);
+        assert_eq!(parts.len(), 13);
+        let manifest = EnvelopeV2Manifest::from_doh_json(
+            &doh_answer(&envelope_v2_manifest_name(TESTNET_NAME), &manifest_txt),
+            TESTNET_NAME,
+        )
+        .unwrap();
+        assert_eq!(manifest.parts(), 13);
+        let names = manifest.part_names();
+        assert!(names[0].starts_with("p0.") && names[0].ends_with(&format!(".{TESTNET_NAME}")));
+        assert_eq!(names[12].split('.').nth(1).unwrap().len(), 32);
+        let bodies: Vec<Vec<u8>> = names
+            .iter()
+            .zip(&parts)
+            .map(|(name, value)| doh_answer(name, value))
+            .collect();
+        let refs: Vec<&[u8]> = bodies.iter().map(Vec::as_slice).collect();
+        assert_eq!(manifest.assemble_from_doh_json(&refs).unwrap(), envelope);
+        // An answer for another name (the parts swapped), a part missing, one too many.
+        let mut swapped = refs.clone();
+        swapped.swap(0, 1);
+        assert!(manifest.assemble_from_doh_json(&swapped).is_err());
+        assert!(manifest.assemble_from_doh_json(&refs[..12]).is_err());
+        let mut extra = refs.clone();
+        extra.push(refs[0]);
+        assert!(manifest.assemble_from_doh_json(&extra).is_err());
+        // A part of another generation under the right name and index.
+        let mut other = envelope.clone();
+        other[0] ^= 1;
+        let (_, other_parts) = publish(&other, ENVELOPE_V2_DNS_MAX_PART_CHARS);
+        assert_ne!(other_parts[0], parts[0]);
+        let mut values: Vec<&str> = parts.iter().map(String::as_str).collect();
+        values[0] = other_parts[0].as_str();
+        assert!(manifest.assemble(&values).is_err());
+        // A part naming another index or another count; an empty or overlong chunk.
+        let mut values: Vec<String> = parts.clone();
+        values[2] = values[2].replacen("2/13:", "3/13:", 1);
+        let v: Vec<&str> = values.iter().map(String::as_str).collect();
+        assert!(manifest.assemble(&v).is_err());
+        let mut values: Vec<String> = parts.clone();
+        values[2] = values[2].replacen("2/13:", "2/14:", 1);
+        let v: Vec<&str> = values.iter().map(String::as_str).collect();
+        assert!(manifest.assemble(&v).is_err());
+        let mut values: Vec<String> = parts.clone();
+        values[12] = "12/13:".into();
+        let v: Vec<&str> = values.iter().map(String::as_str).collect();
+        assert!(manifest.assemble(&v).is_err());
+        let mut values: Vec<String> = parts.clone();
+        values[12].push('A');
+        let v: Vec<&str> = values.iter().map(String::as_str).collect();
+        assert!(manifest.assemble(&v).is_err());
+    }
+
+    #[cfg(feature = "unstable-anti-rollback")]
+    #[test]
+    fn v2_doh_answers_are_bounded_before_they_are_parsed() {
+        let g = "ab".repeat(32);
+        let name = envelope_v2_manifest_name(TESTNET_NAME);
+        let good = doh_answer(&name, &format!("v=2;g={g};n=13;l=48668"));
+        assert!(EnvelopeV2Manifest::from_doh_json(&good, TESTNET_NAME).is_ok());
+        // A body over the limit (padded with white space JSON accepts), too many answers, a
+        // TXT value over the manifest's 255 characters.
+        let mut padded = good.clone();
+        padded.extend(std::iter::repeat_n(b' ', 5000));
+        assert!(EnvelopeV2Manifest::from_doh_json(&padded, TESTNET_NAME).is_err());
+        let answer = serde_json::json!({"name": name, "type": 16, "data": format!("\"v=2;g={g};n=13;l=48668\"")});
+        let many = serde_json::json!({"Status": 0, "Answer": vec![answer; 9]}).to_string();
+        assert!(EnvelopeV2Manifest::from_doh_json(many.as_bytes(), TESTNET_NAME).is_err());
+        let long = doh_answer(&name, &"a".repeat(300));
+        let Err(Error::KeyConfig(why)) = EnvelopeV2Manifest::from_doh_json(&long, TESTNET_NAME)
+        else {
+            panic!("an overlong TXT value was read");
+        };
+        assert!(why.contains("longer than"), "{why}");
+        // A part answer over its limit.
+        let (manifest, parts) = publish(&[7u8; 2000], ENVELOPE_V2_DNS_MAX_PART_CHARS);
+        let m = EnvelopeV2Manifest::parse(&manifest, TESTNET_NAME).unwrap();
+        let names = m.part_names();
+        let mut big = doh_answer(&names[0], &parts[0]);
+        big.extend(std::iter::repeat_n(b' ', 30_000));
+        assert!(m.assemble_from_doh_json(&[&big]).is_err());
+        assert!(m
+            .assemble_from_doh_json(&[&doh_answer(&names[0], &parts[0])])
+            .is_ok());
+    }
+
+    #[cfg(feature = "unstable-anti-rollback")]
+    #[test]
+    fn a_v2_manifest_is_read_strictly() {
+        let g = "ab".repeat(32);
+        let good = format!("v=2;g={g};n=13;l=48668");
+        assert!(EnvelopeV2Manifest::parse(&good, TESTNET_NAME).is_ok());
+        for bad in [
+            format!("v=1;g={g};n=13;l=48668"),
+            format!("v=2;g={};n=13;l=48668", g.to_uppercase()),
+            format!("v=2;g={};n=13;l=48668", &g[..62]),
+            format!("v=2;g={g};n=013;l=48668"),
+            format!("v=2;g={g};n=0;l=0"),
+            format!("v=2;g={g};n=25;l=48668"),
+            format!("v=2;g={g};n=13;l=93601"),
+            format!("v=2;g={g};n=2;l=7801"),
+            format!("v=2;g={g};n=13;l=12"),
+            format!("v=2;g={g};n=13;l=48668;x=1"),
+            format!("v=2;n=13;g={g};l=48668"),
+            format!("v=2;g={g};n=+13;l=48668"),
+            format!("v=2;g={g};n=13;l=48668 "),
+            String::new(),
+        ] {
+            assert!(
+                EnvelopeV2Manifest::parse(&bad, TESTNET_NAME).is_err(),
+                "{bad}"
+            );
         }
     }
 }

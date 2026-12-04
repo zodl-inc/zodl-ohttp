@@ -151,6 +151,15 @@ moka = { version = "0.12", features = ["sync"] }
 
 # Ed25519 signing for config attestation
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+# The second signature of the version 2 key-configuration envelope (/ohttp-configs/signed/v2):
+# SLH-DSA-SHA2-256s, FIPS 205. The gateway signs with `fips205` (key generation from the stored
+# seeds and deterministic pure signing with a context; constant-time by its own claim, the private
+# key wiped when dropped) and checks every signature before publishing with `slh-dsa`, the crate
+# the clients verify with. Both pinned exactly (docs/pq-pins.md, tables "Crates of the version 2
+# envelope" and "Crate of the version 2 envelope's signer").
+fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-256s"] }
+slh-dsa = { version = "=0.2.0", default-features = false }
+pin-signature = { package = "signature", version = "=3.0.0", default-features = false }
 # Key material of the coinbase integrations wiped when dropped (already in the lock).
 zeroize = "1"
 
@@ -173,6 +182,10 @@ hpke-rs-libcrux = { version = "=0.8.1", features = ["draft-ietf-hpke-pq"] }
 name = "decap"
 harness = false
 
+[[bench]]
+name = "sign_v2"
+harness = false
+
 [features]
 ## Private parsers exposed to the fuzz targets in `fuzz/`.
 fuzzing = []
@@ -184,6 +197,20 @@ path = "src/lib.rs"
 [[bin]]
 name = "zodl-ohttp-gateway"
 path = "src/main.rs"
+
+# SLH-DSA-SHA2-256s signing runs many thousands of hashes: the tests run its crates optimized.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.fips205]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.block-buffer]
+opt-level = 3
 
 [profile.release]
 lto = true

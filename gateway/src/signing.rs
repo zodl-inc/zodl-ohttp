@@ -462,6 +462,49 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
     }
 
+    /// The version 1 document and envelope of fixed keys and a fixed time, byte for byte: the
+    /// bytes of the gateway before the version 2 envelope existed (computed independently of
+    /// this code too). Today's clients read exactly this.
+    const V1_DOC_HEX: &str = "0029010020b0d08f35b4683381489afb32825e59152d47d19bc9e050d6d5a954984c9d1e2c00040001000100290200208462fb3f0798f9fe2c39f3823bb41cd3effe70bb5c81735be46a143135c58454000400010001";
+    const V1_ENVELOPE: &str = r#"{"v":1,"network":"mainnet","configs":"ACkBACCw0I81tGgzgUia+zKCXlkVLUfRm8ngUNbVqVSYTJ0eLAAEAAEAAQApAgAghGL7PweY+f4sOfOCO7Qc0+/+cLtcgXNb5GoUMTXFhFQABAABAAE=","not_before":1699998900,"not_after":1700020500,"key_id":"1325b850","sig":"rYSTYhDrPI1As5F9wSk1hvo5b/YO17NjIJcGQ2aOVOTSGtGAv6BClKujNghgTsvNMGnXiIiZ+UVEyHIzI+P+Bw=="}"#;
+
+    fn v1_keys(hpke_keys: Vec<(u8, String)>) -> crate::hpke::KeyState {
+        let mut config = crate::config::test_config();
+        config.network = "mainnet".to_string();
+        config.hpke_key_id = 1;
+        config.hpke_keys = hpke_keys;
+        crate::hpke::KeyState::new(&config).unwrap()
+    }
+
+    #[test]
+    fn the_v1_document_and_envelope_are_pinned_byte_for_byte() {
+        let keys = v1_keys(vec![(1, "5a".repeat(32)), (2, "6b".repeat(32))]);
+        assert_eq!(hex::encode(keys.public_config()), V1_DOC_HEX);
+        let state = SigningState::new(&"22".repeat(32), "mainnet".to_string()).unwrap();
+        let envelope = state.envelope_at(&keys.public_config(), 1_700_000_000);
+        assert_eq!(serde_json::to_string(&envelope).unwrap(), V1_ENVELOPE);
+    }
+
+    #[test]
+    fn a_hybrid_key_leaves_the_v1_document_as_it_is() {
+        // The same classic keys and a hybrid key: the version 1 document lists the classic
+        // keys only, so today's clients get the same bytes; the hybrid key is only in the
+        // document of every advertised key (the version 2 envelope's).
+        let keys = v1_keys(vec![
+            (1, "5a".repeat(32)),
+            (2, "6b".repeat(32)),
+            (
+                9,
+                format!("{}:{}", crate::hpke::HYBRID_KEY_TAG, "b2".repeat(32)),
+            ),
+        ]);
+        assert_eq!(hex::encode(keys.public_config()), V1_DOC_HEX);
+        let state = SigningState::new(&"22".repeat(32), "mainnet".to_string()).unwrap();
+        let envelope = state.envelope_at(&keys.public_config(), 1_700_000_000);
+        assert_eq!(serde_json::to_string(&envelope).unwrap(), V1_ENVELOPE);
+        assert_eq!(keys.public_config_all().len(), V1_DOC_HEX.len() / 2 + 1676);
+    }
+
     #[test]
     fn test_reject_long_validity() {
         // Create a signed config with validity > 86400s

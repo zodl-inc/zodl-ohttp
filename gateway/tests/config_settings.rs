@@ -53,8 +53,31 @@ fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// The variables of the fixture at `path`; `@TEMP_DIR@` in a value is a fresh directory of
+/// this call's own (the issuance record's), so that tests never share one; all of them live
+/// under the target directory's temporary directory, removed at the start of the next run.
 fn read_vars(path: PathBuf) -> Vec<(String, String)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
     let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let raw = if raw.contains("@TEMP_DIR@") {
+        // Under the target directory, cleared at the first use of each run.
+        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let root = ROOT.get_or_init(|| {
+            let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("config-settings");
+            let _ = std::fs::remove_dir_all(&root);
+            root
+        });
+        let dir = root.join(format!(
+            "{}-{}",
+            std::process::id(),
+            CALLS.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        raw.replace("@TEMP_DIR@", dir.to_str().unwrap())
+    } else {
+        raw
+    };
     raw.lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
         .map(|l| {

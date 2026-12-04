@@ -86,9 +86,15 @@ pub const HPKE_KEY_SETTINGS: [&str; 3] = ["HPKE_KEYS", "HPKE_PRIVATE_KEY", "HPKE
 /// until it reuses the memory. The secret files themselves are read into wiping buffers, and
 /// every secret value read is wiped when the load returns.
 pub fn wipe_hpke_key_settings(installed: Option<&mut Installed>) {
+    wipe_settings(&HPKE_KEY_SETTINGS, installed);
+}
+
+/// Wipe and remove the settings `keys` (secrets a key state now holds) from the settings in
+/// force and from `installed`, as [`wipe_hpke_key_settings`] does for the HPKE keys.
+pub fn wipe_settings(keys: &[&str], installed: Option<&mut Installed>) {
     use zeroize::Zeroize;
     let wipe = |settings: &mut BTreeMap<String, String>| {
-        for key in HPKE_KEY_SETTINGS {
+        for &key in keys {
             if let Some(mut value) = settings.remove(key) {
                 value.zeroize();
             }
@@ -106,7 +112,8 @@ pub fn wipe_hpke_key_settings(installed: Option<&mut Installed>) {
 /// ([`settings::secret_variables`]: the HPKE private keys `HPKE_KEYS`, `HPKE_PRIVATE_KEY` and
 /// `HPKE_ACCEPT_ONLY_KEYS`, the signing seed `CONFIGS_SIGNING_SEED_HEX`, the relay secrets
 /// `RELAY_SECRET` and `RELAY_SECRETS`, the WRITE forwarding secrets `REPLAY_WRITE_FORWARD_SECRET`
-/// and `WRITE_FORWARD_SECRETS`, the Flexa key `FLEXA_PUBLISHABLE_KEY`) to anything but an empty
+/// and `WRITE_FORWARD_SECRETS`, the Flexa key `FLEXA_PUBLISHABLE_KEY`, the version 2 envelope's
+/// key pair `CONFIGS_SIGNING_V2_KEYS`) to anything but an empty
 /// or blank value (which counts as unset, as every variable does). Secrets are read from secret
 /// files only (`{ file = "/run/secrets/..." }`); none is ever read from the environment, and a
 /// secret there stays readable for the life of the process (the block of variables the kernel
