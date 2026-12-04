@@ -42,6 +42,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "gateway_hybrid_request"
+path = "fuzz_targets/gateway_hybrid_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "gateway_inner_request"
 path = "fuzz_targets/gateway_inner_request.rs"
 test = false

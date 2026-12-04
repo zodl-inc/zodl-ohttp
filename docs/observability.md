@@ -81,6 +81,7 @@ For the ids above to mean anything, a relay in front of the gateway:
 |---|---|
 | `GET /healthz` (public port) | `200` while `ohttp_lwd_reachable` is 1, either `ohttp_security_redis_connected` or `ohttp_replay_serving_via_fallback` is 1, and the share of failed lightwalletd calls in the error window stays below `HEALTHZ_LWD_ERROR_RATIO` (`ohttp_healthz_lwd_error_ratio`), else `503`. |
 | `ohttp_key_config_info{fingerprint,signing_key_id}` | `count by (network) (count by (network, fingerprint) (ohttp_key_config_info)) > 1` across origins means two origins publish different keys. |
+| `ohttp_hpke_key_info{key_id,kem,state,fingerprint}` | One series per key held (`state` `advertised` or `accept_only`, `fingerprint` of its public key): `count by (network, key_id) (count by (network, key_id, fingerprint) (ohttp_hpke_key_info)) > 1` across origins means two origins hold different keys under one id, hybrid keys included (which `ohttp_key_config_info` does not cover). |
 | `ohttp_origin_info{origin}` | Which origin a scrape came from. |
 | `ohttp_replay_peer_total{peer,result}` | Nonce writes to peer origins; `replay` is a cross-origin replay refused, `error`/`timeout`/`disconnected` a peer problem. |
 | `ohttp_replay_mode_effective{mode}` | Whether background replication is currently trusted (`async-reads`) or degraded (`async-reads-strict`). |
@@ -99,6 +100,35 @@ forwarding secret that did not match). So errors can be told apart by relay, e.g
 names appear (plus `-`); a relay whose entry is named `-` cannot be told apart from an
 unauthenticated request there, so give relays other names. Queries that `sum` keep working; a
 query that matches an exact label set (or joins on all labels) needs `relay` added.
+
+`kem` in `ohttp_requests_total` is the HPKE suite of the key the request was sealed to:
+`x25519` (the classic suite) or `mlkem1024p384` (the post-quantum hybrid), `-` for a request
+counted before it was decapsulated (refused at the relay secret, a content type, or a request
+that does not open). It counts suites, never clients: the share of hybrid requests is
+`sum(rate(ohttp_requests_total{kem="mlkem1024p384"}[1h])) / sum(rate(ohttp_requests_total{kem!="-"}[1h]))`.
+Queries that `sum` keep working; one that matches an exact label set needs `kem` added.
+
+`ohttp_decapsulate_duration_seconds{network,kem,result}` is the time of the decapsulation stage
+of one request (the KEM decapsulation, the key schedule and the opening of every request
+chunk), `result` `ok` or `error`; a request refused before it (a suite or key id the gateway does
+not hold, or an encapsulated key of the wrong length) is not observed. Each suite has its own
+decapsulation slots and its own wait queue, so a flood of one suite never refuses a request of the
+other: per suite, at most one decapsulation per core runs at once in a process, each on a blocking
+thread (never on a runtime worker), and up to 16 per core wait for a slot, each at most 2 s.
+`ohttp_decapsulate_waiting{kem}` is the number waiting now. `ohttp_admission_rejected_total{network,reason}`
+counts the requests refused with the outer 503 before decapsulation: `decapsulate_queue_full`
+(every slot of the request's suite busy and its queue full), `decapsulate_queue_timeout` (no slot
+within the wait), `body_budget` (the next frame of the request's body would take the bodies held
+at once over 256 MiB). A body is read into one buffer that grows as its frames arrive (each frame
+copied in and dropped), and the buffer's whole capacity is charged, the old and the new buffer both
+while it grows; never from a declared length. 32 MiB of the 256 MiB are reserved for bodies of at
+most 64 KiB, so slow large uploads that hold the rest do not refuse small requests (enough
+concurrent small bodies, slow ones included, can still fill the reserved share). The charge stays with the body until its last copy is dropped (a decapsulation on a
+blocking thread included); a body with no byte for 10 s, or not complete within 30 s, is the
+outer 400 `body_unreadable`, and a declared length over 10 MiB the outer 413 before anything is read. A decapsulation that fails as a task (a panic on some input) is the same outer 400 to the relay, counted as `ohttp_requests_total{status="decapsulate_task_failed"}` and logged at error level (`OHTTP decapsulation task failed`), apart from the `decrypt_error` of requests that do not open. `ohttp_inflight_request_body_bytes` is what is held now. `ohttp_response_class_spill_total{network,kem}` counts padded responses
+of the hybrid suite that took one whole chunk more than the classic suite would have (the content
+after the last full chunk fitted a classic final chunk but not the hybrid one, which is 16 bytes
+shorter for the hybrid suite's longer response nonce).
 
 ## Cardinality
 

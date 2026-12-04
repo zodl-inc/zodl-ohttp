@@ -36,6 +36,7 @@ use std::borrow::Cow;
 
 use crate::relays::{parse_relay_list, Relay, RelayProbe, RelaySelector};
 use crate::signed::Network;
+use crate::suite::PqFloor;
 use crate::weights::{relay_set_bytes, reweighted, RelayWeightsStatus, WeightsStore};
 
 /// One value of an [`OhttpConfig`], as a [`ConfigError`] names it.
@@ -207,6 +208,8 @@ pub struct OhttpConfig {
     relay_weights_key: Option<VerifyingKey>,
     /// The fingerprint of the relay list ([`crate::relay_set`]).
     relay_set: [u8; 8],
+    /// The post-quantum floor ([`OhttpConfig::with_pq_floor`]).
+    pq_floor: PqFloor,
 }
 
 /// Why a relay weights key was refused ([`OhttpConfig::with_relay_weights_key`]). Names no
@@ -266,6 +269,7 @@ impl OhttpConfig {
             gateway_key,
             relay_weights_key: None,
             relay_set,
+            pq_floor: PqFloor::None,
         })
     }
 
@@ -276,7 +280,7 @@ impl OhttpConfig {
     /// signing key ([`ConfigError::RelayWeightsKeyShared`], naming `relay_weights_pubkey`).
     ///
     /// With a key, the relay weights block that a checked envelope carries
-    /// ([`crate::verify_signed_config`], and the envelopes [`crate::Client::for_network`]
+    /// ([`crate::verify_signed_config`], and the envelopes `Client::for_network`
     /// fetches) is checked against it, and a valid one sets the shares of the relays for its
     /// validity ([`relay_weights`](Self::relay_weights)). Without one, every relay of the list
     /// gets an equal share, and no block is ever read.
@@ -296,6 +300,25 @@ impl OhttpConfig {
     /// The relay weights key, if one is configured.
     pub fn relay_weights_key(&self) -> Option<&VerifyingKey> {
         self.relay_weights_key.as_ref()
+    }
+
+    /// This configuration with the post-quantum floor `floor`: the lowest suite level a key
+    /// document must offer for a client of this network to seal to it ([`PqFloor`]). With
+    /// [`PqFloor::Pq1`] a verified key document without a hybrid configuration is a failed
+    /// source, so OHTTP is unavailable rather than classic (it never falls back to the
+    /// classic suite, and never to anything outside OHTTP). Default [`PqFloor::None`], today's
+    /// behaviour: the strongest suite offered is still preferred.
+    ///
+    /// The value belongs to the application's configuration of the release; it is never read
+    /// from the network.
+    pub fn with_pq_floor(mut self, floor: PqFloor) -> Self {
+        self.pq_floor = floor;
+        self
+    }
+
+    /// The post-quantum floor ([`OhttpConfig::with_pq_floor`]).
+    pub fn pq_floor(&self) -> PqFloor {
+        self.pq_floor
     }
 
     /// The fingerprint of the relay list as a relay weights block names it ([`crate::relay_set`]
@@ -444,6 +467,10 @@ impl fmt::Debug for OhttpConfig {
         // Named only when set, so that the output of a configuration without one is as before.
         if self.relay_weights_key.is_some() {
             s.field("relay_weights_pubkey", &Set);
+        }
+        // A floor is not secret; shown only when not the default, as above.
+        if self.pq_floor != PqFloor::None {
+            s.field("pq_floor", &self.pq_floor);
         }
         s.finish()
     }

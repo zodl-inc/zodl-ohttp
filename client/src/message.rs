@@ -17,7 +17,8 @@
 //! The Binary HTTP (RFC 9292) messages a sealed request and response carry.
 
 use crate::{
-    decode_bhttp_response, encode_bhttp_request, BhttpRequest, DecodeOptions, EncodeOptions, Error,
+    decode_bhttp_response, encode_bhttp_request, encode_bhttp_request_for_suite, BhttpRequest,
+    DecodeOptions, EncodeOptions, Error, Suite,
 };
 
 /// An HTTP request for the gateway to forward.
@@ -93,6 +94,18 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>, Error> {
     encode_bhttp_request(&BhttpRequest::from(request), &EncodeOptions::PRESERVE_FRESH)
 }
 
+/// [`encode_request`] padded for `suite` ([`crate::encode_bhttp_request_for_suite`]): the same
+/// bytes for the classic suite; for the hybrid suite, padded so that the sealed request is as
+/// long as a classic one of the same size class. Refused with [`Error::TooLarge`] above
+/// [`crate::MAX_REQUEST_CONTENT_BYTES`] in either suite.
+pub fn encode_request_for_suite(request: &Request, suite: Suite) -> Result<Vec<u8>, Error> {
+    encode_bhttp_request_for_suite(
+        &BhttpRequest::from(request),
+        &EncodeOptions::PRESERVE_FRESH,
+        suite,
+    )
+}
+
 /// The response a Binary HTTP message holds (known or indeterminate length), status 100 to
 /// 599, header fields as lossy UTF-8.
 pub fn decode_response(encoded: &[u8]) -> Result<Response, Error> {
@@ -129,7 +142,7 @@ mod tests {
                 &mut Vec::new(),
                 &BhttpRequest::from(&request),
                 &EncodeOptions::PRESERVE_FRESH,
-                |len| len,
+                Ok,
             )
             .unwrap();
             assert!(padded.len() > end);

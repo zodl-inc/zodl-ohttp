@@ -262,7 +262,7 @@ async fn open_request(gateway: &KeyState) -> (ResponseContext, Vec<u8>, [u8; N_K
     hkdf.expand(b"key", &mut key).unwrap();
     let mut base_nonce = [0u8; N_N];
     hkdf.expand(b"nonce", &mut base_nonce).unwrap();
-    assert_eq!((gw_key, gw_nonce), (key, base_nonce));
+    assert_eq!((*gw_key, gw_nonce), (key, base_nonce));
     (ctx, enc, secret)
 }
 

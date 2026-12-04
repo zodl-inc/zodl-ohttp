@@ -19,22 +19,96 @@ exclude = [
     "tests/gateway.rs",
     "tests/gateway_core.rs",
     "tests/workspace.rs",
+    "tests/draft_text.rs",
+    "benches/",
 ]
 
 [lib]
 name = "zodl_ohttp_client"
 
 [dependencies]
-# The gateway's suite, on the gateway's releases: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256,
-# AES-128-GCM (`aes`). No random source of its own: the crate passes its RNG to every call.
-# The wallet dependency graphs (Android SDK, Swift SDK, slipstream) resolve with hpke 0.15.
-hpke = { version = "0.15", default-features = false, features = ["alloc", "x25519", "aes"] }
-aes-gcm = "0.10"
-hkdf = "0.12"
-sha2 = "0.10"
+# The gateway's suites: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM (`x25519`, `aes`),
+# and the hybrid MLKEM1024-P384, HKDF-SHA384, AES-256-GCM (`mlkem`, `nistp`, `hkdfsha2`). Pure
+# Rust, no C toolchain. No random source of its own: the crate passes its RNG to every call.
+# Pinned exactly: this release implements the construction `0x0051` means here (docs/pq-pins.md
+# in the repository), for every build of this crate, a consumer's included; an upgrade is a
+# reviewed change with every pinned vector passing.
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "aes", "nistp", "mlkem", "hkdfsha2"] }
+# The crates beneath hpke that implement the hybrid construction (ML-KEM-1024, P-384, and the
+# combiner's SHA3-256 and SHAKE256), pinned exactly as hpke is, so that every build of this crate
+# (a consumer's included: a lock file of its own resolves these versions) runs the reviewed versions
+# (docs/pq-pins.md, table "Crates"; scripts/check-pq-pins.sh). Only the pins are used: no features
+# beyond what hpke enables.
+ml-kem = { version = "=0.3.4", default-features = false }
+p384 = { version = "=0.14.0", default-features = false }
+sha3 = { version = "=0.12.0", default-features = false }
+# The rest of the construction's closure, pinned the same way: the crates whose code the suite
+# runs beneath hpke (ML-KEM's lattice arithmetic, SHAKE256 and Keccak, P-384's field and group
+# arithmetic, HKDF-SHA384, AES-256-GCM, the constant-time selection). Renamed, as other releases
+# of some of them are dependencies of this crate under their own names; never used by name.
+pin-module-lattice = { package = "module-lattice", version = "=0.2.4", default-features = false }
+pin-kem = { package = "kem", version = "=0.3.0", default-features = false }
+pin-shake = { package = "shake", version = "=0.1.0", default-features = false }
+pin-keccak = { package = "keccak", version = "=0.2.2", default-features = false }
+pin-sponge-cursor = { package = "sponge-cursor", version = "=0.1.0", default-features = false }
+pin-primefield = { package = "primefield", version = "=0.14.0", default-features = false }
+pin-primeorder = { package = "primeorder", version = "=0.14.0", default-features = false }
+pin-elliptic-curve = { package = "elliptic-curve", version = "=0.14.3", default-features = false }
+pin-crypto-bigint = { package = "crypto-bigint", version = "=0.7.11", default-features = false }
+pin-fiat-crypto = { package = "fiat-crypto", version = "=0.3.0", default-features = false }
+pin-ff = { package = "ff", version = "=0.14.0", default-features = false }
+pin-group = { package = "group", version = "=0.14.0", default-features = false }
+pin-wnaf = { package = "wnaf", version = "=0.14.1", default-features = false }
+pin-sec1 = { package = "sec1", version = "=0.8.1", default-features = false }
+pin-hybrid-array = { package = "hybrid-array", version = "=0.4.15", default-features = false }
+pin-ctutils = { package = "ctutils", version = "=0.4.8", default-features = false }
+pin-cmov = { package = "cmov", version = "=0.5.4", default-features = false }
+pin-hkdf = { package = "hkdf", version = "=0.13.0", default-features = false }
+pin-hmac = { package = "hmac", version = "=0.13.0", default-features = false }
+pin-sha2 = { package = "sha2", version = "=0.11.3", default-features = false }
+pin-digest = { package = "digest", version = "=0.11.3", default-features = false }
+pin-block-buffer = { package = "block-buffer", version = "=0.12.1", default-features = false }
+pin-crypto-common = { package = "crypto-common", version = "=0.2.2", default-features = false }
+pin-aead = { package = "aead", version = "=0.6.1", default-features = false }
+pin-aes = { package = "aes", version = "=0.9.4", default-features = false }
+pin-ctr = { package = "ctr", version = "=0.10.1", default-features = false }
+pin-cipher = { package = "cipher", version = "=0.5.2", default-features = false }
+pin-ghash = { package = "ghash", version = "=0.6.0", default-features = false }
+pin-polyval = { package = "polyval", version = "=0.7.3", default-features = false }
+pin-universal-hash = { package = "universal-hash", version = "=0.6.1", default-features = false }
+pin-inout = { package = "inout", version = "=0.2.6", default-features = false }
+# The response direction of both suites (the chunked-response AEAD and its key derivation:
+# aes-gcm 0.10 and HKDF over sha2 0.10, here and below), pinned exactly like the request
+# direction (docs/pq-pins.md, table "Crates"): the crates beneath it renamed `pin-<crate>-<line>`.
+pin-aead-0-5 = { package = "aead", version = "=0.5.2", default-features = false }
+pin-block-buffer-0-10 = { package = "block-buffer", version = "=0.10.4", default-features = false }
+pin-cipher-0-4 = { package = "cipher", version = "=0.4.4", default-features = false }
+pin-crypto-common-0-1 = { package = "crypto-common", version = "=0.1.7", default-features = false }
+pin-ctr-0-9 = { package = "ctr", version = "=0.9.2", default-features = false }
+pin-digest-0-10 = { package = "digest", version = "=0.10.7", default-features = false }
+pin-generic-array-0-14 = { package = "generic-array", version = "=0.14.7", default-features = false }
+pin-hmac-0-12 = { package = "hmac", version = "=0.12.1", default-features = false }
+pin-inout-0-1 = { package = "inout", version = "=0.1.4", default-features = false }
+pin-universal-hash-0-5 = { package = "universal-hash", version = "=0.5.1", default-features = false }
+pin-subtle = { package = "subtle", version = "=2.6.1", default-features = false }
+# The chunked responses' AEAD. `zeroize` here and on aes, ghash and polyval (features only, the
+# versions aes-gcm 0.10 resolves): the AES key schedule of every response cipher is wiped when it
+# is dropped, and so is its GHASH key on polyval 0.6's software backend (its CLMUL and PMULL
+# backends do not implement the wipe; aes-gcm 0.11's polyval 0.7, under hpke, does).
+aes-gcm = { version = "=0.10.3", features = ["zeroize"] }
+aes-zeroize = { package = "aes", version = "=0.8.4", default-features = false, features = ["zeroize"] }
+ghash-zeroize = { package = "ghash", version = "=0.5.1", default-features = false, features = ["zeroize"] }
+polyval-zeroize = { package = "polyval", version = "=0.6.2", default-features = false, features = ["zeroize"] }
+hkdf = "=0.12.4"
+sha2 = "=0.10.9"
 # The RNG of the crate's API (`encapsulate_chunked_request_with_rng`) and its own draws.
 rand_core = { version = "0.9", features = ["os_rng"] }
 zeroize = "1.7"
+# hpke's AEAD (aes-gcm 0.11) with its `zeroize` feature: the AES key schedule and the GHASH key of
+# an HPKE sender context are zeroized when it is dropped (hpke zeroizes its base nonce and exporter
+# secret itself), which matters most for a context prepared ahead of its request and dropped
+# unused (`PreparedChunkedRequest`). Only the feature is used, not the crate.
+aes-gcm-zeroize = { package = "aes-gcm", version = "=0.11.1", default-features = false, features = ["zeroize"] }
 # The signed key-configuration envelope (/ohttp-configs/signed).
 ed25519-dalek = "2"
 base64 = "0.22"
@@ -58,6 +132,14 @@ client = ["dep:reqwest", "dep:rustls"]
 ## `KeyConfigSource::Plain`, an unsigned key configuration, for tests against a local gateway
 ## (`Client::insecure_for_local_testing` only). Never enable it in a wallet build.
 insecure-plain-key-config = ["client"]
+## The anti-rollback state machine (`AntiRollback`, `RollbackStorage`, `FileRollbackStorage`)
+## for the next envelope version. Unstable: not covered by semantic versioning until that
+## envelope's verifier uses it. Off in every wallet build.
+unstable-anti-rollback = []
+
+[[bench]]
+name = "encap"
+harness = false
 
 [[test]]
 name = "gateway"
@@ -84,3 +166,5 @@ h2 = "0.4"
 http = "1"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "http2"] }
 anyhow = "1"
+# The benchmarks of the two suites (`benches/`), classic against hybrid.
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }

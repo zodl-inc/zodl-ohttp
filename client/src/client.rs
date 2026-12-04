@@ -24,14 +24,14 @@ use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{redirect, StatusCode};
 
 use crate::chunked::{
-    collect_response, encapsulate_chunked_request, ChunkedResponseDecoder, ResponseEvent,
-    CONTENT_TYPE_CHUNKED_RES,
+    check_suite, collect_response, encapsulate_chunked_request_for, ChunkedResponseDecoder,
+    ResponseEvent, SuitePin, CONTENT_TYPE_CHUNKED_RES,
 };
 use crate::{
-    check_size, encode_request, open_signed_config, retry_after_delay, signed_config_url, Error,
-    HostListAnswer, HttpError, HttpErrorKind, KeyConfig, Limits, Network, NoHostList,
-    OhttpNetworks, OuterHeaders, RelayBackoff, RelayProbe, RelaySelector, Request, Response,
-    SignedConfigUrlRule, SizeGuard, GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES,
+    check_size, encode_request_for_suite, open_signed_config, retry_after_delay, signed_config_url,
+    Error, HostListAnswer, HttpError, HttpErrorKind, Limits, Network, NoHostList, OhttpNetworks,
+    OuterHeaders, PqFloor, RelayBackoff, RelayProbe, RelaySelector, Request, Response,
+    SignedConfigUrlRule, SizeGuard, Suite, SuiteKeyConfig, GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES,
     MAX_THIRD_PARTY_HOSTS_BYTES,
 };
 
@@ -127,6 +127,10 @@ pub struct Client {
     /// The network's configuration when it has a relay weights key: the envelopes fetched are
     /// checked for its block (also with a single relay, for the diagnostics).
     weights_config: Option<Box<crate::OhttpConfig>>,
+    /// The lowest suite level a key document must offer ([`crate::OhttpConfig::pq_floor`]
+    /// with [`Client::for_network`], else [`PqFloor::None`] unless
+    /// [`Client::with_pq_floor`] sets one).
+    pq_floor: PqFloor,
     http: reqwest::Client,
     config: Mutex<KeyCache>,
 }
@@ -222,31 +226,32 @@ impl KeyCache {
     /// refused (the fetch may have brought that one back): the cache is left as that change
     /// made it, and the request seals to the kept configuration if usable, else to what it
     /// fetched.
-    fn install(&mut self, generation: u64, fetched: Fetched, now: u64) -> KeyConfig {
+    fn install(&mut self, generation: u64, fetched: Fetched, now: u64) -> SuiteKeyConfig {
         if self.generation != generation {
-            if let Some(other) = self.kept.filter(|f| f.usable(now)) {
-                return other.config;
+            if let Some(other) = self.kept.as_ref().filter(|f| f.usable(now)) {
+                return other.config.clone();
             }
             return fetched.config;
         }
+        let config = fetched.config.clone();
         self.kept = Some(fetched);
         self.generation += 1;
-        fetched.config
+        config
     }
 
     /// Drops the kept configuration after the gateway refused `sealed_to`, only if it is still
     /// the one kept (another request may have installed a newer one meanwhile).
-    fn drop_refused(&mut self, sealed_to: &KeyConfig) {
-        if self.kept.is_some_and(|f| f.config == *sealed_to) {
+    fn drop_refused(&mut self, sealed_to: &SuiteKeyConfig) {
+        if self.kept.as_ref().is_some_and(|f| f.config == *sealed_to) {
             self.kept = None;
             self.generation += 1;
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Fetched {
-    config: KeyConfig,
+    config: SuiteKeyConfig,
     /// The end of the configuration's cache life, in Unix seconds: a signed one's `not_after`,
     /// an unsigned one's fetch time plus its `max-age` (or 5 minutes).
     not_after: Option<u64>,
@@ -388,7 +393,39 @@ impl Client {
         if config.relay_weights_key().is_some() {
             client.weights_config = Some(Box::new(config.clone()));
         }
+        client.pq_floor = config.pq_floor();
         Ok(client)
+    }
+
+    /// This client with its post-quantum floor raised to `floor`
+    /// ([`crate::OhttpConfig::with_pq_floor`] describes it): the floor becomes the higher of
+    /// the one it had ([`Client::for_network`] takes the network configuration's) and `floor`,
+    /// so this never lowers it. A kept key configuration below the new floor is dropped, so the
+    /// next request fetches the key document again; every configuration is also checked against
+    /// the floor before a request is sealed to it.
+    ///
+    /// With [`PqFloor::Pq1`] a key document without a hybrid configuration is refused. The
+    /// signed key document of today's gateways (the `/ohttp-configs/signed` envelope, its first
+    /// version) lists the classic configuration only, so a client with the floor `pq1` fails
+    /// closed against it (no OHTTP, never classic) until the gateway serves the next envelope
+    /// version, which only clients with the hybrid suite request.
+    pub fn with_pq_floor(mut self, floor: PqFloor) -> Self {
+        self.pq_floor = self.pq_floor.max(floor);
+        let cache = self.config.get_mut().unwrap_or_else(|e| e.into_inner());
+        if cache
+            .kept
+            .as_ref()
+            .is_some_and(|f| !self.pq_floor.admits(f.config.suite()))
+        {
+            cache.kept = None;
+            cache.generation += 1;
+        }
+        self
+    }
+
+    /// The client's post-quantum floor ([`Client::with_pq_floor`]).
+    pub fn pq_floor(&self) -> PqFloor {
+        self.pq_floor
     }
 
     /// A client without the checks of [`Client::new`]: `http://` URLs and the unsigned source
@@ -457,6 +494,7 @@ impl Client {
             other_key_urls: Vec::new(),
             other_key_relays: Vec::new(),
             weights_config: None,
+            pq_floor: PqFloor::None,
             http,
             config: Mutex::new(KeyCache::default()),
         })
@@ -560,13 +598,16 @@ impl Client {
         // `Duration::MAX` for "no timeout"): the timeout is capped, and the sum is checked.
         let now = Instant::now();
         let deadline = now.checked_add(timeout.min(MAX_TIMEOUT)).unwrap_or(now);
-        let mut stream = self.send_stream_once(request, deadline).await?;
+        // The suite of the first attempt: a retry within this call is sealed under the same
+        // suite, or not sent (`send_stream_once`).
+        let mut pin = SuitePin::new();
+        let mut stream = self.send_stream_once(request, deadline, &mut pin).await?;
         match stream.next().await {
             Some(Ok(ResponseEvent::Head { status, headers }))
                 if crate::freshness::is_rejection(status, &headers) =>
             {
                 drop(stream);
-                self.send_stream_once(request, deadline).await
+                self.send_stream_once(request, deadline, &mut pin).await
             }
             Some(Ok(event)) => {
                 stream.pending.push_front(event);
@@ -580,13 +621,27 @@ impl Client {
     /// One exchange: the outer loop (key configuration, outer status
     /// and media type), within `deadline`. Encoded here, so that every call carries a current
     /// `ohttp-freshness` stamp.
+    ///
+    /// `pin` holds the suite the call's first attempt was sealed under (none before it): every
+    /// later attempt of the same call must use it, else the call fails with
+    /// [`Error::KeyConfig`] and nothing more is sent (a request is never sent again under
+    /// another configuration's suite). Every configuration is checked against the client's
+    /// post-quantum floor before anything is sealed to it; the suite is pinned once the request
+    /// is sealed (the same checks as every checked sealing of the crate).
     async fn send_stream_once(
         &self,
         request: &Request,
         deadline: Instant,
+        pin: &mut SuitePin,
     ) -> Result<ResponseStream, Error> {
         let remaining = || deadline.saturating_duration_since(Instant::now());
-        let encoded = encode_request(request)?;
+        // Encoded for the classic suite first, so that a request that cannot be framed fails
+        // before anything is fetched; encoded again if the key is of another suite (whose
+        // padding differs).
+        let mut encoded = (
+            Suite::X25519HkdfSha256Aes128Gcm,
+            encode_for(request, Suite::X25519HkdfSha256Aes128Gcm)?,
+        );
         // Whether the request has moved to another relay already: at most once.
         let mut moved = false;
         // With a relay weights key, the key configuration first: the envelope may carry the
@@ -611,8 +666,13 @@ impl Client {
                 }
             }
             let config = self.key_config(remaining()).await?;
+            check_suite(config.suite(), self.pq_floor, pin)?;
+            if encoded.0 != config.suite() {
+                encoded = (config.suite(), encode_for(request, config.suite())?);
+            }
             // Sealed afresh on every attempt: the gateway answers a repeated nonce with 409.
-            let (sealed, opener) = encapsulate_chunked_request(&config, &encoded)?;
+            let (sealed, opener) = encapsulate_chunked_request_for(&config, &encoded.1)?;
+            pin.pin(config.suite())?;
             // Refused here as the relay would refuse it, before anything is uploaded.
             if check_size(sealed.len(), Some(GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES)).is_err() {
                 return Err(Error::Refused { status: 413 });
@@ -727,11 +787,15 @@ impl Client {
 
     /// The key configuration to seal to: the one kept, or a fresh one when none is kept (the
     /// gateway refused it, see `send_stream_once`) or it expired.
-    async fn key_config(&self, timeout: Duration) -> Result<KeyConfig, Error> {
+    async fn key_config(&self, timeout: Duration) -> Result<SuiteKeyConfig, Error> {
         let generation = {
             let cache = self.config.lock().expect("never poisoned");
-            if let Some(fetched) = cache.kept.filter(|f| f.usable(unix_now())) {
-                return Ok(fetched.config);
+            if let Some(fetched) = cache
+                .kept
+                .as_ref()
+                .filter(|f| f.usable(unix_now()) && self.pq_floor.admits(f.config.suite()))
+            {
+                return Ok(fetched.config.clone());
             }
             cache.generation
         };
@@ -826,7 +890,7 @@ impl Client {
         match &self.keys {
             #[cfg(feature = "insecure-plain-key-config")]
             KeyConfigSource::Plain { .. } => Ok(Fetched {
-                config: KeyConfig::select(&body)?,
+                config: SuiteKeyConfig::select(&body, self.pq_floor)?,
                 not_after: Some(unix_now().saturating_add(max_age)),
             }),
             KeyConfigSource::Signed {
@@ -846,11 +910,23 @@ impl Client {
                     );
                 }
                 Ok(Fetched {
-                    config: KeyConfig::select(&keys.document)?,
+                    config: SuiteKeyConfig::select(&keys.document, self.pq_floor)?,
                     not_after: Some(keys.not_after),
                 })
             }
         }
+    }
+}
+
+/// `request` encoded for `suite`; one above the suite-independent content cap
+/// ([`crate::MAX_REQUEST_CONTENT_BYTES`]) fails as the relay would refuse it (an outer 413),
+/// before anything is sent and before it is encoded.
+fn encode_for(request: &Request, suite: Suite) -> Result<Vec<u8>, Error> {
+    match encode_request_for_suite(request, suite) {
+        Err(Error::TooLarge { max }) if max == crate::MAX_REQUEST_CONTENT_BYTES => {
+            Err(Error::Refused { status: 413 })
+        }
+        other => other,
     }
 }
 
@@ -993,6 +1069,7 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::KeyConfig;
 
     #[test]
     fn a_key_configuration_source_debug_shows_no_value() {
@@ -1029,9 +1106,12 @@ mod tests {
 
     #[test]
     fn a_signed_configuration_is_used_until_it_expires() {
-        let config = KeyConfig::select(&crate::encapsulation::tests::usable_document()).unwrap();
+        let config: SuiteKeyConfig =
+            KeyConfig::select(&crate::encapsulation::tests::usable_document())
+                .unwrap()
+                .into();
         let signed = Fetched {
-            config,
+            config: config.clone(),
             not_after: Some(1_000),
         };
         assert!(signed.usable(999));
@@ -1871,9 +1951,53 @@ mod tests {
             *byte = seed;
         }
         Fetched {
-            config: KeyConfig::select(&document).unwrap(),
+            config: KeyConfig::select(&document).unwrap().into(),
             not_after: Some(not_after),
         }
+    }
+
+    /// Raising the floor drops a kept classic configuration and never lowers the floor: a
+    /// client that cached X25519 and is then moved to `pq1` does not seal to the cached key.
+    #[test]
+    fn raising_the_floor_drops_a_kept_classic_configuration() {
+        let source = KeyConfigSource::Signed {
+            url: "https://relay.example/ohttp-configs/signed".to_string(),
+            network: Network::Testnet,
+            signer: ed25519_dalek::SigningKey::from_bytes(&[3; 32]).verifying_key(),
+        };
+        let client = Client::new("https://relay.example/relay", source).unwrap();
+        assert_eq!(client.pq_floor(), PqFloor::None);
+        let far = unix_now() + 3_600;
+        {
+            let mut cache = client.config.lock().unwrap();
+            let generation = cache.generation;
+            cache.install(generation, fetched(1, far), unix_now());
+            assert!(cache.kept.is_some());
+        }
+        // `none` keeps it.
+        let client = client.with_pq_floor(PqFloor::None);
+        assert!(client.config.lock().unwrap().kept.is_some());
+        let client = client.with_pq_floor(PqFloor::Pq1);
+        assert_eq!(client.pq_floor(), PqFloor::Pq1);
+        {
+            let mut cache = client.config.lock().unwrap();
+            assert!(cache.kept.is_none(), "the classic key was kept under pq1");
+            // A classic key installed later (a fetch that began before) is never handed out.
+            let generation = cache.generation;
+            cache.install(generation, fetched(2, far), unix_now());
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Not used: the kept classic key is below the floor, so a fetch is attempted (and
+        // fails here, there is no gateway), never a seal to the classic key.
+        assert!(runtime
+            .block_on(client.key_config(Duration::from_millis(50)))
+            .is_err());
+        // The floor is never lowered.
+        let client = client.with_pq_floor(PqFloor::None);
+        assert_eq!(client.pq_floor(), PqFloor::Pq1);
     }
 
     /// A fetch installs what it brought only if nothing changed the cache while it ran.
@@ -1882,25 +2006,25 @@ mod tests {
         let (k1, k2, k3) = (fetched(1, 1_000), fetched(2, 1_000), fetched(3, 1_000));
         // Two fetches begin at generation 0; the first to finish installs.
         let mut cache = KeyCache::default();
-        assert_eq!(cache.install(0, k1, 10), k1.config);
+        assert_eq!(cache.install(0, k1.clone(), 10), k1.config);
         assert_eq!(cache.generation, 1);
         // The slower one, with an older key, does not overwrite it, and seals to the kept one.
         assert_eq!(cache.install(0, k2, 10), k1.config);
-        assert_eq!(cache.kept.unwrap().config, k1.config);
+        assert_eq!(cache.kept.as_ref().unwrap().config, k1.config);
         // A refusal of k1 drops it; a fetch that began before the drop and brings k1 back does
         // not cache it (it seals to what it fetched, nothing usable being kept).
         let generation = cache.generation;
         cache.drop_refused(&k1.config);
         assert!(cache.kept.is_none());
-        assert_eq!(cache.install(generation, k1, 10), k1.config);
+        assert_eq!(cache.install(generation, k1.clone(), 10), k1.config);
         assert!(cache.kept.is_none(), "a dropped key came back");
         // A fetch that began after the drop installs.
         let generation = cache.generation;
-        assert_eq!(cache.install(generation, k3, 10), k3.config);
-        assert_eq!(cache.kept.unwrap().config, k3.config);
+        assert_eq!(cache.install(generation, k3.clone(), 10), k3.config);
+        assert_eq!(cache.kept.as_ref().unwrap().config, k3.config);
         // A late refusal of a key no longer kept drops nothing.
         cache.drop_refused(&k1.config);
-        assert_eq!(cache.kept.unwrap().config, k3.config);
+        assert_eq!(cache.kept.as_ref().unwrap().config, k3.config);
     }
 
     /// An HTTP/2 relay that takes a request and then refuses its stream (`REFUSED_STREAM`)

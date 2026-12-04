@@ -16,9 +16,10 @@
 
 //! Chunked OHTTP (draft-ietf-ohai-chunked-ohttp-08) — request decapsulation.
 //!
-//! Responses are sealed by `chunked_stream::encode_response_stream`.
+//! Responses are sealed by `chunked_stream::encode_response_stream`. Both suites of `hpke.rs`
+//! use this framing; only `Nenc`, the KDF, the AEAD and `max(Nn, Nk)` differ.
 
-use crate::hpke::{self, KeyState, ResponseContext};
+use crate::hpke::{KeyState, ResponseContext, Suite};
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 
@@ -45,6 +46,43 @@ pub struct OpenedRequest {
     pub replay_id: [u8; 32],
 }
 
+/// The checks of an Encapsulated Request that cost no KEM work, in this order: the header is
+/// complete, it names a suite the gateway speaks, its key id is a key of that suite, and the
+/// body holds at least the suite's shortest request (`hdr`, the exact `Nenc` bytes of `enc`, an
+/// empty final chunk). Returns the suite. [`open_chunked_request`] makes them
+/// first; the gateway also makes them before a request may wait for a decapsulation slot, so a
+/// request that names nothing the gateway holds is refused before it costs anything else.
+pub fn precheck(body: &[u8], key_state: &KeyState) -> Result<Suite> {
+    let truncated = |need: usize| {
+        anyhow!("truncated: {need} bytes needed, {} remain", body.len())
+            .context("Failed to read chunked request header")
+    };
+    let hdr = body.get(..HDR_LEN).ok_or_else(|| truncated(HDR_LEN))?;
+    let kem_id = u16::from_be_bytes([hdr[1], hdr[2]]);
+    let kdf_id = u16::from_be_bytes([hdr[3], hdr[4]]);
+    let aead_id = u16::from_be_bytes([hdr[5], hdr[6]]);
+    let Some(suite) = Suite::from_ids(kem_id, kdf_id, aead_id) else {
+        return Err(anyhow!(
+            "Unsupported HPKE suite kem=0x{:04x} kdf=0x{:04x} aead=0x{:04x}",
+            kem_id,
+            kdf_id,
+            aead_id
+        ));
+    };
+    let suite = key_state.suite_of(hdr[0], suite)?;
+    if body.len() < HDR_LEN + suite.n_enc() {
+        return Err(truncated(HDR_LEN + suite.n_enc()));
+    }
+    if body.len() < suite.min_request_len() {
+        return Err(anyhow!(
+            "Encapsulated request of {} bytes is shorter than any request of the {} suite",
+            body.len(),
+            suite.label()
+        ));
+    }
+    Ok(suite)
+}
+
 /// Open a chunked OHTTP request (draft-ietf-ohai-chunked-ohttp-08 §4, §6.1).
 ///
 /// The request format is:
@@ -68,33 +106,19 @@ pub struct OpenedRequest {
 /// `MAX_ENCAPSULATED_REQUEST_BYTES`). Every declared length is checked against the bytes that
 /// remain before it is used, so nothing is allocated from a declared length.
 pub fn open_chunked_request(body: &[u8], key_state: &KeyState) -> Result<OpenedRequest> {
-    let mut rest = body;
-
-    // Read and validate the header
-    let header = take(&mut rest, (HDR_LEN + hpke::N_ENC) as u64)
-        .context("Failed to read chunked request header")?;
-
+    // The cheap checks first: header, suite, key id, exact `Nenc`, shortest request.
+    let suite = precheck(body, key_state)?;
+    // `precheck` checked that the header and `enc` are there.
+    let (header, mut rest) = body.split_at(HDR_LEN + suite.n_enc());
     let hdr = &header[..HDR_LEN];
-    let kem_id = u16::from_be_bytes([hdr[1], hdr[2]]);
-    let kdf_id = u16::from_be_bytes([hdr[3], hdr[4]]);
-    let aead_id = u16::from_be_bytes([hdr[5], hdr[6]]);
-
-    if kem_id != hpke::KEM_ID || kdf_id != hpke::KDF_ID || aead_id != hpke::AEAD_ID {
-        return Err(anyhow!(
-            "Unsupported HPKE suite kem=0x{:04x} kdf=0x{:04x} aead=0x{:04x}",
-            kem_id,
-            kdf_id,
-            aead_id
-        ));
-    }
-
     let enc = &header[HDR_LEN..];
-    let key_id = hdr[0];
 
     // Set up HPKE decapsulation context
-    let (mut open_chunk, secret) = key_state.setup_chunked_decapsulation(key_id, hdr, enc)?;
+    let (mut open_chunk, secret, suite) =
+        key_state.setup_chunked_decapsulation(hdr[0], hdr, enc)?;
     // Built at once: every later error drops it, which clears the exported secret.
     let response_ctx = ResponseContext {
+        suite,
         enc: enc.to_vec(),
         secret,
     };
@@ -104,7 +128,12 @@ pub fn open_chunked_request(body: &[u8], key_state: &KeyState) -> Result<OpenedR
 
     // Decrypt chunks (the plaintext grows only by chunks that opened)
     let mut plaintext = Vec::new();
+    let mut chunks = 0u64;
     loop {
+        chunks += 1;
+        if chunks > MAX_REQUEST_CHUNKS {
+            return Err(anyhow!("More than {MAX_REQUEST_CHUNKS} request chunks"));
+        }
         let chunk_len = read_varint(&mut rest)?;
 
         if chunk_len == 0 {
@@ -137,6 +166,15 @@ pub fn open_chunked_request(body: &[u8], key_state: &KeyState) -> Result<OpenedR
         replay_id: identity.finalize().into(),
     })
 }
+
+/// The largest Encapsulated Request the gateway reads and opens (its body limit; ZIP: gateways
+/// and relays accept at least 10 MiB).
+pub const MAX_ENCAPSULATED_REQUEST_BYTES: usize = 10 * 1024 * 1024;
+
+/// The most chunks a request may have, the final one included: as many as a request at the
+/// size limit holds at the smallest chunk (a 1-byte length prefix, 1 byte of plaintext and the
+/// 16-byte tag), plus the final chunk. Far below the HPKE sequence number's limit.
+pub const MAX_REQUEST_CHUNKS: u64 = (MAX_ENCAPSULATED_REQUEST_BYTES / 18) as u64 + 1;
 
 /// The next `n` bytes of `rest`, or an error when fewer remain.
 fn take<'a>(rest: &mut &'a [u8], n: u64) -> Result<&'a [u8]> {
@@ -203,6 +241,7 @@ fn canonical_varint(value: u64) -> Varint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hpke;
     use ::hpke::{
         aead::AesGcm128, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, Kem, OpModeS,
         Serializable,

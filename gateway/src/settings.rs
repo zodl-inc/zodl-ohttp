@@ -142,6 +142,20 @@ const fn store(env: &'static str, kind: Kind) -> Setting {
     }
 }
 
+/// The variables of the secret settings (keys, the signing seed, relay and forwarding secrets,
+/// the Flexa key): the gateway reads them from secret files only, never from an environment.
+pub fn secret_variables() -> impl Iterator<Item = &'static str> {
+    SETTINGS
+        .iter()
+        .filter(|s| s.secret == SecretUse::Required)
+        .map(|s| s.env)
+}
+
+/// Whether `var` is the variable of a secret setting ([`secret_variables`]).
+pub fn is_secret_variable(var: &str) -> bool {
+    secret_variables().any(|v| v == var)
+}
+
 const fn secret(env: &'static str, place: Place) -> Setting {
     Setting {
         env,

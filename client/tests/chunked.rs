@@ -25,8 +25,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use zodl_ohttp_client::{
-    collect_response, encapsulate_chunked_request, encapsulate_chunked_request_with_rng,
-    ChunkedResponseDecoder, ChunkedResponseOpener, Error, KeyConfig, ResponseEvent,
+    collect_response, encapsulate_chunked_request, encapsulate_chunked_request_checked,
+    encapsulate_chunked_request_for, encapsulate_chunked_request_for_with_rng,
+    encapsulate_chunked_request_with_rng, encapsulate_request_checked, prepare_chunked_request_for,
+    prepare_chunked_request_for_with_rng, ChunkedResponseDecoder, ChunkedResponseOpener, Error,
+    KeyConfig, PqFloor, PreparedChunkedRequest, Request, ResponseEvent, Suite, SuiteKeyConfig,
+    SuitePin,
 };
 
 use zodl_ohttp_gateway::{
@@ -35,6 +39,17 @@ use zodl_ohttp_gateway::{
     hpke::{KeyState, ResponseContext},
     ohttp_chunked::{open_chunked_request, OpenedRequest},
 };
+
+/// The gateway's opening of `sealed` (`open_chunked_request`): the plaintext and the response
+/// context.
+fn open_plaintext(sealed: &[u8], gateway: &KeyState) -> anyhow::Result<(Vec<u8>, ResponseContext)> {
+    let OpenedRequest {
+        plaintext,
+        response_ctx,
+        ..
+    } = open_chunked_request(sealed, gateway)?;
+    Ok((plaintext, response_ctx))
+}
 
 /// The gateway's configuration with only its HPKE keys set.
 fn gateway_config(key_id: u8, private_key_hex: &str) -> Config {
@@ -274,6 +289,7 @@ async fn an_unpadded_response_decodes() {
         Duration::from_millis(50),
         "test".to_string(),
         false,
+        64 << 20,
     )
     .map(|r| r.unwrap())
     .collect()
@@ -426,7 +442,7 @@ async fn an_empty_non_final_chunk_is_refused() {
     let (ctx, opener) = exchange(&gateway).await;
     let nonce = [0x5au8; 16];
     let (aead_key, base_nonce) = ctx.derive_chunked_keys(&nonce).unwrap();
-    let cipher = Aes128Gcm::new_from_slice(&aead_key).unwrap();
+    let cipher = Aes128Gcm::new_from_slice(aead_key.as_slice()).unwrap();
     let seal = |counter: u64, msg: &[u8], aad: &[u8]| {
         cipher
             .encrypt(
@@ -945,4 +961,577 @@ fn malformed_key_documents_are_refused_with_pinned_errors() {
     };
     assert_eq!(e.to_string(), "sealing failed: Encapsulation failed");
     assert!(seed.0.is_none());
+}
+
+// ---- The hybrid suite (MLKEM1024-P384, HKDF-SHA384, AES-256-GCM) against the gateway -------
+
+/// The hybrid key of the pinned vector: a 32-byte seed in the gateway's tagged key format.
+const PINNED_HYBRID_SEED: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+const PINNED_HYBRID_KEY_ID: u8 = 9;
+/// SHA-256 of the gateway's document of every advertised key (the classic entry of
+/// [`PINNED_KEY_DOCUMENT`], then the hybrid one), 1719 bytes.
+const PINNED_ALL_DOCUMENT_SHA256: &str =
+    "d08d0271987214afd77382104ec97f60c5b2f76570736c183e38225ecaae893c";
+/// The 80 bytes the sender's encapsulation draws (`ikmE`: 32 for ML-KEM, 48 for P-384).
+fn pinned_hybrid_ikm() -> Vec<u8> {
+    (0u8..80).collect()
+}
+const PINNED_HYBRID_REQUEST: &[u8] = b"a pinned hybrid request";
+/// SHA-256 of the sealed request (`hdr || enc(1665) || chunk || final chunk`, 1729 bytes).
+const PINNED_HYBRID_SEALED_REQUEST_SHA256: &str =
+    "30d2e8263dd2f34789d5c4abc2904d6864e7e0086b3867226a725b07417cd48d";
+const PINNED_HYBRID_RESPONSE_NONCE: [u8; 32] = [0x5a; 32];
+const PINNED_HYBRID_RESPONSE: &[u8] = b"a pinned hybrid response";
+/// `response_nonce(32) || varint(len) || Seal(response) || varint(0) || Seal("", "final")`.
+const PINNED_HYBRID_SEALED_RESPONSE: &str =
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a289e2819e6e381558d58ed5384413a8cf30ceb118710c9990e6ace822dbef6baed35e639569901061d00f2f16cc33affd4bb0f2f8a33a6945fb7";
+
+fn hybrid_key_state() -> KeyState {
+    KeyState::from_keys(
+        &[
+            (PINNED_KEY_ID, PINNED_PRIVATE_KEY.to_string()),
+            (
+                PINNED_HYBRID_KEY_ID,
+                format!("mlkem1024-p384.hpkepq04:{PINNED_HYBRID_SEED}"),
+            ),
+        ],
+        &[],
+    )
+    .unwrap()
+}
+
+/// Yields its bytes in order and fails the test past their end.
+struct FixedBytes(Vec<u8>);
+
+impl rand_core::RngCore for FixedBytes {
+    fn next_u32(&mut self) -> u32 {
+        unimplemented!("the sender reads bytes")
+    }
+    fn next_u64(&mut self) -> u64 {
+        unimplemented!("the sender reads bytes")
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        assert!(dest.len() <= self.0.len(), "the fixed RNG ran dry");
+        let rest = self.0.split_off(dest.len());
+        dest.copy_from_slice(&self.0);
+        self.0 = rest;
+    }
+}
+
+impl rand_core::CryptoRng for FixedBytes {}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+#[tokio::test]
+async fn the_hybrid_suite_is_pinned_byte_for_byte() {
+    let gateway = hybrid_key_state();
+    // The document of today's clients is unchanged by the hybrid key.
+    assert_eq!(hex::encode(gateway.public_config()), PINNED_KEY_DOCUMENT);
+    assert_eq!(gateway.fingerprint(), PINNED_FINGERPRINT);
+    let all = gateway.public_config_all();
+    assert_eq!(all.len(), 43 + 1676);
+    assert_eq!(
+        hex::encode(&all[..43]),
+        PINNED_KEY_DOCUMENT,
+        "classic first"
+    );
+    assert_eq!(sha256_hex(&all), PINNED_ALL_DOCUMENT_SHA256);
+
+    let config = SuiteKeyConfig::select(&all, PqFloor::None).unwrap();
+    assert_eq!(config.suite(), Suite::MlKem1024P384HkdfSha384Aes256Gcm);
+    assert_eq!(config.key_id(), PINNED_HYBRID_KEY_ID);
+    let mut ikm = FixedBytes(pinned_hybrid_ikm());
+    let (sealed, opener) =
+        encapsulate_chunked_request_for_with_rng(&config, PINNED_HYBRID_REQUEST, &mut ikm).unwrap();
+    assert!(ikm.0.is_empty(), "the sender used all of ikmE");
+    assert_eq!(sealed.len(), 7 + 1665 + 1 + 23 + 16 + 1 + 16);
+    assert_eq!(sha256_hex(&sealed), PINNED_HYBRID_SEALED_REQUEST_SHA256);
+
+    let (opened, response_ctx) = open_plaintext(&sealed[..], &gateway).unwrap();
+    assert_eq!(opened, PINNED_HYBRID_REQUEST);
+    let mut sealer = zodl_ohttp_gateway::chunked_stream::ChunkSealer::new(
+        &response_ctx,
+        &PINNED_HYBRID_RESPONSE_NONCE,
+    )
+    .unwrap();
+    let mut response = PINNED_HYBRID_RESPONSE_NONCE.to_vec();
+    response.extend_from_slice(&sealer.seal(PINNED_HYBRID_RESPONSE, false).unwrap());
+    response.extend_from_slice(&sealer.seal(&[], true).unwrap());
+    assert_eq!(hex::encode(&response), PINNED_HYBRID_SEALED_RESPONSE);
+    assert_eq!(opener.open(&response).unwrap(), PINNED_HYBRID_RESPONSE);
+
+    // A 16-byte nonce is not a hybrid response, and a 32-byte one is not a classic response.
+    let mut short = vec![0x5a; 16];
+    short.extend_from_slice(&response[32..]);
+    assert!(opener.open(&short).is_err());
+    assert!(
+        zodl_ohttp_gateway::chunked_stream::ChunkSealer::new(&response_ctx, &[0x5a; 16]).is_err()
+    );
+    let (classic_ctx, classic_opener) = exchange(&key_state(4)).await;
+    assert!(
+        zodl_ohttp_gateway::chunked_stream::ChunkSealer::new(&classic_ctx, &[0x5a; 32]).is_err()
+    );
+    let mut classic_sealer =
+        zodl_ohttp_gateway::chunked_stream::ChunkSealer::new(&classic_ctx, &[0x5a; 16]).unwrap();
+    let mut classic_wire = vec![0x5a; 32];
+    classic_wire.extend_from_slice(&classic_sealer.seal(b"x", false).unwrap());
+    classic_wire.extend_from_slice(&classic_sealer.seal(&[], true).unwrap());
+    assert!(classic_opener.open(&classic_wire).is_err());
+}
+
+/// The client prefers the hybrid configuration wherever the list puts it, never picks classic
+/// while a hybrid entry is there, and refuses a list below its floor; a client of the earlier
+/// releases (`KeyConfig::select`) picks the classic entry of the same lists.
+#[test]
+fn the_hybrid_configuration_is_chosen_wherever_it_is_listed() {
+    let gateway = hybrid_key_state();
+    let all = gateway.public_config_all();
+    let (classic, hybrid) = all.split_at(43);
+    let lists = [
+        [classic, hybrid].concat(),
+        [hybrid, classic].concat(),
+        [hybrid, classic, classic].concat(),
+        [classic, hybrid, hybrid].concat(),
+        hybrid.to_vec(),
+    ];
+    for list in &lists {
+        for floor in [PqFloor::None, PqFloor::Pq1] {
+            let config = SuiteKeyConfig::select(list, floor).unwrap();
+            assert_eq!(config.suite(), Suite::MlKem1024P384HkdfSha384Aes256Gcm);
+            assert_eq!(config.key_id(), PINNED_HYBRID_KEY_ID);
+            assert_eq!(SuiteKeyConfig::from_bytes(&config.to_bytes()), Some(config));
+        }
+        if list.len() > hybrid.len() {
+            let old = KeyConfig::select(list).unwrap();
+            assert_eq!(
+                old.key_id(),
+                PINNED_KEY_ID,
+                "earlier clients skip the hybrid entry"
+            );
+        } else {
+            assert!(KeyConfig::select(list).is_err());
+        }
+    }
+    let classic_only = SuiteKeyConfig::select(classic, PqFloor::None).unwrap();
+    assert_eq!(classic_only.suite(), Suite::X25519HkdfSha256Aes128Gcm);
+    assert_eq!(classic_only.to_bytes().len(), 33);
+    assert!(matches!(
+        SuiteKeyConfig::select(classic, PqFloor::Pq1),
+        Err(Error::KeyConfig(_))
+    ));
+    // A hybrid entry with a key HPKE refuses (an off-curve P-384 point) refuses the whole
+    // document: never a fall back to the classic entry.
+    let mut bad = all.clone();
+    let point = bad.len() - 6 - 1;
+    bad[point] ^= 0x01;
+    assert!(SuiteKeyConfig::select(&bad, PqFloor::None).is_err());
+    // A compressed point (tag 0x02) is refused too.
+    let mut compressed = all.clone();
+    let tag = compressed.len() - 6 - 97;
+    compressed[tag] = 0x02;
+    assert!(SuiteKeyConfig::select(&compressed, PqFloor::None).is_err());
+    // A hybrid entry of the wrong length is malformed.
+    let mut short = classic.to_vec();
+    short.extend_from_slice(&(1673u16).to_be_bytes());
+    short.extend_from_slice(&hybrid[2..hybrid.len() - 1]);
+    assert!(SuiteKeyConfig::select(&short, PqFloor::None).is_err());
+}
+
+/// A hybrid request opens at the gateway, and the gateway's streaming encoder seals a response
+/// the client decodes, padded to the same length as the classic suite's response of the same
+/// content (or one whole chunk longer, at the spill).
+#[tokio::test]
+async fn hybrid_responses_stream_and_match_classic_lengths() {
+    let gateway = hybrid_key_state();
+    let all = gateway.public_config_all();
+    let hybrid_config = SuiteKeyConfig::select(&all, PqFloor::Pq1).unwrap();
+    let classic_config: SuiteKeyConfig = KeyConfig::select(&all).unwrap().into();
+    let chunk_size = 1024;
+    let mut spills = 0;
+    for body_len in (0..2 * chunk_size).step_by(7).chain(990..1060) {
+        let body = vec![0xabu8; body_len];
+        let mut lengths = Vec::new();
+        for config in [&classic_config, &hybrid_config] {
+            let (sealed, opener) = encapsulate_chunked_request_for(config, b"request").unwrap();
+            let (_, ctx) = open_plaintext(&sealed[..], &gateway).unwrap();
+            assert_eq!(ctx.suite().label(), config.suite().name());
+            let wire: Vec<u8> = encode_response_stream_padded(
+                ctx,
+                200,
+                vec![("content-type".to_string(), "application/grpc".to_string())],
+                futures_util::stream::iter([
+                    Ok(UpFrame::Data(Bytes::from(body.clone()))),
+                    Ok(UpFrame::Trailers(grpc_trailers())),
+                ]),
+                chunk_size,
+                Duration::from_secs(3600),
+                "test".to_string(),
+                true,
+                64 << 20,
+            )
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+            let mut decoder = opener.decoder();
+            let mut events = decoder.push(&wire).unwrap();
+            events.extend(decoder.finish().unwrap());
+            let response = collect_response(events).unwrap();
+            assert_eq!(response.body, body, "{body_len}");
+            lengths.push(wire.len());
+        }
+        let (classic, hybrid) = (lengths[0], lengths[1]);
+        if classic == hybrid {
+            continue;
+        }
+        // The spill: one more full chunk (varint(len) of 2 bytes, the chunk and its tag).
+        assert_eq!(hybrid, classic + 2 + chunk_size + 16, "{body_len}");
+        spills += 1;
+    }
+    assert!(spills > 0, "the spill window was crossed");
+}
+
+// ---- Prepared sender contexts (`prepare_chunked_request_for`) -----------------------------
+
+/// A gateway's response to `sealed`: opened there, answered with `response` under `nonce`.
+async fn answer(gateway: &KeyState, sealed: &[u8], nonce: &[u8], response: &[u8]) -> Vec<u8> {
+    let (_, response_ctx) = open_plaintext(sealed, gateway).unwrap();
+    let mut sealer =
+        zodl_ohttp_gateway::chunked_stream::ChunkSealer::new(&response_ctx, nonce).unwrap();
+    let mut wire = nonce.to_vec();
+    wire.extend_from_slice(&sealer.seal(response, false).unwrap());
+    wire.extend_from_slice(&sealer.seal(&[], true).unwrap());
+    wire
+}
+
+/// A prepared context seals the pinned vectors of both suites from the same draws (the strict
+/// RNGs fail on any other read), and its opener opens the pinned responses: the response secret
+/// exported at prepare time is the one exported after the seals.
+#[tokio::test]
+async fn a_prepared_context_reproduces_the_pinned_vectors() {
+    let gateway = pinned_gateway();
+    let classic: SuiteKeyConfig = KeyConfig::select(&gateway.public_config()).unwrap().into();
+    for (seed, request, want, response) in [
+        (
+            PINNED_IKM,
+            PINNED_REQUEST,
+            PINNED_SEALED_REQUEST,
+            Some(PINNED_SEALED_RESPONSE),
+        ),
+        (pinned_seed(0x40), &b""[..], PINNED_EMPTY_REQUEST, None),
+    ] {
+        let mut ikm = PinnedIkm(Some(seed));
+        let prepared = prepare_chunked_request_for_with_rng(&classic, &mut ikm).unwrap();
+        assert!(
+            ikm.0.is_none(),
+            "the ephemeral seed is drawn at prepare time"
+        );
+        let (sealed, opener) = prepared.seal_unchecked(request).unwrap();
+        assert_eq!(hex::encode(&sealed), want);
+        if let Some(response) = response {
+            assert_eq!(
+                opener.open(&hex::decode(response).unwrap()).unwrap(),
+                PINNED_RESPONSE
+            );
+        }
+    }
+
+    let gateway = hybrid_key_state();
+    let hybrid = SuiteKeyConfig::select(&gateway.public_config_all(), PqFloor::Pq1).unwrap();
+    let mut ikm = FixedBytes(pinned_hybrid_ikm());
+    let prepared = prepare_chunked_request_for_with_rng(&hybrid, &mut ikm).unwrap();
+    assert!(ikm.0.is_empty(), "all of ikmE is drawn at prepare time");
+    let (sealed, opener) = prepared.seal_unchecked(PINNED_HYBRID_REQUEST).unwrap();
+    assert_eq!(sha256_hex(&sealed), PINNED_HYBRID_SEALED_REQUEST_SHA256);
+    assert_eq!(
+        opener
+            .open(&hex::decode(PINNED_HYBRID_SEALED_RESPONSE).unwrap())
+            .unwrap(),
+        PINNED_HYBRID_RESPONSE
+    );
+}
+
+/// Contexts prepared on one thread are sealed on others (a pool filled in the background):
+/// every request opens at the gateway and every response at the client, in both suites, and no
+/// two contexts share an encapsulated key.
+#[tokio::test]
+async fn prepared_contexts_move_to_other_threads_and_round_trip() {
+    let gateway = hybrid_key_state();
+    let all = gateway.public_config_all();
+    let hybrid = SuiteKeyConfig::select(&all, PqFloor::Pq1).unwrap();
+    let classic: SuiteKeyConfig = KeyConfig::select(&all).unwrap().into();
+    let mut encs = std::collections::HashSet::new();
+    for config in [&classic, &hybrid] {
+        let pool: Vec<PreparedChunkedRequest> = (0..4)
+            .map(|_| prepare_chunked_request_for(config).unwrap())
+            .collect();
+        let sealed: Vec<(Vec<u8>, ChunkedResponseOpener)> = pool
+            .into_iter()
+            .enumerate()
+            .map(|(i, prepared)| {
+                std::thread::spawn(move || {
+                    prepared.seal_unchecked(format!("request {i}").as_bytes())
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap().unwrap())
+            .collect();
+        let enc_len = config.suite().n_enc();
+        let nonce = vec![0x42; config.suite().response_nonce_len()];
+        for (i, (request, opener)) in sealed.iter().enumerate() {
+            assert_eq!(opener.suite(), config.suite());
+            assert!(encs.insert(request[7..7 + enc_len].to_vec()), "a fresh enc");
+            let (opened, _) = open_plaintext(&request[..], &gateway).unwrap();
+            assert_eq!(opened, format!("request {i}").as_bytes());
+            let wire = answer(&gateway, request, &nonce, b"response").await;
+            assert_eq!(opener.open(&wire).unwrap(), b"response");
+        }
+    }
+}
+
+/// A context is only sealed with `seal_for` under the configuration it was prepared for: after
+/// a key rotation (a new key id, or a new key under the same id) or a change of suite it is
+/// refused with `Error::KeyConfig` and nothing is sealed. Sealed regardless with `seal_unchecked`, its
+/// request does not open at the rotated gateway, which is why a pool discards its contexts.
+#[tokio::test]
+async fn a_context_of_a_replaced_key_configuration_is_refused() {
+    let gateway_a = hybrid_key_state();
+    let all_a = gateway_a.public_config_all();
+    let a = SuiteKeyConfig::select(&all_a, PqFloor::Pq1).unwrap();
+    let classic_a: SuiteKeyConfig = KeyConfig::select(&all_a).unwrap().into();
+    let rotated = |key_id: u8| {
+        KeyState::from_keys(
+            &[
+                (PINNED_KEY_ID, PINNED_PRIVATE_KEY.to_string()),
+                (
+                    key_id,
+                    format!("mlkem1024-p384.hpkepq04:{}", "c3".repeat(32)),
+                ),
+            ],
+            &[],
+        )
+        .unwrap()
+    };
+    let new_id = rotated(PINNED_HYBRID_KEY_ID + 1);
+    let same_id = rotated(PINNED_HYBRID_KEY_ID);
+    for gateway_b in [&new_id, &same_id] {
+        let b = SuiteKeyConfig::select(&gateway_b.public_config_all(), PqFloor::Pq1).unwrap();
+        assert_ne!(a, b);
+        let prepared = prepare_chunked_request_for(&a).unwrap();
+        assert!(prepared.is_for(&a));
+        assert!(!prepared.is_for(&b));
+        assert!(!prepared.is_for(&classic_a));
+        assert!(matches!(
+            prepared.seal_for(&b, PqFloor::Pq1, &mut SuitePin::new(), b"request"),
+            Err(Error::KeyConfig(_))
+        ));
+        let prepared = prepare_chunked_request_for(&a).unwrap();
+        assert!(matches!(
+            prepared.seal_for(&classic_a, PqFloor::None, &mut SuitePin::new(), b"request"),
+            Err(Error::KeyConfig(_))
+        ));
+        let (stale, _) = prepare_chunked_request_for(&a)
+            .unwrap()
+            .seal_unchecked(b"request")
+            .unwrap();
+        assert!(open_plaintext(&stale[..], gateway_b).is_err());
+        // Under the configuration it was prepared for, it seals and opens.
+        let (sealed, _) = prepare_chunked_request_for(&a)
+            .unwrap()
+            .seal_for(&a, PqFloor::Pq1, &mut SuitePin::new(), b"request")
+            .unwrap();
+        let (opened, _) = open_plaintext(&sealed[..], &gateway_a).unwrap();
+        assert_eq!(opened, b"request");
+    }
+}
+
+/// A classic context is refused under the post-quantum floor `pq1` (as a classic configuration
+/// is), and accepted under `none`; a hybrid one is accepted under both.
+#[test]
+fn a_classic_context_is_refused_under_the_pq_floor() {
+    let gateway = hybrid_key_state();
+    let all = gateway.public_config_all();
+    let hybrid = SuiteKeyConfig::select(&all, PqFloor::Pq1).unwrap();
+    let classic: SuiteKeyConfig = KeyConfig::select(&all).unwrap().into();
+    let prepared = prepare_chunked_request_for(&classic).unwrap();
+    assert_eq!(prepared.suite(), Suite::X25519HkdfSha256Aes128Gcm);
+    assert!(matches!(
+        prepared.seal_for(&classic, PqFloor::Pq1, &mut SuitePin::new(), b"request"),
+        Err(Error::KeyConfig(_))
+    ));
+    let prepared = prepare_chunked_request_for(&classic).unwrap();
+    prepared
+        .seal_for(&classic, PqFloor::None, &mut SuitePin::new(), b"request")
+        .unwrap();
+    for floor in [PqFloor::None, PqFloor::Pq1] {
+        let prepared = prepare_chunked_request_for(&hybrid).unwrap();
+        assert_eq!(prepared.key_id(), PINNED_HYBRID_KEY_ID);
+        let (_, opener) = prepared
+            .seal_for(&hybrid, floor, &mut SuitePin::new(), b"request")
+            .unwrap();
+        assert_eq!(opener.suite(), Suite::MlKem1024P384HkdfSha384Aes256Gcm);
+    }
+}
+
+/// The suite of a request is pinned across its attempts, in the sans-IO path too: once a
+/// request was sealed under one suite, a later attempt under another (a configuration that
+/// changed suite between two attempts) is refused by the pooled and the inline sealing alike,
+/// and nothing is sealed; the same suite is sealed again. The pin survives a foreign-function
+/// boundary as its suite.
+#[test]
+fn the_suite_of_a_request_is_pinned_across_its_attempts() {
+    let gateway = hybrid_key_state();
+    let all = gateway.public_config_all();
+    let hybrid = SuiteKeyConfig::select(&all, PqFloor::None).unwrap();
+    let classic: SuiteKeyConfig = KeyConfig::select(&all).unwrap().into();
+    for (first, other) in [(&hybrid, &classic), (&classic, &hybrid)] {
+        let mut pin = SuitePin::new();
+        assert_eq!(pin.suite(), None);
+        prepare_chunked_request_for(first)
+            .unwrap()
+            .seal_for(first, PqFloor::None, &mut pin, b"attempt 1")
+            .unwrap();
+        assert_eq!(pin.suite(), Some(first.suite()));
+        // Another suite: refused, pooled or inline, and the pin is unchanged.
+        assert!(matches!(
+            prepare_chunked_request_for(other).unwrap().seal_for(
+                other,
+                PqFloor::None,
+                &mut pin,
+                b"attempt 2"
+            ),
+            Err(Error::KeyConfig(_))
+        ));
+        assert!(matches!(
+            encapsulate_chunked_request_checked(other, PqFloor::None, &mut pin, b"attempt 2"),
+            Err(Error::KeyConfig(_))
+        ));
+        assert_eq!(pin.suite(), Some(first.suite()));
+        // Across a foreign-function boundary: the suite alone rebuilds the pin.
+        let mut rebuilt = SuitePin::from_suite(pin.suite());
+        assert!(matches!(
+            encapsulate_request_checked(
+                other,
+                PqFloor::None,
+                &mut rebuilt,
+                &Request::new("POST", "gw.example", "/x")
+            ),
+            Err(Error::KeyConfig(_))
+        ));
+        // The same suite, inline: sealed.
+        encapsulate_chunked_request_checked(first, PqFloor::None, &mut rebuilt, b"attempt 3")
+            .unwrap();
+    }
+}
+
+/// The inline sealing of an empty pool takes the floor: a classic configuration, selected or
+/// restored from its byte form (which carries no floor), is refused under `pq1` and nothing is
+/// sealed or pinned; the hybrid one is sealed and opens at the gateway.
+#[tokio::test]
+async fn the_inline_fallback_checks_the_floor_of_a_restored_configuration() {
+    let gateway = hybrid_key_state();
+    let all = gateway.public_config_all();
+    let hybrid = SuiteKeyConfig::select(&all, PqFloor::Pq1).unwrap();
+    let classic: SuiteKeyConfig = KeyConfig::select(&all).unwrap().into();
+    let restored = SuiteKeyConfig::from_bytes(&classic.to_bytes()).unwrap();
+    for config in [&classic, &restored] {
+        let mut pin = SuitePin::new();
+        assert!(matches!(
+            encapsulate_chunked_request_checked(config, PqFloor::Pq1, &mut pin, b"request"),
+            Err(Error::KeyConfig(_))
+        ));
+        assert!(matches!(
+            prepare_chunked_request_for(config).unwrap().seal_for(
+                config,
+                PqFloor::Pq1,
+                &mut pin,
+                b"request"
+            ),
+            Err(Error::KeyConfig(_))
+        ));
+        assert_eq!(pin.suite(), None, "a refusal pins nothing");
+    }
+    let restored = SuiteKeyConfig::from_bytes(&hybrid.to_bytes()).unwrap();
+    let mut pin = SuitePin::new();
+    let (sealed, _) =
+        encapsulate_chunked_request_checked(&restored, PqFloor::Pq1, &mut pin, b"request").unwrap();
+    let (opened, _) = open_plaintext(&sealed[..], &gateway).unwrap();
+    assert_eq!(opened, b"request");
+}
+
+/// `seal_request_for` and `encapsulate_request_checked` encode the request for the suite they
+/// seal under: the sealed request of each suite has the length of the classic one of the same
+/// size class (the hybrid padding), and opens at the gateway as that suite's encoding.
+#[tokio::test]
+async fn sealing_a_request_encodes_its_padding_for_the_context_suite() {
+    let gateway = hybrid_key_state();
+    let all = gateway.public_config_all();
+    let hybrid = SuiteKeyConfig::select(&all, PqFloor::Pq1).unwrap();
+    let classic: SuiteKeyConfig = KeyConfig::select(&all).unwrap().into();
+    let request = Request::new(
+        "POST",
+        "gw.example",
+        "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo",
+    )
+    .header("content-type", "application/grpc")
+    .body(vec![0u8; 300]);
+    let mut lens = Vec::new();
+    for config in [&classic, &hybrid] {
+        let (pooled, _) = prepare_chunked_request_for(config)
+            .unwrap()
+            .seal_request_for(config, PqFloor::None, &mut SuitePin::new(), &request)
+            .unwrap();
+        let (inline, _) =
+            encapsulate_request_checked(config, PqFloor::None, &mut SuitePin::new(), &request)
+                .unwrap();
+        assert_eq!(pooled.len(), inline.len());
+        let (opened, _) = open_plaintext(&pooled[..], &gateway).unwrap();
+        assert_eq!(
+            opened.len(),
+            zodl_ohttp_client::encode_request_for_suite(&request, config.suite())
+                .unwrap()
+                .len()
+        );
+        lens.push(pooled.len());
+    }
+    assert_eq!(lens[0], lens[1], "both suites seal to the same length");
+}
+
+/// A prepared context knows its age, for a pool's time limit.
+#[test]
+fn a_prepared_context_knows_its_age() {
+    let gateway = hybrid_key_state();
+    let hybrid = SuiteKeyConfig::select(&gateway.public_config_all(), PqFloor::Pq1).unwrap();
+    let prepared = prepare_chunked_request_for(&hybrid).unwrap();
+    let first = prepared.age();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(prepared.age() >= first + std::time::Duration::from_millis(20));
+    assert!(prepared.age() < std::time::Duration::from_secs(60));
+}
+
+/// The response limits are one contract between the two crates: the largest sealed response
+/// the client reads is the gateway's wire budget, the largest body it accepts the gateway's
+/// content cap, and the gateway's largest relayed body at every accepted chunk size stays within
+/// both.
+#[test]
+fn the_client_and_gateway_response_limits_are_the_same() {
+    use zodl_ohttp_gateway::chunked_stream as gw;
+    assert_eq!(
+        zodl_ohttp_client::GATEWAY_MAX_SEALED_RESPONSE_BYTES as u64,
+        gw::CLIENT_MAX_SEALED_RESPONSE_BYTES as u64
+    );
+    assert_eq!(
+        zodl_ohttp_client::GATEWAY_MAX_UPSTREAM_RESPONSE_BYTES as u64,
+        gw::MAX_RESPONSE_CONTENT_BYTES as u64
+    );
+    for chunk_size in [1024usize, 4096, 16384, 65536] {
+        assert!(
+            gw::max_response_content(chunk_size) as u64
+                <= zodl_ohttp_client::GATEWAY_MAX_UPSTREAM_RESPONSE_BYTES as u64
+        );
+    }
 }

@@ -59,12 +59,19 @@
 //! The gateway speaks chunked OHTTP (draft-ietf-ohai-chunked-ohttp-08) only, and so does this
 //! crate: a request is posted as `message/ohttp-chunked-req` ([`encapsulate_chunked_request`])
 //! and the `message/ohttp-chunked-res` answer is opened as it streams
-//! ([`ChunkedResponseDecoder`], [`Client::send_stream`]). The RFC 9458 single-shot framing
+//! ([`ChunkedResponseDecoder`], `Client::send_stream`). The RFC 9458 single-shot framing
 //! (`message/ohttp-req` / `message/ohttp-res`) is not spoken by the gateway and is not
 //! implemented here.
 //!
-//! The one suite spoken is the gateway's: KEM DHKEM(X25519, HKDF-SHA256), KDF HKDF-SHA256,
-//! AEAD AES-128-GCM.
+//! Two suites are spoken ([`Suite`]): the classic one, KEM DHKEM(X25519, HKDF-SHA256), KDF
+//! HKDF-SHA256, AEAD AES-128-GCM, which every gateway release speaks; and the post-quantum
+//! hybrid MLKEM1024-P384 (`0x0051`), KDF HKDF-SHA384, AEAD AES-256-GCM. [`KeyConfig`] and
+//! [`encapsulate_chunked_request`] are the classic suite's, as before; [`SuiteKeyConfig`] picks
+//! the strongest suite a key document offers ([`Suite::PREFERENCE`]), never one below the
+//! network's [`PqFloor`], and [`encapsulate_chunked_request_for`] seals under it. The
+//! anti-rollback state that keeps a signed floor and key generation from going back down is
+//! `AntiRollback`, behind the unstable feature `unstable-anti-rollback` until the verifier of
+//! the next envelope version uses it.
 //!
 //! ```no_run
 //! # #[cfg(feature = "client")]
@@ -118,19 +125,26 @@ mod message;
 mod outer;
 mod profile;
 mod relays;
+#[cfg(feature = "unstable-anti-rollback")]
+mod rollback;
 mod signed;
+mod suite;
 mod third_party_hosts;
 mod trace;
 mod weights;
 
 pub use bhttp_codec::{
-    decode_bhttp_response, encode_bhttp_request, pack_fields, unpack_fields, BhttpRequest,
-    BhttpResponse, DecodeOptions, EncodeOptions, Field, StatusRange,
+    decode_bhttp_response, encode_bhttp_request, encode_bhttp_request_for_suite, pack_fields,
+    unpack_fields, BhttpRequest, BhttpResponse, DecodeOptions, EncodeOptions, Field, StatusRange,
+    MAX_REQUEST_CONTENT_BYTES,
 };
 pub use chunked::{
-    collect_response, encapsulate_chunked_request, encapsulate_chunked_request_with_rng,
-    ChunkedResponseDecoder, ChunkedResponseOpener, ResponseEvent, CONTENT_TYPE_CHUNKED_REQ,
-    CONTENT_TYPE_CHUNKED_RES,
+    collect_response, encapsulate_chunked_request, encapsulate_chunked_request_checked,
+    encapsulate_chunked_request_checked_with_rng, encapsulate_chunked_request_for,
+    encapsulate_chunked_request_for_with_rng, encapsulate_chunked_request_with_rng,
+    encapsulate_request_checked, prepare_chunked_request_for, prepare_chunked_request_for_with_rng,
+    ChunkedResponseDecoder, ChunkedResponseOpener, PreparedChunkedRequest, ResponseEvent, SuitePin,
+    CONTENT_TYPE_CHUNKED_REQ, CONTENT_TYPE_CHUNKED_RES,
 };
 #[cfg(feature = "client")]
 pub use client::{Client, KeyConfigSource, ResponseStream, DEFAULT_LIST_CONNECT_TIMEOUT};
@@ -141,10 +155,13 @@ pub use config::{
 pub use dns::{doh_query_url, envelope_from_doh_json, DOH_RESOLVERS};
 /// The key type of [`open_signed_config`]'s signer, so callers need not pin `ed25519-dalek`.
 pub use ed25519_dalek::VerifyingKey;
-pub use encapsulation::{EntryLayout, KeyConfig, KeySelection, UnsupportedKem, KEY_BYTES};
+pub use encapsulation::{
+    EntryLayout, HybridKeyConfig, KeyConfig, KeySelection, SuiteKeyConfig, UnsupportedKem,
+    HYBRID_KEY_BYTES, HYBRID_PUBLIC_KEY_BYTES, KEY_BYTES,
+};
 #[cfg(feature = "client")]
 pub use http_error::{HttpError, HttpErrorKind};
-pub use message::{decode_response, encode_request, Request, Response};
+pub use message::{decode_response, encode_request, encode_request_for_suite, Request, Response};
 pub use outer::{
     check_size, classify_outer_response, retry_after_delay, signed_config_url, unsigned_cache_secs,
     CachePolicy, Limits, OuterHeaders, OuterOutcome, OuterPolicy, OuterResponse, RelayBackoff,
@@ -159,11 +176,22 @@ pub use relays::{
     MASKED_FAILURES_TO_HOLD, MASKED_FAILURE_WINDOW, MAX_HELD_RELAYS, MAX_RELAYS,
     MAX_RELAY_FAILOVER_HOLD, RELAY_FAILOVER_HOLD, RELAY_PROBE_WINDOW,
 };
+/// The file storage of the anti-rollback state (Unix; unstable, as [`AntiRollback`]).
+#[cfg(all(feature = "unstable-anti-rollback", unix))]
+pub use rollback::FileRollbackStorage;
+/// The anti-rollback state machine (unstable: its API changes without a major release until the
+/// verifier of the next envelope version builds its candidates).
+#[cfg(feature = "unstable-anti-rollback")]
+pub use rollback::{
+    rollback_blob_version, AntiRollback, CasOutcome, CompiledFloors, EnvelopeCandidate,
+    RollbackError, RollbackState, RollbackStorage, StorageError,
+};
 pub use signed::{
     open_signed_config, verify_signed_config, verify_signed_config_with, Base64Decoding,
     DuplicateKeys, Network, NetworkRule, SignatureCheck, SignedConfigPolicy, SignedKeys,
     UnknownFields, CLOCK_SKEW_SECS,
 };
+pub use suite::{PqFloor, Suite};
 pub use third_party_hosts::{
     is_unknown_authority, read_third_party_hosts, third_party_hosts_request, CarriedHost,
     CarriedServer, CarriedServers, HostList, HostListAnswer, HostListRefresh, HostListScope,

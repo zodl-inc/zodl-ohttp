@@ -32,6 +32,9 @@ jobs:
     name: Test
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-24.04
+    env:
+      # No incremental compilation data (a CI build is never rebuilt in place): less disk.
+      CARGO_INCREMENTAL: "0"
     outputs:
       # buildStartedOn of the provenance attestation: the time the first step of this job, the
       # first job of the run, began (the build jobs start after it).
@@ -64,11 +67,14 @@ jobs:
       # rustup 1.28.0 stopped installing a missing toolchain on first use (1.28.1 restored it),
       # so a runner image must not be relied on to have it, or to do the install itself. The
       # check fails the job if anything else (an override, a runner default) selects the compiler.
+      # Every repetition of the channel of rust-toolchain.toml (the builder images) names it.
+      - name: Check the toolchain pins
+        run: bash scripts/check-toolchain.sh files
+
       - name: Install the pinned Rust toolchain
         run: |
           rustup toolchain install
-          rustc --version
-          rustc --version | grep -q '^rustc 1\.100\.1 '
+          bash scripts/check-toolchain.sh rustc
 
       # Signing, verification and the release path (which runs only on a tag push), against a
       # fake registry with stub tools and throwaway signing keys: no network, no secrets.
@@ -86,6 +92,18 @@ jobs:
 
       - name: Start the failover test stores (Redis primary + replica)
         run: docker compose -f gateway/tests/failover/docker-compose.yml up -d --wait
+
+      # The construction crates of the hybrid suite in every lock file (docs/pq-pins.md).
+      - name: Check the construction pins
+        run: |
+          bash scripts/check-pq-pins.sh client/Cargo.lock gateway/Cargo.lock fuzz/Cargo.lock e2e-client/Cargo.lock
+          bash scripts/check-pq-pins-test.sh
+
+      # The texts of the drafts whose Appendix A.6 vectors the client's tests compare with the
+      # vector file (client/tests/draft_text.rs), each checked against its SHA-256 in
+      # docs/pq-pins.md.
+      - name: Fetch the hpke-pq drafts' texts
+        run: bash scripts/fetch-pq-drafts.sh "$RUNNER_TEMP/pq-drafts"
 
       - name: Test gateway
         working-directory: gateway
@@ -106,6 +124,24 @@ jobs:
             exit 1
           fi
 
+      # The second implementation of the interoperability tests (hpke-rs with libcrux) names
+      # bindgen, clang-sys and crabgrind in the lock file, for a cfg the build never sets: no
+      # gateway build, its tests included, may build them (no C toolchain behind any of it).
+      - name: Gateway builds without C bindings
+        working-directory: gateway
+        run: |
+          found=$(cargo tree --locked -e normal,build,dev --prefix none --format '{p}' | awk '{print $1}' | grep -E '^(bindgen|clang-sys|crabgrind)$' | sort -u || true)
+          if [ -n "$found" ]; then
+            echo "::error title=bindgen::a gateway build includes: $found"
+            exit 1
+          fi
+
+      # The runner's disk does not hold every crate's debug build at once (the gateway, then the
+      # client with the gateway as its dev-dependency, then the packaged client): each crate's
+      # build is removed once its steps are done.
+      - name: Free the gateway build
+        run: rm -rf gateway/target
+
       - name: Integrations (fmt, clippy, tests)
         working-directory: integrations
         run: |
@@ -122,8 +158,14 @@ jobs:
         working-directory: relay-simulator
         run: cargo test --locked
 
+      - name: Free the integrations and relay-simulator builds
+        run: rm -rf integrations/target relay-simulator/target
+
       - name: Client (fmt, clippy, tests)
         working-directory: client
+        env:
+          # client/tests/draft_text.rs: the drafts' texts fetched above.
+          HPKE_PQ_DRAFTS: ${{ runner.temp }}/pq-drafts
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
@@ -132,6 +174,9 @@ jobs:
           cargo test --locked
           # The tests against a local gateway use the unsigned source (insecure-plain-key-config).
           cargo test --locked --all-features
+
+      - name: Free the client build
+        run: rm -rf client/target
 
       # The crate as crates.io would get it: its own tests must pass without the rest of the
       # repository (the gateway dev-dependency is stripped, the gateway tests are excluded).
@@ -148,12 +193,37 @@ jobs:
           export RUSTUP_TOOLCHAIN
           test -n "$RUSTUP_TOOLCHAIN"
           cd "$unpacked"/zodl-ohttp-client-*/
-          rustc --version
-          rustc --version | grep -q '^rustc 1\.100\.1 '
+          bash "$GITHUB_WORKSPACE/scripts/check-toolchain.sh" rustc
+          # The construction crates of the hybrid suite as the published crate resolves them
+          # (docs/pq-pins.md): pinned exactly in the manifest, checked in the lock file cargo
+          # package wrote.
+          bash "$GITHUB_WORKSPACE/scripts/check-pq-pins.sh" Cargo.lock
+          test "$(cargo tree --locked -e normal -i hpke | sed -n 1p)" = 'hpke v0.15.2'
           # The lock file cargo package wrote for the crate (dev-dependency on the gateway
           # stripped): the published crate's tests run on exactly the versions it resolved.
           cargo test --locked
           cargo test --locked --all-features
+
+      # A consumer's view: a fresh project that depends on the packaged client and resolves its
+      # own lock file (the newest versions the manifest allows, as a new consumer gets them) runs
+      # exactly the construction crates of docs/pq-pins.md.
+      - name: Client (fresh downstream project)
+        run: |
+          set -o pipefail
+          unpacked=$(echo "$RUNNER_TEMP"/client-package/zodl-ohttp-client-*/)
+          rm -rf "${unpacked}target"
+          consumer="$RUNNER_TEMP/client-consumer"
+          mkdir -p "$consumer/src"
+          printf '%s\n' '[package]' 'name = "consumer"' 'version = "0.0.0"' 'edition = "2021"' 'publish = false' \
+            '[dependencies]' "zodl-ohttp-client = { path = \"$unpacked\", default-features = false }" \
+            '[workspace]' > "$consumer/Cargo.toml"
+          echo 'fn main() { let _ = zodl_ohttp_client::Suite::PREFERENCE; }' > "$consumer/src/main.rs"
+          cd "$consumer"
+          RUSTUP_TOOLCHAIN=$(cd "$GITHUB_WORKSPACE" && rustup show active-toolchain | cut -d' ' -f1)
+          export RUSTUP_TOOLCHAIN
+          cargo generate-lockfile
+          bash "$GITHUB_WORKSPACE/scripts/check-pq-pins.sh" Cargo.lock
+          cargo check --locked
 
       - name: Build and test e2e-client
         working-directory: e2e-client
@@ -180,7 +250,7 @@ jobs:
         run: |
           rustup toolchain install
           rustup toolchain install 1.89 --profile minimal
-          rustc --version | grep -q '^rustc 1\.100\.1 '
+          bash scripts/check-toolchain.sh rustc
           rustc +1.89 --version
           rustc +1.89 --version | grep -q '^rustc 1\.89\.'
 
@@ -273,8 +343,10 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           # Pull requests build without pushing (no output).
           outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0}/{1},push-by-digest=true,name-canonical=true,push=true', env.ECR_REGISTRY, matrix.image.name) || '' }}
-          cache-from: type=gha,scope=${{ matrix.image.short }}-${{ matrix.arch.suffix }}-${{ hashFiles('rust-toolchain.toml') }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image.short }}-${{ matrix.arch.suffix }}-${{ hashFiles('rust-toolchain.toml') }}
+          # The Dockerfiles pin their builder images by digest, so a toolchain change is a cache
+          # miss by itself; the scope is the image and the architecture.
+          cache-from: type=gha,scope=${{ matrix.image.short }}-${{ matrix.arch.suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.short }}-${{ matrix.arch.suffix }}
 
       - name: Export digest
         if: github.event_name != 'pull_request'

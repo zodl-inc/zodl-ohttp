@@ -583,7 +583,12 @@ fn the_command_line_actions() {
             .stdin(std::process::Stdio::null())
             .stdout(std::fs::File::create(&out_path).unwrap())
             .stderr(std::fs::File::create(&err_path).unwrap());
-        for (k, v) in &vars {
+        // A secret setting refuses every action but --help: the binary gets the fixture's
+        // environment without them (the in-process export above reads them as a map).
+        for (k, v) in vars
+            .iter()
+            .filter(|(k, _)| !zodl_ohttp_gateway::settings::is_secret_variable(k))
+        {
             cmd.env(k, v);
         }
         for (k, v) in extra {

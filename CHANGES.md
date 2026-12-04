@@ -21,6 +21,16 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- Upgrade note: secrets are read from secret files only. The gateway refuses to run, in every
+  mode but `--help` and `keygen`, when a secret is passed in the environment: `HPKE_KEYS`,
+  `HPKE_PRIVATE_KEY`, `HPKE_ACCEPT_ONLY_KEYS`, `CONFIGS_SIGNING_SEED_HEX`, `RELAY_SECRET`,
+  `RELAY_SECRETS`, `REPLAY_WRITE_FORWARD_SECRET`, `WRITE_FORWARD_SECRETS` or
+  `FLEXA_PUBLISHABLE_KEY` set to a non-blank value (an empty one counts as unset); the error names
+  the variable. `--export-config` and `backfill` no longer read any of them from the environment.
+  Before upgrading, remove those variables from the environment of the gateway and of every
+  configuration tool run on it (an environment file passed to `--check-config` or
+  `--export-config`, for example), and give each secret as a `[secrets]` entry pointing at its
+  file.
 - Chunk lengths and final markers must use the shortest varint encoding (an acceptance policy of
   the gateway, stricter than RFC 9000 §16; the first-party client always writes it); any other is
   an outer 400. The replay check runs after the request has been fully decapsulated; a request

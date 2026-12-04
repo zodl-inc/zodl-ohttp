@@ -23,29 +23,25 @@
 //! ended. The gateway pads the final chunk with zero bytes (RFC 9292 §3.8); the decoder
 //! accepts any number of them after the trailers and refuses anything else.
 
-use crate::encapsulation::{
-    KeyConfig, AEAD_AES_128_GCM, KDF_HKDF_SHA256, KEM_X25519, N_K, N_N, N_PK, N_T,
-};
+use crate::encapsulation::{KeyConfig, SuiteKeyConfig, N_N, N_T};
+use crate::suite::{PqFloor, Suite};
 use crate::{Error, Response};
 use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes128Gcm, Nonce};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
 use hkdf::Hkdf;
-use hpke::aead::AesGcm128;
-use hpke::kdf::HkdfSha256;
-use hpke::kem::X25519HkdfSha256;
+use hpke::aead::{AesGcm128, AesGcm256};
+use hpke::kdf::{HkdfSha256, HkdfSha384};
+use hpke::kem::{MlKem1024P384, X25519HkdfSha256};
 use hpke::{Deserializable, OpModeS, Serializable};
 use rand_core::{CryptoRng, OsRng, RngCore};
-use sha2::Sha256;
-use zeroize::Zeroizing;
+use sha2::{Sha256, Sha384};
+use zeroize::{Zeroize, Zeroizing};
 
 /// AAD for the final chunk.
 const AAD_FINAL: &[u8] = b"final";
 
 /// Request header length: `key_id(8) kem_id(16) kdf_id(16) aead_id(16)`.
 const REQUEST_HEADER_LEN: usize = 7;
-
-/// The length of `hdr || enc` prefix in a sealed chunked request.
-const SEAL_PREFIX_LEN: usize = REQUEST_HEADER_LEN + N_PK;
 
 /// The largest plaintext a response chunk (final or not) may carry, 64 KiB.
 ///
@@ -70,6 +66,22 @@ pub const MAX_RESPONSE_CHUNK_PLAINTEXT_BYTES: usize = 64 * 1024;
 /// read.
 pub const MAX_SEALED_RESPONSE_CHUNK_BYTES: usize = MAX_RESPONSE_CHUNK_PLAINTEXT_BYTES + N_T;
 
+/// The most chunks (final chunk included) a response may have: as many as the largest sealed
+/// response a client reads ([`crate::GATEWAY_MAX_SEALED_RESPONSE_BYTES`]) can hold at the
+/// smallest possible chunk (a 1-byte length prefix, 1 byte of plaintext and the 16-byte tag),
+/// plus the final chunk. A response chunk's nonce is `aead_nonce XOR counter`; this bounds the
+/// counter far below `2^96` (draft-ietf-ohai-chunked-ohttp-08 §6.2), checked before every
+/// chunk is opened.
+pub(crate) const MAX_RESPONSE_CHUNKS: u64 =
+    (crate::GATEWAY_MAX_SEALED_RESPONSE_BYTES / 18) as u64 + 1;
+
+/// The error for a response with more chunks than [`MAX_RESPONSE_CHUNKS`].
+fn too_many_chunks() -> Error {
+    Error::BhttpFormat(format!(
+        "more than {MAX_RESPONSE_CHUNKS} chunks in one response"
+    ))
+}
+
 /// The error for a sealed chunk above [`MAX_SEALED_RESPONSE_CHUNK_BYTES`].
 fn chunk_too_long(len: u64) -> Error {
     Error::BhttpFormat(format!(
@@ -83,7 +95,8 @@ pub const CONTENT_TYPE_CHUNKED_REQ: &str = "message/ohttp-chunked-req";
 /// Content type for chunked OHTTP responses.
 pub const CONTENT_TYPE_CHUNKED_RES: &str = "message/ohttp-chunked-res";
 
-/// Encapsulate a request as a chunked OHTTP message (draft-ietf-ohai-chunked-ohttp-08 §6.1).
+/// Encapsulate a request as a chunked OHTTP message (draft-ietf-ohai-chunked-ohttp-08 §6.1)
+/// under the classic suite.
 ///
 /// The request is sent as a single chunk followed by a final chunk (zero-length prefix); an
 /// empty request as the final chunk alone, since a non-final chunk must not be empty.
@@ -106,89 +119,672 @@ pub fn encapsulate_chunked_request_with_rng<R: CryptoRng + RngCore>(
     request: &[u8],
     rng: &mut R,
 ) -> Result<(Vec<u8>, ChunkedResponseOpener), Error> {
+    prepare_classic(config, rng)?.seal_unchecked(request)
+}
+
+/// [`encapsulate_chunked_request`] under the suite of `config`, the classic or the hybrid one.
+/// For the hybrid suite, `request` should be padded for it
+/// ([`crate::encode_request_for_suite`]), so that the sealed request is as long as a classic
+/// one of the same size class.
+///
+/// The same as [`prepare_chunked_request_for`] followed at once by
+/// [`PreparedChunkedRequest::seal_unchecked`]. Not checked against a post-quantum floor or a
+/// suite pinned for the request: a caller that keeps a configuration across calls (from a cache,
+/// or restored with [`SuiteKeyConfig::from_bytes`]) seals with
+/// [`encapsulate_chunked_request_checked`].
+pub fn encapsulate_chunked_request_for(
+    config: &SuiteKeyConfig,
+    request: &[u8],
+) -> Result<(Vec<u8>, ChunkedResponseOpener), Error> {
+    let mut rng = OsEntropy { failed: false };
+    let result = encapsulate_chunked_request_for_with_rng(config, request, &mut rng)?;
+    if rng.failed {
+        return Err(Error::Seal("the random source failed".into()));
+    }
+    Ok(result)
+}
+
+/// [`encapsulate_chunked_request_for`] with a specific RNG (for testing). The classic suite
+/// draws from `rng` exactly as [`encapsulate_chunked_request_with_rng`] does.
+pub fn encapsulate_chunked_request_for_with_rng<R: CryptoRng + RngCore>(
+    config: &SuiteKeyConfig,
+    request: &[u8],
+    rng: &mut R,
+) -> Result<(Vec<u8>, ChunkedResponseOpener), Error> {
+    prepare_chunked_request_for_with_rng(config, rng)?.seal_unchecked(request)
+}
+
+/// The suite of one request across its attempts. A request is sealed afresh for every attempt
+/// (the gateway refuses a repeated encapsulation as a replay), and every attempt must use the
+/// suite of the first one: a configuration that changed suite between two attempts (a
+/// rotation, a cache restored under another suite) is refused rather than taken, so a request
+/// is never sent under one suite and then under another. Keep one per request (start with
+/// [`SuitePin::new`]) and pass it to every sealing of that request
+/// ([`encapsulate_chunked_request_checked`], [`PreparedChunkedRequest::seal_for`]); across a
+/// foreign-function boundary, keep [`SuitePin::suite`] and rebuild it with
+/// [`SuitePin::from_suite`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SuitePin(Option<Suite>);
+
+impl SuitePin {
+    /// No suite yet: the first sealing of the request pins it.
+    pub const fn new() -> Self {
+        SuitePin(None)
+    }
+
+    /// The pin of a request whose earlier attempts were sealed under `suite` (`None`: none
+    /// were).
+    pub const fn from_suite(suite: Option<Suite>) -> Self {
+        SuitePin(suite)
+    }
+
+    /// The suite the request's attempts are sealed under, once one was.
+    pub const fn suite(&self) -> Option<Suite> {
+        self.0
+    }
+
+    /// Pin `suite` at the first call; at a later one, [`Error::KeyConfig`] for any other suite
+    /// (the pin is unchanged). The checked sealings do this themselves, once the request is
+    /// sealed.
+    pub fn pin(&mut self, suite: Suite) -> Result<(), Error> {
+        self.admits(suite)?;
+        self.0 = Some(suite);
+        Ok(())
+    }
+
+    /// [`Error::KeyConfig`] if another suite is pinned; nothing changes.
+    pub(crate) fn admits(&self, suite: Suite) -> Result<(), Error> {
+        match self.0 {
+            Some(pinned) if pinned != suite => Err(Error::KeyConfig(format!(
+                "the key configuration changed from the {pinned} suite to the {suite} suite \
+                 during the request; the request is not sent under another suite"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The checks of every checked sealing, before anything is sealed: `suite` at or above
+/// `floor`, and the suite `pin` holds for the request if it holds one. Nothing is pinned here:
+/// a sealing pins its suite ([`SuitePin::pin`]) only once it has sealed the request, so an
+/// attempt that fails before (an unusable key, a failed random source, a request that cannot be
+/// encoded) leaves the request free to be sealed under another suite.
+pub(crate) fn check_suite(suite: Suite, floor: PqFloor, pin: &SuitePin) -> Result<(), Error> {
+    if !floor.admits(suite) {
+        return Err(Error::KeyConfig(format!(
+            "the {suite} suite is below the post-quantum floor {floor}"
+        )));
+    }
+    pin.admits(suite)
+}
+
+/// [`encapsulate_chunked_request_for`] under the checks a caller that keeps configurations
+/// needs: the configuration's suite must be at or above `floor` (also for a configuration
+/// restored with [`SuiteKeyConfig::from_bytes`], which carries no floor of its own) and the
+/// suite `pin` holds for the request, else [`Error::KeyConfig`] and nothing is sealed; the
+/// first successful sealing of a request pins its suite (a sealing that fails pins nothing).
+/// This is the inline sealing of a pool of [`PreparedChunkedRequest`]s when the pool is empty.
+///
+/// `request` should be encoded for the configuration's suite
+/// ([`crate::encode_request_for_suite`]); [`encapsulate_request_checked`] does both.
+pub fn encapsulate_chunked_request_checked(
+    config: &SuiteKeyConfig,
+    floor: PqFloor,
+    pin: &mut SuitePin,
+    request: &[u8],
+) -> Result<(Vec<u8>, ChunkedResponseOpener), Error> {
+    check_suite(config.suite(), floor, pin)?;
+    let sealed = encapsulate_chunked_request_for(config, request)?;
+    pin.pin(config.suite())?;
+    Ok(sealed)
+}
+
+/// [`encapsulate_chunked_request_checked`] with a specific RNG (for testing).
+pub fn encapsulate_chunked_request_checked_with_rng<R: CryptoRng + RngCore>(
+    config: &SuiteKeyConfig,
+    floor: PqFloor,
+    pin: &mut SuitePin,
+    request: &[u8],
+    rng: &mut R,
+) -> Result<(Vec<u8>, ChunkedResponseOpener), Error> {
+    check_suite(config.suite(), floor, pin)?;
+    let sealed = encapsulate_chunked_request_for_with_rng(config, request, rng)?;
+    pin.pin(config.suite())?;
+    Ok(sealed)
+}
+
+/// [`encapsulate_chunked_request_checked`] of `request` encoded for the configuration's suite
+/// ([`crate::encode_request_for_suite`]: padded so that the sealed request is as long as a
+/// classic one of the same size class).
+pub fn encapsulate_request_checked(
+    config: &SuiteKeyConfig,
+    floor: PqFloor,
+    pin: &mut SuitePin,
+    request: &crate::Request,
+) -> Result<(Vec<u8>, ChunkedResponseOpener), Error> {
+    check_suite(config.suite(), floor, pin)?;
+    let encoded = crate::encode_request_for_suite(request, config.suite())?;
+    let sealed = encapsulate_chunked_request_for(config, &encoded)?;
+    pin.pin(config.suite())?;
+    Ok(sealed)
+}
+
+/// Prepare the sealing of one request to `config` ahead of the request: the part of
+/// [`encapsulate_chunked_request_for`] that does not depend on the request (the KEM's
+/// encapsulation, the HPKE key schedule and the secret the response is opened with), which is
+/// nearly all of its cost under the hybrid suite. [`PreparedChunkedRequest::seal_for`] then seals
+/// the request with AEAD alone, to the same bytes [`encapsulate_chunked_request_for`] gives
+/// from the same random draws.
+///
+/// This is the building block of a pool of sender contexts kept by the caller, filled off the
+/// request path (for example on background threads when the application starts or comes to
+/// the foreground) so that a request does not wait for the KEM. Such a pool must:
+///
+/// - seal with [`PreparedChunkedRequest::seal_for`] (or
+///   [`PreparedChunkedRequest::seal_request_for`]) under the configuration and floor current at
+///   that moment and the request's [`SuitePin`]: it refuses a context that is not for that
+///   configuration, one below the floor, and one of another suite than the request's earlier
+///   attempts;
+/// - discard every context it holds when the key configuration changes, its suite, key id or
+///   public key;
+/// - keep a context only for a short time ([`PreparedChunkedRequest::age`]), and never persist
+///   one or send it anywhere: a context is the secret of the request it will seal (it is
+///   zeroized when dropped);
+/// - never let a context outlive a copy of the process's memory: not across a `fork` (without
+///   `exec`), a virtual machine or container snapshot, or an application state restored from
+///   one. Two copies of one context would seal two requests under the same key and nonce;
+///   drop the pool at any such event;
+/// - fall back to [`encapsulate_chunked_request_checked`] (or [`encapsulate_request_checked`])
+///   when it is empty, with the same configuration, floor and pin, never to an unchecked
+///   sealing.
+///
+/// The crate keeps no pool itself, and nothing about a context is shared with another: each
+/// one has its own encapsulated key, and seals exactly one request.
+pub fn prepare_chunked_request_for(
+    config: &SuiteKeyConfig,
+) -> Result<PreparedChunkedRequest, Error> {
+    let mut rng = OsEntropy { failed: false };
+    let result = prepare_chunked_request_for_with_rng(config, &mut rng)?;
+    if rng.failed {
+        return Err(Error::Seal("the random source failed".into()));
+    }
+    Ok(result)
+}
+
+/// [`prepare_chunked_request_for`] with a specific RNG (for testing). It draws from `rng`
+/// exactly what [`encapsulate_chunked_request_for_with_rng`] draws, so preparing and then
+/// sealing gives the bytes the inline call gives from the same RNG.
+pub fn prepare_chunked_request_for_with_rng<R: CryptoRng + RngCore>(
+    config: &SuiteKeyConfig,
+    rng: &mut R,
+) -> Result<PreparedChunkedRequest, Error> {
+    match config {
+        SuiteKeyConfig::X25519(c) => prepare_classic(c, rng),
+        SuiteKeyConfig::MlKem1024P384(c) => Ok(PreparedChunkedRequest {
+            public_key_digest: public_key_digest(&c.public_key()[..]),
+            sender: Sender::MlKem1024P384(prepare_sender(
+                Suite::MlKem1024P384HkdfSha384Aes256Gcm,
+                c.key_id(),
+                &c.public_key()[..],
+                rng,
+            )?),
+            prepared_at: std::time::Instant::now(),
+        }),
+    }
+}
+
+/// [`prepare_chunked_request_for_with_rng`] for a classic configuration.
+fn prepare_classic<R: CryptoRng + RngCore>(
+    config: &KeyConfig,
+    rng: &mut R,
+) -> Result<PreparedChunkedRequest, Error> {
+    Ok(PreparedChunkedRequest {
+        public_key_digest: public_key_digest(config.public_key()),
+        sender: Sender::X25519(prepare_sender(
+            Suite::X25519HkdfSha256Aes128Gcm,
+            config.key_id(),
+            config.public_key(),
+            rng,
+        )?),
+        prepared_at: std::time::Instant::now(),
+    })
+}
+
+/// SHA-256 of a gateway public key: what a prepared context remembers of its configuration's
+/// key, to recognise it ([`PreparedChunkedRequest::is_for`]) without keeping a copy of it.
+fn public_key_digest(public_key: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    Sha256::digest(public_key).into()
+}
+
+/// The sealing of one request, prepared ahead of it by [`prepare_chunked_request_for`]: an
+/// encapsulated key and the HPKE sender context set up with it (at sequence number 0), and the
+/// secret the response will be opened with.
+///
+/// Single use: [`PreparedChunkedRequest::seal_for`] (and the other sealings) take it by value,
+/// and it is neither `Clone` nor `Copy` (checked at compile time), so one encapsulated key never
+/// seals two requests (the gateway would refuse the second as a replay). It is `Send` and `Sync`, so it
+/// can be prepared on one thread and sealed on another. Its secrets (the AEAD key and base
+/// nonce, the exporter secret and the response secret) are zeroized when it is dropped, sealed
+/// or not; its `Debug` output shows none of them.
+///
+/// ```
+/// # use zodl_ohttp_client::{prepare_chunked_request_for, Error, PqFloor, SuiteKeyConfig, SuitePin};
+/// # fn demo(config: &SuiteKeyConfig, request: &[u8]) -> Result<(), Error> {
+/// // Ahead of the request (for example on a background thread):
+/// let prepared = prepare_chunked_request_for(config)?;
+/// // On the request path, under the configuration and floor current then, with the request's
+/// // pin (one per request, kept across its attempts):
+/// let mut pin = SuitePin::new();
+/// let (sealed, opener) = prepared.seal_for(config, PqFloor::Pq1, &mut pin, request)?;
+/// # let _ = (sealed, opener);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A context cannot be cloned:
+///
+/// ```compile_fail
+/// # use zodl_ohttp_client::{prepare_chunked_request_for, SuiteKeyConfig};
+/// # fn demo(config: &SuiteKeyConfig) {
+/// let prepared = prepare_chunked_request_for(config).unwrap();
+/// let again = prepared.clone();
+/// # }
+/// ```
+///
+/// nor sealed twice:
+///
+/// ```compile_fail
+/// # use zodl_ohttp_client::{prepare_chunked_request_for, SuiteKeyConfig};
+/// # fn demo(config: &SuiteKeyConfig) {
+/// let prepared = prepare_chunked_request_for(config).unwrap();
+/// let first = prepared.seal_unchecked(b"first");
+/// let second = prepared.seal_unchecked(b"second");
+/// # }
+/// ```
+pub struct PreparedChunkedRequest {
+    /// [`public_key_digest`] of the configuration's public key.
+    public_key_digest: [u8; 32],
+    sender: Sender,
+    /// When it was prepared ([`PreparedChunkedRequest::age`]).
+    prepared_at: std::time::Instant,
+}
+
+// Single use by type: a prepared context is neither `Clone` nor `Copy` (which would let one
+// encapsulated key and nonce sequence seal two requests), and it is `Send` and `Sync`. Checked
+// at compile time: an `impl` of `Clone` or `Copy` makes the trait selection below ambiguous.
+const _: fn() = || {
+    trait AmbiguousIfImpl<A> {
+        fn some_item() {}
+    }
+    impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+    struct IsClone;
+    impl<T: Clone> AmbiguousIfImpl<IsClone> for T {}
+    struct IsCopy;
+    impl<T: Copy> AmbiguousIfImpl<IsCopy> for T {}
+    let _ = <PreparedChunkedRequest as AmbiguousIfImpl<_>>::some_item;
+    let _ = <ChunkedResponseOpener as AmbiguousIfImpl<_>>::some_item;
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<PreparedChunkedRequest>();
+};
+
+/// A prepared sender context of each suite, on the heap: a prepared context is moved (into a
+/// pool, across threads, out of it) by its pointer alone, so no move leaves a copy of the AEAD
+/// key schedule, base nonce or exporter secret behind; the one copy is wiped when the context is
+/// dropped. What this does not reach: the stack copies `hpke` makes while it builds the context
+/// and returns it to [`prepare_sender`], before it is boxed, are not wiped.
+enum Sender {
+    X25519(Box<SenderContext<AesGcm128, HkdfSha256, X25519HkdfSha256>>),
+    MlKem1024P384(Box<SenderContext<AesGcm256, HkdfSha384, MlKem1024P384>>),
+}
+
+/// A sender context of the suite `(A, Kdf, K)`: everything of a sealed request but its chunks.
+struct SenderContext<A: hpke::aead::Aead, Kdf: hpke::kdf::Kdf, K: hpke::Kem> {
+    suite: Suite,
+    /// `key_id(8) kem_id(16) kdf_id(16) aead_id(16)`, also bound into the context's `info`.
+    header: [u8; REQUEST_HEADER_LEN],
+    /// The encapsulated key (public: sent in the clear after the header).
+    enc: Vec<u8>,
+    /// At sequence number 0. Zeroizes its key, base nonce and exporter secret on drop.
+    context: hpke::aead::AeadCtxS<A, Kdf, K>,
+    /// `Export("message/bhttp chunked response", max(Nn, Nk))`.
+    secret: Zeroizing<Vec<u8>>,
+}
+
+/// Everything of a chunked request under the suite `(A, Kdf, K)` that comes before its first
+/// `Seal`: the header, `enc` and the sender context from `SetupBaseS`, and the response secret.
+fn prepare_sender<A, Kdf, K, R>(
+    suite: Suite,
+    key_id: u8,
+    public_key: &[u8],
+    rng: &mut R,
+) -> Result<Box<SenderContext<A, Kdf, K>>, Error>
+where
+    A: hpke::aead::Aead,
+    Kdf: hpke::kdf::Kdf,
+    K: hpke::Kem,
+    R: CryptoRng + RngCore,
+{
     let seal_error = |e: hpke::HpkeError| Error::Seal(e.to_string());
 
     // Build header
     let mut header = [0u8; REQUEST_HEADER_LEN];
-    header[0] = config.key_id();
-    header[1..3].copy_from_slice(&KEM_X25519.to_be_bytes());
-    header[3..5].copy_from_slice(&KDF_HKDF_SHA256.to_be_bytes());
-    header[5..7].copy_from_slice(&AEAD_AES_128_GCM.to_be_bytes());
+    header[0] = key_id;
+    header[1..3].copy_from_slice(&suite.kem_id().to_be_bytes());
+    header[3..5].copy_from_slice(&suite.kdf_id().to_be_bytes());
+    header[5..7].copy_from_slice(&suite.aead_id().to_be_bytes());
 
     let mut info = Vec::with_capacity(36); // "message/bhttp chunked request" + 0 + 7
     info.extend_from_slice(b"message/bhttp chunked request");
     info.push(0);
     info.extend_from_slice(&header);
 
-    let public_key = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(config.public_key())
-        .map_err(seal_error)?;
-    let (enc, mut context) =
-        hpke::setup_sender_with_rng::<AesGcm128, HkdfSha256, X25519HkdfSha256>(
-            &OpModeS::Base,
-            &public_key,
-            &info,
-            &mut HpkeRng(rng),
-        )
-        .map_err(seal_error)?;
-
-    // Seal the single chunk (non-final)
-    let sealed_chunk = if request.is_empty() {
-        Vec::new()
-    } else {
-        context
-            .seal(request, b"")
-            .map_err(|e| Error::Seal(e.to_string()))?
-    };
-
-    // Seal the final chunk (empty, with "final" AAD)
-    let sealed_final = context
-        .seal(&[], AAD_FINAL)
-        .map_err(|e| Error::Seal(e.to_string()))?;
-
-    // Build the complete request: hdr || enc || varint(len) || sealed_chunk || varint(0) || sealed_final
-    let mut out =
-        Vec::with_capacity(SEAL_PREFIX_LEN + 8 + sealed_chunk.len() + 1 + sealed_final.len());
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&enc.to_bytes());
-    if !sealed_chunk.is_empty() {
-        write_varint(&mut out, sealed_chunk.len() as u64)?;
-        out.extend_from_slice(&sealed_chunk);
-    }
-    write_varint(&mut out, 0)?; // Final chunk marker
-    out.extend_from_slice(&sealed_final);
-
-    // Export secret for response decryption
-    let response_label = b"message/bhttp chunked response";
-    let mut secret = Zeroizing::new([0u8; N_K]);
-    context
-        .export(response_label, secret.as_mut())
-        .map_err(seal_error)?;
-
-    let opener = ChunkedResponseOpener {
+    let public_key = K::PublicKey::from_bytes(public_key).map_err(seal_error)?;
+    let (enc, context) = setup_sender_bounded::<A, Kdf, K, R>(&public_key, &info, rng)?;
+    // Boxed at once: from here the context is moved by its pointer only (`Sender`).
+    let mut prepared = Box::new(SenderContext {
+        suite,
+        header,
         enc: enc.to_bytes().to_vec(),
-        secret,
-    };
+        context,
+        secret: Zeroizing::new(vec![0u8; suite.response_nonce_len()]),
+    });
 
-    Ok((out, opener))
+    // Export secret for response decryption: max(Nn, Nk) bytes. An export does not depend on
+    // the context's sequence number (RFC 9180 §5.3), so exporting it before the request is
+    // sealed gives the bytes exporting it after would.
+    let response_label = b"message/bhttp chunked response";
+    let SenderContext {
+        context, secret, ..
+    } = &mut *prepared;
+    context
+        .export(response_label, &mut secret[..])
+        .map_err(seal_error)?;
+    Ok(prepared)
+}
+
+impl<A: hpke::aead::Aead, Kdf: hpke::kdf::Kdf, K: hpke::Kem> SenderContext<A, Kdf, K> {
+    /// `hdr || enc || varint(len) || Seal(request) || varint(0) || Seal("", "final")`, and the
+    /// opener of its response.
+    #[allow(
+        clippy::boxed_local,
+        reason = "sealed where it is: the AEAD state is never moved out of its box"
+    )]
+    fn seal(
+        mut self: Box<Self>,
+        request: &[u8],
+    ) -> Result<(Vec<u8>, ChunkedResponseOpener), Error> {
+        // Seal the single chunk (non-final)
+        let sealed_chunk = if request.is_empty() {
+            Vec::new()
+        } else {
+            self.context
+                .seal(request, b"")
+                .map_err(|e| Error::Seal(e.to_string()))?
+        };
+
+        // Seal the final chunk (empty, with "final" AAD)
+        let sealed_final = self
+            .context
+            .seal(&[], AAD_FINAL)
+            .map_err(|e| Error::Seal(e.to_string()))?;
+
+        // Build the complete request: hdr || enc || varint(len) || sealed_chunk || varint(0) || sealed_final
+        let mut out = Vec::with_capacity(
+            REQUEST_HEADER_LEN + self.enc.len() + 8 + sealed_chunk.len() + 1 + sealed_final.len(),
+        );
+        out.extend_from_slice(&self.header);
+        out.extend_from_slice(&self.enc);
+        if !sealed_chunk.is_empty() {
+            write_varint(&mut out, sealed_chunk.len() as u64)?;
+            out.extend_from_slice(&sealed_chunk);
+        }
+        write_varint(&mut out, 0)?; // Final chunk marker
+        out.extend_from_slice(&sealed_final);
+
+        let opener = ChunkedResponseOpener {
+            suite: self.suite,
+            enc: self.enc,
+            secret: self.secret,
+        };
+
+        Ok((out, opener))
+    }
+
+    /// The heap bytes of this context (it is boxed: [`Sender`]) and of what it holds.
+    fn heap_bytes(&self) -> usize {
+        core::mem::size_of::<Self>() + self.enc.capacity() + self.secret.capacity()
+    }
+}
+
+impl PreparedChunkedRequest {
+    /// The suite this context seals under.
+    pub fn suite(&self) -> Suite {
+        match &self.sender {
+            Sender::X25519(s) => s.suite,
+            Sender::MlKem1024P384(s) => s.suite,
+        }
+    }
+
+    /// The key id of the configuration this context was prepared for.
+    pub fn key_id(&self) -> u8 {
+        match &self.sender {
+            Sender::X25519(s) => s.header[0],
+            Sender::MlKem1024P384(s) => s.header[0],
+        }
+    }
+
+    /// Whether this context was prepared for `config`: the same suite, key id and public key.
+    /// A pool checks it to drop the contexts of a configuration that is no longer current.
+    pub fn is_for(&self, config: &SuiteKeyConfig) -> bool {
+        self.suite() == config.suite()
+            && self.key_id() == config.key_id()
+            && self.public_key_digest == public_key_digest(config.public_key())
+    }
+
+    /// The memory this context takes, in bytes (its own size and what it holds on the heap),
+    /// for sizing a pool. Under the hybrid suite most of it is the 1665-byte encapsulated key.
+    pub fn approx_bytes(&self) -> usize {
+        core::mem::size_of::<Self>()
+            + match &self.sender {
+                Sender::X25519(s) => s.heap_bytes(),
+                Sender::MlKem1024P384(s) => s.heap_bytes(),
+            }
+    }
+
+    /// How long ago this context was prepared. A pool keeps a context only briefly: drop one
+    /// older than the pool's limit (seconds to a few minutes) instead of sealing with it.
+    pub fn age(&self) -> std::time::Duration {
+        self.prepared_at.elapsed()
+    }
+
+    /// Seal `request` with this context, unchecked: the bytes and the response opener
+    /// [`encapsulate_chunked_request_for`] gives from the same random draws. Consumes the
+    /// context.
+    ///
+    /// Not checked against the current key configuration, a post-quantum floor or the
+    /// request's pinned suite. Only for a context sealed right after it was prepared for a
+    /// configuration already checked; a pool seals with [`PreparedChunkedRequest::seal_for`].
+    pub fn seal_unchecked(self, request: &[u8]) -> Result<(Vec<u8>, ChunkedResponseOpener), Error> {
+        match self.sender {
+            Sender::X25519(s) => s.seal(request),
+            Sender::MlKem1024P384(s) => s.seal(request),
+        }
+    }
+
+    /// Seal `request` with this context, only if its suite is at or above `floor`, it is for
+    /// `config` (the configuration current now: [`PreparedChunkedRequest::is_for`]), and its
+    /// suite is the one `pin` holds for the request (the first successful sealing of a request
+    /// pins it; one that fails pins nothing): else [`Error::KeyConfig`], nothing is sealed and
+    /// the context is dropped (a pool discards
+    /// it and prepares a new one for the current configuration, or seals inline with
+    /// [`encapsulate_chunked_request_checked`]). The bytes are those of
+    /// [`PreparedChunkedRequest::seal_unchecked`].
+    ///
+    /// `request` should be encoded for the context's suite ([`crate::encode_request_for_suite`]
+    /// with [`PreparedChunkedRequest::suite`]); [`PreparedChunkedRequest::seal_request_for`]
+    /// does both.
+    pub fn seal_for(
+        self,
+        config: &SuiteKeyConfig,
+        floor: PqFloor,
+        pin: &mut SuitePin,
+        request: &[u8],
+    ) -> Result<(Vec<u8>, ChunkedResponseOpener), Error> {
+        self.check(config, floor, pin)?;
+        let suite = self.suite();
+        let sealed = self.seal_unchecked(request)?;
+        pin.pin(suite)?;
+        Ok(sealed)
+    }
+
+    /// [`PreparedChunkedRequest::seal_for`] of `request` encoded for this context's suite
+    /// ([`crate::encode_request_for_suite`]), so that the padding always matches the suite the
+    /// request is sealed under.
+    pub fn seal_request_for(
+        self,
+        config: &SuiteKeyConfig,
+        floor: PqFloor,
+        pin: &mut SuitePin,
+        request: &crate::Request,
+    ) -> Result<(Vec<u8>, ChunkedResponseOpener), Error> {
+        self.check(config, floor, pin)?;
+        let suite = self.suite();
+        let encoded = crate::encode_request_for_suite(request, suite)?;
+        let sealed = self.seal_unchecked(&encoded)?;
+        pin.pin(suite)?;
+        Ok(sealed)
+    }
+
+    /// The checks of [`PreparedChunkedRequest::seal_for`]: the floor, the configuration, then
+    /// the pin. Nothing is pinned here: the sealing pins its suite once it has sealed.
+    fn check(&self, config: &SuiteKeyConfig, floor: PqFloor, pin: &SuitePin) -> Result<(), Error> {
+        if !floor.admits(self.suite()) {
+            return Err(Error::KeyConfig(format!(
+                "a context of the {} suite is below the post-quantum floor {floor}",
+                self.suite()
+            )));
+        }
+        if !self.is_for(config) {
+            return Err(Error::KeyConfig(
+                "the context was prepared for another key configuration".into(),
+            ));
+        }
+        check_suite(self.suite(), floor, pin)
+    }
+}
+
+impl core::fmt::Debug for PreparedChunkedRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PreparedChunkedRequest")
+            .field("suite", &self.suite())
+            .field("key_id", &self.key_id())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The caller's RNG (the `rand_core` traits of this crate's API) as the RNG `hpke` takes. Every
-/// call is passed through as it is, so a request draws the same bytes from the caller's RNG.
-struct HpkeRng<'a, R>(&'a mut R);
+/// call is passed through as it is, so a request draws the same bytes from the caller's RNG, up
+/// to [`MAX_SENDER_DRAW`] bytes per sender context.
+///
+/// The bound: `hpke` takes an infallible RNG, and the P-384 ephemeral scalar of the hybrid suite
+/// is drawn by rejection sampling with no limit (a zero or a value at or above the group order
+/// is drawn again), so a random source that only gives rejected values (one that fails into
+/// zeros, a broken generator) would never end the encapsulation. Past the bound the caller's
+/// RNG is no longer read: the draws are bytes no sampling rejects (so `hpke` returns), the
+/// context is marked `exhausted`, and the sealing that drew it fails with [`Error::Seal`]; what
+/// was computed from those bytes is dropped, never sent.
+struct HpkeRng<'a, R> {
+    rng: &'a mut R,
+    drawn: usize,
+    exhausted: bool,
+}
+
+/// The most bytes one sender context draws from the caller's RNG ([`HpkeRng`]). A sealing draws
+/// 32 bytes classic, and 32 (ML-KEM-1024) plus 48 per P-384 scalar candidate hybrid: 80 bytes
+/// unless a candidate is rejected (zero or at or above the group order: ≈ 2^-194 per draw). The
+/// bound leaves room for 84 candidates, so only a broken random source reaches it.
+const MAX_SENDER_DRAW: usize = 4096;
+
+/// `SetupBaseS` of `hpke` with the caller's RNG behind [`HpkeRng`]: the one way this crate sets
+/// up a sender context, so that a source that reached the bound is never ignored: the context
+/// computed from the stand-in bytes is dropped and the sealing fails with [`Error::Seal`].
+#[allow(
+    clippy::type_complexity,
+    reason = "the two values hpke's own setup returns"
+)]
+fn setup_sender_bounded<A, Kdf, K, R>(
+    public_key: &K::PublicKey,
+    info: &[u8],
+    rng: &mut R,
+) -> Result<(K::EncappedKey, hpke::aead::AeadCtxS<A, Kdf, K>), Error>
+where
+    A: hpke::aead::Aead,
+    Kdf: hpke::kdf::Kdf,
+    K: hpke::Kem,
+    R: CryptoRng + RngCore,
+{
+    let mut hpke_rng = HpkeRng::new(rng);
+    let (enc, context) =
+        hpke::setup_sender_with_rng::<A, Kdf, K>(&OpModeS::Base, public_key, info, &mut hpke_rng)
+            .map_err(|e| Error::Seal(e.to_string()))?;
+    if hpke_rng.exhausted {
+        drop((enc, context));
+        return Err(Error::Seal(
+            "the random source gave no usable ephemeral key".into(),
+        ));
+    }
+    Ok((enc, context))
+}
+
+impl<'a, R> HpkeRng<'a, R> {
+    fn new(rng: &'a mut R) -> Self {
+        Self {
+            rng,
+            drawn: 0,
+            exhausted: false,
+        }
+    }
+}
+
+impl<R: RngCore> HpkeRng<'_, R> {
+    fn fill(&mut self, dst: &mut [u8]) {
+        if self.exhausted || self.drawn.saturating_add(dst.len()) > MAX_SENDER_DRAW {
+            self.exhausted = true;
+            // A non-zero value below every order and modulus the suites sample against.
+            dst.fill(1);
+            return;
+        }
+        self.drawn += dst.len();
+        self.rng.fill_bytes(dst);
+    }
+}
 
 impl<R: RngCore> hpke::rand_core::TryRng for HpkeRng<'_, R> {
     type Error = core::convert::Infallible;
 
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        Ok(self.0.next_u32())
+        if self.exhausted || self.drawn.saturating_add(4) > MAX_SENDER_DRAW {
+            let mut bytes = [0u8; 4];
+            self.fill(&mut bytes);
+            return Ok(u32::from_le_bytes(bytes));
+        }
+        self.drawn += 4;
+        Ok(self.rng.next_u32())
     }
 
     fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        Ok(self.0.next_u64())
+        if self.exhausted || self.drawn.saturating_add(8) > MAX_SENDER_DRAW {
+            let mut bytes = [0u8; 8];
+            self.fill(&mut bytes);
+            return Ok(u64::from_le_bytes(bytes));
+        }
+        self.drawn += 8;
+        Ok(self.rng.next_u64())
     }
 
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        self.0.fill_bytes(dst);
+        self.fill(dst);
         Ok(())
     }
 }
@@ -197,15 +793,22 @@ impl<R: CryptoRng + RngCore> hpke::rand_core::TryCryptoRng for HpkeRng<'_, R> {}
 
 /// Opens chunked OHTTP responses.
 pub struct ChunkedResponseOpener {
+    suite: Suite,
     enc: Vec<u8>,
-    secret: Zeroizing<[u8; N_K]>,
+    /// `Export("message/bhttp chunked response", max(Nn, Nk))`.
+    secret: Zeroizing<Vec<u8>>,
 }
 
 impl ChunkedResponseOpener {
+    /// The suite the request was sealed under, and its response is opened under.
+    pub fn suite(&self) -> Suite {
+        self.suite
+    }
+
     /// Decrypt a chunked response (draft-ietf-ohai-chunked-ohttp-08 §6.2).
     ///
     /// The response format is:
-    /// - Response nonce: `random(max(Nn, Nk))`
+    /// - Response nonce: `random(max(Nn, Nk))`, 16 bytes classic and 32 hybrid
     /// - Non-final chunks: `varint(len) || sealed_chunk`
     /// - Final chunk: `varint(0) || sealed_final_chunk` (AAD = "final")
     ///
@@ -214,7 +817,7 @@ impl ChunkedResponseOpener {
     /// [`MAX_SEALED_RESPONSE_CHUNK_BYTES`], or a non-final chunk whose plaintext is empty); a
     /// chunk that does not open, final or not, is [`Error::Open`].
     pub fn open(&self, response: &[u8]) -> Result<Vec<u8>, Error> {
-        let nonce_len = N_N.max(N_K);
+        let nonce_len = self.suite.response_nonce_len();
         if response.len() < nonce_len {
             return Err(Error::Truncated);
         }
@@ -286,29 +889,61 @@ impl ChunkedResponseOpener {
     }
 
     /// Derive AEAD key and nonce for response decryption.
-    fn derive_keys(&self, response_nonce: &[u8]) -> Result<([u8; N_K], [u8; N_N]), Error> {
-        derive_response_keys(&self.enc, &self.secret[..], response_nonce)
+    fn derive_keys(&self, response_nonce: &[u8]) -> Result<(ResponseKey, [u8; N_N]), Error> {
+        derive_response_keys(self.suite, &self.enc, &self.secret[..], response_nonce)
     }
 }
 
-/// §6.2: `prk = Extract(enc || response_nonce, secret)`, key and nonce expanded from it.
+/// The AEAD key of a response: AES-128-GCM classic, AES-256-GCM hybrid. Wiped when dropped.
+#[derive(Clone)]
+enum ResponseKey {
+    Aes128([u8; 16]),
+    Aes256([u8; 32]),
+}
+
+impl Drop for ResponseKey {
+    fn drop(&mut self) {
+        match self {
+            ResponseKey::Aes128(k) => k.zeroize(),
+            ResponseKey::Aes256(k) => k.zeroize(),
+        }
+    }
+}
+
+/// §6.2: `prk = Extract(enc || response_nonce, secret)`, key and nonce expanded from it, with
+/// the suite's KDF (HKDF-SHA256 classic, HKDF-SHA384 hybrid).
 fn derive_response_keys(
+    suite: Suite,
     enc: &[u8],
     secret: &[u8],
     response_nonce: &[u8],
-) -> Result<([u8; N_K], [u8; N_N]), Error> {
+) -> Result<(ResponseKey, [u8; N_N]), Error> {
     let mut salt = enc.to_vec();
     salt.extend_from_slice(response_nonce);
+    let expand_error = |what: &str| Error::Seal(format!("HKDF expand ({what}) failed"));
 
-    let hkdf = Hkdf::<Sha256>::new(Some(&salt), secret);
-    let mut aead_key = [0u8; N_K];
-    hkdf.expand(b"key", &mut aead_key)
-        .map_err(|_| Error::Seal("HKDF expand (key) failed".into()))?;
     let mut aead_nonce = [0u8; N_N];
-    hkdf.expand(b"nonce", &mut aead_nonce)
-        .map_err(|_| Error::Seal("HKDF expand (nonce) failed".into()))?;
-
-    Ok((aead_key, aead_nonce))
+    // The key is expanded into the value that is returned (wiped when dropped), never into a
+    // local array that would be copied and left behind.
+    let mut key = match suite {
+        Suite::X25519HkdfSha256Aes128Gcm => ResponseKey::Aes128([0; 16]),
+        Suite::MlKem1024P384HkdfSha384Aes256Gcm => ResponseKey::Aes256([0; 32]),
+    };
+    let expanded = match (&mut key, suite) {
+        (ResponseKey::Aes128(k), Suite::X25519HkdfSha256Aes128Gcm) => {
+            let hkdf = Hkdf::<Sha256>::new(Some(&salt), secret);
+            hkdf.expand(b"key", k)
+                .and_then(|()| hkdf.expand(b"nonce", &mut aead_nonce))
+        }
+        (ResponseKey::Aes256(k), Suite::MlKem1024P384HkdfSha384Aes256Gcm) => {
+            let hkdf = Hkdf::<Sha384>::new(Some(&salt), secret);
+            hkdf.expand(b"key", k)
+                .and_then(|()| hkdf.expand(b"nonce", &mut aead_nonce))
+        }
+        _ => unreachable!("the key follows the suite"),
+    };
+    expanded.map_err(|_| expand_error("key or nonce"))?;
+    Ok((key, aead_nonce))
 }
 
 /// One step of an inner response as it is decoded.
@@ -375,9 +1010,10 @@ fn observe_head(events: &[ResponseEvent]) {
 /// The final chunk runs to the end of the body, so it is opened by `finish`, which also checks
 /// that the message ended (trailer section seen) and that only zero padding followed.
 pub struct ChunkedResponseDecoder {
+    suite: Suite,
     enc: Vec<u8>,
-    secret: Zeroizing<[u8; N_K]>,
-    keys: Option<([u8; N_K], [u8; N_N])>,
+    secret: Zeroizing<Vec<u8>>,
+    keys: Option<(ResponseKey, [u8; N_N])>,
     counter: u64,
     /// Undecrypted bytes: the nonce, then a chunk being assembled, then the final chunk.
     wire: Vec<u8>,
@@ -390,6 +1026,7 @@ impl ChunkedResponseDecoder {
     /// A decoder for the response the opener's request gets.
     pub fn from_opener(opener: &ChunkedResponseOpener) -> Self {
         Self {
+            suite: opener.suite,
             enc: opener.enc.clone(),
             secret: opener.secret.clone(),
             keys: None,
@@ -429,17 +1066,21 @@ impl ChunkedResponseDecoder {
                 }
                 break;
             }
-            let (aead_key, aead_nonce) = match self.keys {
-                Some(k) => k,
+            let (aead_key, aead_nonce) = match &self.keys {
+                Some(k) => k.clone(),
                 None => {
-                    let nonce_len = N_N.max(N_K);
+                    let nonce_len = self.suite.response_nonce_len();
                     if self.wire.len() < nonce_len {
                         break;
                     }
-                    let keys =
-                        derive_response_keys(&self.enc, &self.secret[..], &self.wire[..nonce_len])?;
+                    let keys = derive_response_keys(
+                        self.suite,
+                        &self.enc,
+                        &self.secret[..],
+                        &self.wire[..nonce_len],
+                    )?;
                     self.wire.drain(..nonce_len);
-                    self.keys = Some(keys);
+                    self.keys = Some(keys.clone());
                     keys
                 }
             };
@@ -490,7 +1131,7 @@ impl ChunkedResponseDecoder {
         if !self.in_final {
             return Err(Error::Truncated);
         }
-        let (aead_key, aead_nonce) = self.keys.ok_or(Error::Truncated)?;
+        let (aead_key, aead_nonce) = self.keys.clone().ok_or(Error::Truncated)?;
         let sealed = std::mem::take(&mut self.wire);
         let plaintext = open_chunk(&aead_key, &aead_nonce, self.counter, &sealed, AAD_FINAL)?;
         let mut events = self.parser.feed(&plaintext)?;
@@ -719,7 +1360,7 @@ enum FieldStep {
 
 /// Open a single chunk with the derived AEAD key and counter-based nonce.
 fn open_chunk(
-    aead_key: &[u8; N_K],
+    aead_key: &ResponseKey,
     aead_nonce: &[u8; N_N],
     counter: u64,
     ciphertext: &[u8],
@@ -741,16 +1382,25 @@ fn open_chunk(
     }
 
     let mut buffer = ciphertext.to_vec();
-    let cipher =
-        Aes128Gcm::new_from_slice(aead_key).map_err(|_| Error::Seal("Invalid AEAD key".into()))?;
+    if counter >= MAX_RESPONSE_CHUNKS {
+        return Err(too_many_chunks());
+    }
+    let invalid_key = |_| Error::Seal("Invalid AEAD key".into());
 
     let tag_pos = buffer.len() - N_T;
     let tag = aes_gcm::Tag::clone_from_slice(&buffer[tag_pos..]);
     buffer.truncate(tag_pos);
 
-    cipher
-        .decrypt_in_place_detached(Nonce::from_slice(&chunk_nonce), aad, &mut buffer, &tag)
-        .map_err(|_| Error::Open)?;
+    let nonce = Nonce::from_slice(&chunk_nonce);
+    match aead_key {
+        ResponseKey::Aes128(key) => Aes128Gcm::new_from_slice(key)
+            .map_err(invalid_key)?
+            .decrypt_in_place_detached(nonce, aad, &mut buffer, &tag),
+        ResponseKey::Aes256(key) => Aes256Gcm::new_from_slice(key)
+            .map_err(invalid_key)?
+            .decrypt_in_place_detached(nonce, aad, &mut buffer, &tag),
+    }
+    .map_err(|_| Error::Open)?;
 
     Ok(buffer)
 }
@@ -806,7 +1456,11 @@ impl RngCore for OsEntropy {
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
         use rand_core::TryRngCore;
-        if OsRng.try_fill_bytes(dest).is_err() {
+        #[cfg(test)]
+        let fail = tests::OS_ENTROPY_FAILS.with(|f| f.get());
+        #[cfg(not(test))]
+        let fail = false;
+        if fail || OsRng.try_fill_bytes(dest).is_err() {
             self.failed = true;
             dest.fill(0);
         }
@@ -818,6 +1472,12 @@ impl CryptoRng for OsEntropy {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        /// Makes the operating system's random source fail on this thread (tests of a failed
+        /// draw).
+        pub(super) static OS_ENTROPY_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     /// Build an indeterminate-length response: framing 3, status, headers, body in `chunks`,
     /// trailers, then `padding` zero bytes.
@@ -941,6 +1601,213 @@ mod tests {
         }
     }
 
+    /// `Seal(key, aead_nonce XOR counter, aad, plaintext)`, the gateway's per-chunk sealing.
+    fn seal_chunk(
+        key: &ResponseKey,
+        aead_nonce: &[u8; N_N],
+        counter: u64,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Vec<u8> {
+        use aes_gcm::aead::Aead;
+        let mut nonce = *aead_nonce;
+        for (n, c) in nonce[N_N - 8..].iter_mut().zip(counter.to_be_bytes()) {
+            *n ^= c;
+        }
+        let payload = aes_gcm::aead::Payload {
+            msg: plaintext,
+            aad,
+        };
+        match key {
+            ResponseKey::Aes128(k) => Aes128Gcm::new_from_slice(k)
+                .unwrap()
+                .encrypt(Nonce::from_slice(&nonce), payload),
+            ResponseKey::Aes256(k) => Aes256Gcm::new_from_slice(k)
+                .unwrap()
+                .encrypt(Nonce::from_slice(&nonce), payload),
+        }
+        .unwrap()
+    }
+
+    /// The chunked response profile's negative cases on authenticated chunks, both suites,
+    /// through `open` and the streaming decoder: reordered and duplicated chunks, a response cut
+    /// before its final chunk, a chunk after the final one, an empty non-final chunk, the final
+    /// chunk under the wrong AAD and a non-final chunk under the final AAD. None completes, and
+    /// the decoder never emits `End`.
+    #[test]
+    fn the_response_framing_negatives_in_both_suites() {
+        for suite in [
+            Suite::X25519HkdfSha256Aes128Gcm,
+            Suite::MlKem1024P384HkdfSha384Aes256Gcm,
+        ] {
+            let opener = ChunkedResponseOpener {
+                suite,
+                enc: vec![3u8; suite.n_enc()],
+                secret: Zeroizing::new(vec![4u8; suite.response_nonce_len()]),
+            };
+            let nonce = vec![6u8; suite.response_nonce_len()];
+            let (key, aead_nonce) =
+                derive_response_keys(suite, &opener.enc, &opener.secret, &nonce).unwrap();
+            let message = indeterminate(200, &[], &[b"hello, world"], &[], 0);
+            let parts: Vec<&[u8]> = vec![&message[..4], &message[4..9], &message[9..]];
+            // (plaintext, counter, aad) of each chunk, then whether it is the final one.
+            let wire = |chunks: &[(&[u8], u64, &[u8], bool)]| {
+                let mut out = nonce.clone();
+                for (pt, counter, aad, last) in chunks {
+                    let sealed = seal_chunk(&key, &aead_nonce, *counter, pt, aad);
+                    write_varint(&mut out, if *last { 0 } else { sealed.len() as u64 }).unwrap();
+                    out.extend_from_slice(&sealed);
+                }
+                out
+            };
+            let ok = wire(&[
+                (parts[0], 0, b"", false),
+                (parts[1], 1, b"", false),
+                (parts[2], 2, b"", false),
+                (b"", 3, AAD_FINAL, true),
+            ]);
+            assert_eq!(opener.open(&ok).unwrap(), message);
+            let response = opener.open_response(&ok).unwrap();
+            assert_eq!(response.body, b"hello, world");
+            let decide = |bytes: &[u8]| -> Result<(), Error> {
+                opener.open(bytes)?;
+                Ok(())
+            };
+            let streamed = |bytes: &[u8]| -> Result<Vec<ResponseEvent>, Error> {
+                let mut decoder = opener.decoder();
+                let mut events = decoder.push(bytes)?;
+                events.extend(decoder.finish()?);
+                Ok(events)
+            };
+            let cases: Vec<(&str, Vec<u8>)> = vec![
+                (
+                    "reordered",
+                    wire(&[
+                        (parts[1], 1, b"", false),
+                        (parts[0], 0, b"", false),
+                        (parts[2], 2, b"", false),
+                        (b"", 3, AAD_FINAL, true),
+                    ]),
+                ),
+                (
+                    "duplicated",
+                    wire(&[
+                        (parts[0], 0, b"", false),
+                        (parts[0], 0, b"", false),
+                        (parts[1], 1, b"", false),
+                        (parts[2], 2, b"", false),
+                        (b"", 3, AAD_FINAL, true),
+                    ]),
+                ),
+                (
+                    "cut before the final chunk",
+                    wire(&[
+                        (parts[0], 0, b"", false),
+                        (parts[1], 1, b"", false),
+                        (parts[2], 2, b"", false),
+                    ]),
+                ),
+                ("cut inside the final chunk", ok[..ok.len() - 1].to_vec()),
+                ("a chunk after the final one", {
+                    let mut w = ok.clone();
+                    let extra = seal_chunk(&key, &aead_nonce, 4, b"more", b"");
+                    write_varint(&mut w, extra.len() as u64).unwrap();
+                    w.extend_from_slice(&extra);
+                    w
+                }),
+                (
+                    "an empty non-final chunk",
+                    wire(&[
+                        (parts[0], 0, b"", false),
+                        (b"", 1, b"", false),
+                        (parts[1], 2, b"", false),
+                        (parts[2], 3, b"", false),
+                        (b"", 4, AAD_FINAL, true),
+                    ]),
+                ),
+                (
+                    "the final chunk without the final AAD",
+                    wire(&[
+                        (parts[0], 0, b"", false),
+                        (parts[1], 1, b"", false),
+                        (parts[2], 2, b"", false),
+                        (b"", 3, b"", true),
+                    ]),
+                ),
+                (
+                    "a non-final chunk under the final AAD",
+                    wire(&[
+                        (parts[0], 0, AAD_FINAL, false),
+                        (parts[1], 1, b"", false),
+                        (parts[2], 2, b"", false),
+                        (b"", 3, AAD_FINAL, true),
+                    ]),
+                ),
+                (
+                    "the final chunk's counter skipped",
+                    wire(&[
+                        (parts[0], 0, b"", false),
+                        (parts[1], 1, b"", false),
+                        (parts[2], 2, b"", false),
+                        (b"", 4, AAD_FINAL, true),
+                    ]),
+                ),
+            ];
+            for (what, bytes) in &cases {
+                assert!(decide(bytes).is_err(), "{suite}: {what} opened");
+                match streamed(bytes) {
+                    Ok(events) => panic!("{suite}: {what} completed: {events:?}"),
+                    Err(Error::Open | Error::Truncated | Error::BhttpFormat(_)) => {}
+                    Err(e) => panic!("{suite}: {what}: {e:?}"),
+                }
+            }
+        }
+    }
+
+    /// The counter cap: a chunk at the last allowed counter opens, the next one is refused
+    /// before any decryption, in both suites.
+    #[test]
+    fn the_response_counter_is_capped_in_both_suites() {
+        assert!(MAX_RESPONSE_CHUNKS > (crate::GATEWAY_MAX_SEALED_RESPONSE_BYTES / 18) as u64);
+        for suite in [
+            Suite::X25519HkdfSha256Aes128Gcm,
+            Suite::MlKem1024P384HkdfSha384Aes256Gcm,
+        ] {
+            let enc = vec![7u8; suite.n_enc()];
+            let secret = vec![9u8; suite.response_nonce_len()];
+            let nonce = vec![5u8; suite.response_nonce_len()];
+            let (key, aead_nonce) = derive_response_keys(suite, &enc, &secret, &nonce).unwrap();
+            let last = MAX_RESPONSE_CHUNKS - 1;
+            let sealed = seal_chunk(&key, &aead_nonce, last, b"x", AAD_FINAL);
+            assert_eq!(
+                open_chunk(&key, &aead_nonce, last, &sealed, AAD_FINAL).unwrap(),
+                b"x"
+            );
+            let beyond = seal_chunk(&key, &aead_nonce, MAX_RESPONSE_CHUNKS, b"x", AAD_FINAL);
+            assert!(matches!(
+                open_chunk(&key, &aead_nonce, MAX_RESPONSE_CHUNKS, &beyond, AAD_FINAL),
+                Err(Error::BhttpFormat(_))
+            ));
+            // The decoder carries the counter: one at the cap fails its next chunk.
+            let mut decoder = ChunkedResponseDecoder {
+                suite,
+                enc: enc.clone(),
+                secret: Zeroizing::new(secret.clone()),
+                keys: None,
+                counter: MAX_RESPONSE_CHUNKS,
+                wire: Vec::new(),
+                in_final: false,
+                finished: false,
+                parser: BhttpParser::default(),
+            };
+            let mut wire = nonce.clone();
+            let chunk = seal_chunk(&key, &aead_nonce, MAX_RESPONSE_CHUNKS, b"\x03", b"");
+            write_varint(&mut wire, chunk.len() as u64).unwrap();
+            wire.extend_from_slice(&chunk);
+            assert!(matches!(decoder.push(&wire), Err(Error::BhttpFormat(_))));
+        }
+    }
+
     #[test]
     fn test_varint_roundtrip() {
         let test_values = vec![0u64, 63, 64, 16383, 16384, 0x3fff_ffff, 0x4000_0000];
@@ -950,6 +1817,576 @@ mod tests {
             let (decoded, rest) = read_varint(&buf).unwrap();
             assert_eq!(decoded, value);
             assert_eq!(rest.len(), 0);
+        }
+    }
+
+    // ---- Prepared sender contexts ---------------------------------------------------------
+
+    /// The sealing of this crate before it was split into a prepare and a seal, kept verbatim
+    /// (the response secret exported after both seals): what a prepared context and the inline
+    /// path must both reproduce.
+    fn reference_seal<A, Kdf, K, R>(
+        suite: Suite,
+        key_id: u8,
+        public_key: &[u8],
+        request: &[u8],
+        rng: &mut R,
+    ) -> Result<(Vec<u8>, ChunkedResponseOpener), Error>
+    where
+        A: hpke::aead::Aead,
+        Kdf: hpke::kdf::Kdf,
+        K: hpke::Kem,
+        R: CryptoRng + RngCore,
+    {
+        let seal_error = |e: hpke::HpkeError| Error::Seal(e.to_string());
+        let mut header = [0u8; REQUEST_HEADER_LEN];
+        header[0] = key_id;
+        header[1..3].copy_from_slice(&suite.kem_id().to_be_bytes());
+        header[3..5].copy_from_slice(&suite.kdf_id().to_be_bytes());
+        header[5..7].copy_from_slice(&suite.aead_id().to_be_bytes());
+        let mut info = Vec::with_capacity(36);
+        info.extend_from_slice(b"message/bhttp chunked request");
+        info.push(0);
+        info.extend_from_slice(&header);
+        let public_key = K::PublicKey::from_bytes(public_key).map_err(seal_error)?;
+        let (enc, mut context) = setup_sender_bounded::<A, Kdf, K, R>(&public_key, &info, rng)?;
+        let sealed_chunk = if request.is_empty() {
+            Vec::new()
+        } else {
+            context.seal(request, b"").map_err(seal_error)?
+        };
+        let sealed_final = context.seal(&[], AAD_FINAL).map_err(seal_error)?;
+        let enc = enc.to_bytes();
+        let mut out = Vec::new();
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&enc);
+        if !sealed_chunk.is_empty() {
+            write_varint(&mut out, sealed_chunk.len() as u64)?;
+            out.extend_from_slice(&sealed_chunk);
+        }
+        write_varint(&mut out, 0)?;
+        out.extend_from_slice(&sealed_final);
+        let mut secret = Zeroizing::new(vec![0u8; suite.response_nonce_len()]);
+        context
+            .export(b"message/bhttp chunked response", &mut secret[..])
+            .map_err(seal_error)?;
+        let opener = ChunkedResponseOpener {
+            suite,
+            enc: enc.to_vec(),
+            secret,
+        };
+        Ok((out, opener))
+    }
+
+    /// [`reference_seal`] under the suite of `config`.
+    fn reference_for<R: CryptoRng + RngCore>(
+        config: &SuiteKeyConfig,
+        request: &[u8],
+        rng: &mut R,
+    ) -> (Vec<u8>, ChunkedResponseOpener) {
+        match config {
+            SuiteKeyConfig::X25519(c) => {
+                reference_seal::<AesGcm128, HkdfSha256, X25519HkdfSha256, R>(
+                    Suite::X25519HkdfSha256Aes128Gcm,
+                    c.key_id(),
+                    c.public_key(),
+                    request,
+                    rng,
+                )
+            }
+            SuiteKeyConfig::MlKem1024P384(c) => {
+                reference_seal::<AesGcm256, HkdfSha384, MlKem1024P384, R>(
+                    Suite::MlKem1024P384HkdfSha384Aes256Gcm,
+                    c.key_id(),
+                    &c.public_key()[..],
+                    request,
+                    rng,
+                )
+            }
+        }
+        .unwrap()
+    }
+
+    /// A deterministic RNG for the tests: SHA-256 of the seed and a block counter.
+    struct SeededRng {
+        seed: u64,
+        block: u64,
+        buffer: Vec<u8>,
+    }
+
+    impl SeededRng {
+        fn new(seed: u64) -> Self {
+            SeededRng {
+                seed,
+                block: 0,
+                buffer: Vec::new(),
+            }
+        }
+    }
+
+    impl RngCore for SeededRng {
+        fn next_u32(&mut self) -> u32 {
+            let mut b = [0u8; 4];
+            self.fill_bytes(&mut b);
+            u32::from_le_bytes(b)
+        }
+        fn next_u64(&mut self) -> u64 {
+            let mut b = [0u8; 8];
+            self.fill_bytes(&mut b);
+            u64::from_le_bytes(b)
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            use sha2::Digest;
+            while self.buffer.len() < dest.len() {
+                let mut h = Sha256::new();
+                h.update(self.seed.to_le_bytes());
+                h.update(self.block.to_le_bytes());
+                self.block += 1;
+                self.buffer.extend_from_slice(&h.finalize());
+            }
+            let rest = self.buffer.split_off(dest.len());
+            dest.copy_from_slice(&self.buffer);
+            self.buffer = rest;
+        }
+    }
+
+    impl CryptoRng for SeededRng {}
+
+    /// A key document of one configuration: `key_id`, `kem`, `public_key`, one `(kdf, aead)`.
+    fn document(key_id: u8, kem: u16, public_key: &[u8], kdf: u16, aead: u16) -> Vec<u8> {
+        let mut entry = vec![key_id];
+        entry.extend_from_slice(&kem.to_be_bytes());
+        entry.extend_from_slice(public_key);
+        entry.extend_from_slice(&4u16.to_be_bytes());
+        entry.extend_from_slice(&kdf.to_be_bytes());
+        entry.extend_from_slice(&aead.to_be_bytes());
+        let mut out = (entry.len() as u16).to_be_bytes().to_vec();
+        out.extend_from_slice(&entry);
+        out
+    }
+
+    /// A classic and a hybrid configuration of keys derived from `ikm`.
+    fn configs(key_id: u8, ikm: u8) -> [SuiteKeyConfig; 2] {
+        use hpke::Kem as _;
+        let (_, classic) = X25519HkdfSha256::derive_keypair(&[ikm; 32]);
+        let (_, hybrid) = MlKem1024P384::derive_keypair(&[ikm; 32]);
+        let classic = document(key_id, 0x0020, &classic.to_bytes(), 1, 1);
+        let hybrid = document(key_id, 0x0051, &hybrid.to_bytes(), 2, 2);
+        let classic = SuiteKeyConfig::select(&classic, PqFloor::None).unwrap();
+        let hybrid = SuiteKeyConfig::select(&hybrid, PqFloor::Pq1).unwrap();
+        assert_eq!(classic.suite(), Suite::X25519HkdfSha256Aes128Gcm);
+        assert_eq!(hybrid.suite(), Suite::MlKem1024P384HkdfSha384Aes256Gcm);
+        [classic, hybrid]
+    }
+
+    /// Prepare + seal, the inline path and the reference give the same request, `enc` and
+    /// response secret (exported before the seals in the first two, after them in the
+    /// reference: RFC 9180 §5.3) from the same seed.
+    fn assert_same(config: &SuiteKeyConfig, request: &[u8], seed: u64) {
+        let (want, want_opener) = reference_for(config, request, &mut SeededRng::new(seed));
+        let (inline, inline_opener) =
+            encapsulate_chunked_request_for_with_rng(config, request, &mut SeededRng::new(seed))
+                .unwrap();
+        let prepared =
+            prepare_chunked_request_for_with_rng(config, &mut SeededRng::new(seed)).unwrap();
+        assert_eq!(prepared.suite(), config.suite());
+        assert_eq!(prepared.key_id(), config.key_id());
+        assert!(prepared.is_for(config));
+        let (sealed, opener) = prepared.seal_unchecked(request).unwrap();
+        let what = format!(
+            "{} suite, {} bytes, seed {seed}",
+            config.suite(),
+            request.len()
+        );
+        assert!(inline == want, "inline: {what}");
+        assert!(sealed == want, "prepared: {what}");
+        assert_eq!(
+            Some(sealed.len() as u64),
+            crate::bhttp_codec::sealed_request_len(config.suite(), request.len() as u64),
+            "the framing model: {what}"
+        );
+        for o in [&inline_opener, &opener] {
+            assert_eq!(o.suite, want_opener.suite, "{what}");
+            assert_eq!(o.enc, want_opener.enc, "{what}");
+            assert_eq!(&o.secret[..], &want_opener.secret[..], "{what}");
+        }
+        if let SuiteKeyConfig::X25519(c) = config {
+            let classic =
+                encapsulate_chunked_request_with_rng(c, request, &mut SeededRng::new(seed))
+                    .unwrap();
+            assert!(classic.0 == want, "classic inline: {what}");
+        }
+    }
+
+    /// Many seeds, both suites, every length where the framing changes (the empty request, and
+    /// the varint of the sealed chunk going from 1 to 2 and from 2 to 4 bytes).
+    #[test]
+    fn prepare_and_seal_is_the_inline_sealing_for_many_seeds() {
+        let lengths = [
+            0usize, 1, 2, 46, 47, 48, 49, 100, 1000, 16366, 16367, 16368, 16369,
+        ];
+        for (i, config) in configs(3, 0x11)
+            .iter()
+            .chain(&configs(200, 0x22))
+            .enumerate()
+        {
+            for seed in 0..48u64 {
+                let len = lengths[seed as usize % lengths.len()];
+                let request: Vec<u8> = (0..len).map(|b| (b as u8) ^ (seed as u8)).collect();
+                assert_same(config, &request, seed * 4 + i as u64);
+            }
+        }
+    }
+
+    /// At every size class boundary of both paths up to 64 KiB (the class and its neighbours,
+    /// the hybrid suite's capacity of the class and its neighbours) and at the largest class
+    /// (its capacity and the class), in both suites: the lengths requests are sealed at.
+    #[test]
+    fn prepare_and_seal_is_the_inline_sealing_at_every_size_class_boundary() {
+        use crate::bhttp_codec::{next_request_class, padded_request_len, padded_request_len_for};
+        let [classic, hybrid] = configs(5, 0x33);
+        let mut lengths = std::collections::BTreeSet::new();
+        for path in [
+            &b"/x"[..],
+            crate::bhttp_codec::SEND_TRANSACTION_PATH.as_bytes(),
+        ] {
+            let mut classes = vec![padded_request_len(path, 0)];
+            while let Some(next) = next_request_class(path, *classes.last().unwrap()) {
+                classes.push(next);
+            }
+            let largest = *classes.last().unwrap();
+            for (i, &class) in classes.iter().enumerate() {
+                if class > 64 << 10 && class != largest {
+                    continue;
+                }
+                // The hybrid capacity of this class: what its smallest message is padded to.
+                let previous = if i == 0 { 0 } else { classes[i - 1] };
+                let capacity = padded_request_len_for(
+                    path,
+                    previous + 1,
+                    Suite::MlKem1024P384HkdfSha384Aes256Gcm,
+                )
+                .unwrap();
+                assert!(capacity <= class);
+                if class == largest {
+                    // Each about 10 MiB: the two lengths sealed there.
+                    lengths.extend([capacity, class]);
+                } else {
+                    lengths.extend([
+                        class - 1,
+                        class,
+                        class + 1,
+                        capacity - 1,
+                        capacity,
+                        capacity + 1,
+                    ]);
+                }
+            }
+        }
+        assert!(lengths.contains(&crate::MAX_REQUEST_CONTENT_BYTES));
+        let mut request = Vec::new();
+        for (i, &len) in lengths.iter().enumerate() {
+            request.resize(len, 0x5c);
+            assert_same(&classic, &request, i as u64);
+            assert_same(&hybrid, &request, i as u64);
+        }
+    }
+
+    /// The secrets of a context are zeroized on drop: hpke's AEAD state (the AES key schedule
+    /// and the GHASH key, with the `zeroize` feature of its `aes-gcm`) as well as its own base
+    /// nonce and exporter secret, and the response secret (`Zeroizing`). The base nonce type is
+    /// checked here (`Zeroize`, with drop glue: hpke 0.15.2, pinned exactly, zeroizes it in its
+    /// `Drop`); the exporter secret's type is private to hpke, whose `Drop` for it zeroizes it
+    /// in the same pinned release (`src/setup.rs`). The response ciphers (aes-gcm 0.10) wipe
+    /// their AES key schedule on drop (the `zeroize` feature of aes 0.8, checked here).
+    #[test]
+    fn a_context_zeroizes_its_secrets_and_moves_between_threads() {
+        fn zeroized_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        zeroized_on_drop::<<AesGcm128 as hpke::aead::Aead>::AeadImpl>();
+        zeroized_on_drop::<<AesGcm256 as hpke::aead::Aead>::AeadImpl>();
+        zeroized_on_drop::<aes_gcm::aes::Aes128>();
+        zeroized_on_drop::<aes_gcm::aes::Aes256>();
+        fn wiped_when_dropped<T: zeroize::Zeroize>() -> bool {
+            core::mem::needs_drop::<T>()
+        }
+        assert!(wiped_when_dropped::<hpke::aead::AeadNonce<AesGcm128>>());
+        assert!(wiped_when_dropped::<hpke::aead::AeadNonce<AesGcm256>>());
+        assert!(wiped_when_dropped::<Zeroizing<Vec<u8>>>());
+        fn send_and_sync<T: Send + Sync>() {}
+        send_and_sync::<PreparedChunkedRequest>();
+    }
+
+    /// `Debug` names the suite and key id only, never the encapsulated key or a secret.
+    #[test]
+    fn a_context_debug_shows_no_secret() {
+        for config in configs(7, 0x44) {
+            let prepared =
+                prepare_chunked_request_for_with_rng(&config, &mut SeededRng::new(1)).unwrap();
+            let shown = format!("{prepared:?}");
+            assert_eq!(
+                shown,
+                format!(
+                    "PreparedChunkedRequest {{ suite: {:?}, key_id: 7, .. }}",
+                    config.suite()
+                )
+            );
+            let (secret, enc) = match &prepared.sender {
+                Sender::X25519(s) => (hex::encode(&s.secret[..]), hex::encode(&s.enc)),
+                Sender::MlKem1024P384(s) => (hex::encode(&s.secret[..]), hex::encode(&s.enc)),
+            };
+            assert!(!shown.contains(&secret[..8]) && !shown.contains(&enc[..8]));
+            assert!(!format!("{prepared:#?}").contains(&secret[..8]));
+        }
+    }
+
+    /// `approx_bytes` counts the context and its heap: the encapsulated key and the response
+    /// secret.
+    #[test]
+    fn a_context_reports_its_size() {
+        let [classic, hybrid] = configs(8, 0x55);
+        let classic =
+            prepare_chunked_request_for_with_rng(&classic, &mut SeededRng::new(2)).unwrap();
+        let hybrid = prepare_chunked_request_for_with_rng(&hybrid, &mut SeededRng::new(2)).unwrap();
+        let own = core::mem::size_of::<PreparedChunkedRequest>();
+        let classic_box =
+            core::mem::size_of::<SenderContext<AesGcm128, HkdfSha256, X25519HkdfSha256>>();
+        let hybrid_box =
+            core::mem::size_of::<SenderContext<AesGcm256, HkdfSha384, MlKem1024P384>>();
+        assert_eq!(classic.approx_bytes(), own + classic_box + 32 + 16);
+        assert_eq!(hybrid.approx_bytes(), own + hybrid_box + 1665 + 32);
+        // Moved by its pointer: the context's own size does not grow with the AEAD state.
+        #[cfg(target_pointer_width = "64")]
+        assert!(own <= 64, "{own}");
+        assert!(
+            hybrid.approx_bytes() < 16 * 1024,
+            "{}",
+            hybrid.approx_bytes()
+        );
+    }
+
+    /// A sealing that fails pins no suite, whatever failed: a restored configuration whose key
+    /// is not usable, the random source, a request that cannot be encoded; on every checked path
+    /// (inline, pooled). The request can then be sealed under another suite, which the first
+    /// successful sealing pins.
+    #[test]
+    fn a_failed_sealing_pins_no_suite() {
+        let [classic, hybrid] = configs(3, 0x21);
+        let floor = PqFloor::None;
+        let mut pin = SuitePin::new();
+
+        // A restored hybrid configuration whose ML-KEM key fails the modulus check.
+        let mut bytes = hybrid.to_bytes();
+        bytes[3..].fill(0xff);
+        let unusable = SuiteKeyConfig::from_bytes(&bytes).unwrap();
+        assert!(matches!(
+            encapsulate_chunked_request_checked(&unusable, floor, &mut pin, b"req"),
+            Err(Error::Seal(_))
+        ));
+        assert!(matches!(
+            encapsulate_chunked_request_checked_with_rng(
+                &unusable,
+                floor,
+                &mut pin,
+                b"req",
+                &mut SeededRng::new(5)
+            ),
+            Err(Error::Seal(_))
+        ));
+        assert_eq!(pin.suite(), None, "an unusable key pins nothing");
+
+        // A request too large to encode for the suite.
+        let huge = crate::Request {
+            method: "POST".into(),
+            authority: "backend.test".into(),
+            path: "/x".into(),
+            headers: vec![],
+            body: vec![1; crate::bhttp_codec::MAX_REQUEST_CONTENT_BYTES],
+        };
+        assert!(matches!(
+            encapsulate_request_checked(&hybrid, floor, &mut pin, &huge),
+            Err(Error::TooLarge { .. })
+        ));
+        let prepared =
+            prepare_chunked_request_for_with_rng(&hybrid, &mut SeededRng::new(6)).unwrap();
+        assert!(matches!(
+            prepared.seal_request_for(&hybrid, floor, &mut pin, &huge),
+            Err(Error::TooLarge { .. })
+        ));
+        assert_eq!(pin.suite(), None, "an encoding failure pins nothing");
+
+        // The random source fails: the operating system's (which then gives zeros, a P-384
+        // scalar the hybrid suite rejects every time) under both suites, and a deterministic
+        // source whose every P-384 draw is rejected.
+        OS_ENTROPY_FAILS.with(|f| f.set(true));
+        let empty = crate::Request {
+            body: vec![],
+            ..huge.clone()
+        };
+        let failed = [
+            encapsulate_chunked_request_checked(&classic, floor, &mut pin, b"req"),
+            encapsulate_request_checked(&classic, floor, &mut pin, &empty),
+            encapsulate_chunked_request_checked(&hybrid, floor, &mut pin, b"req"),
+            encapsulate_request_checked(&hybrid, floor, &mut pin, &empty),
+        ];
+        let pooled = [
+            prepare_chunked_request_for(&classic).err(),
+            prepare_chunked_request_for(&hybrid).err(),
+        ];
+        OS_ENTROPY_FAILS.with(|f| f.set(false));
+        assert!(failed.iter().all(|r| matches!(r, Err(Error::Seal(_)))));
+        assert!(
+            pooled.iter().all(|e| matches!(e, Some(Error::Seal(_)))),
+            "a context prepared from a failed random source is never returned"
+        );
+        assert!(matches!(
+            encapsulate_chunked_request_checked_with_rng(
+                &hybrid,
+                floor,
+                &mut pin,
+                b"req",
+                &mut RejectingRng::new(usize::MAX, 9)
+            ),
+            Err(Error::Seal(_))
+        ));
+        assert!(matches!(
+            prepare_chunked_request_for_with_rng(&hybrid, &mut RejectingRng::new(usize::MAX, 9)),
+            Err(Error::Seal(_))
+        ));
+        assert_eq!(pin.suite(), None, "a failed random source pins nothing");
+
+        // The retry under the hybrid suite is sealed and pins it; the classic suite is then
+        // refused, inline and pooled, and nothing changes the pin.
+        encapsulate_chunked_request_checked(&hybrid, floor, &mut pin, b"req").unwrap();
+        let hybrid_suite = Some(Suite::MlKem1024P384HkdfSha384Aes256Gcm);
+        assert_eq!(pin.suite(), hybrid_suite);
+        assert!(matches!(
+            encapsulate_chunked_request_checked(&classic, floor, &mut pin, b"req"),
+            Err(Error::KeyConfig(_))
+        ));
+        let prepared =
+            prepare_chunked_request_for_with_rng(&classic, &mut SeededRng::new(7)).unwrap();
+        assert!(matches!(
+            prepared.seal_for(&classic, floor, &mut pin, b"req"),
+            Err(Error::KeyConfig(_))
+        ));
+        assert_eq!(pin.suite(), hybrid_suite);
+        // A pooled context of the pinned suite seals.
+        let prepared =
+            prepare_chunked_request_for_with_rng(&hybrid, &mut SeededRng::new(8)).unwrap();
+        prepared.seal_for(&hybrid, floor, &mut pin, b"req").unwrap();
+
+        // The other direction: a hybrid sealing that fails (its random source never gives a
+        // usable scalar) pins nothing; the retry under the classic suite seals and pins it, and
+        // the hybrid suite is then refused.
+        let mut pin = SuitePin::new();
+        assert!(matches!(
+            encapsulate_chunked_request_checked_with_rng(
+                &hybrid,
+                floor,
+                &mut pin,
+                b"req",
+                &mut RejectingRng::new(usize::MAX, 14)
+            ),
+            Err(Error::Seal(_))
+        ));
+        assert_eq!(pin.suite(), None);
+        encapsulate_chunked_request_checked_with_rng(
+            &classic,
+            floor,
+            &mut pin,
+            b"req",
+            &mut SeededRng::new(15),
+        )
+        .unwrap();
+        assert_eq!(pin.suite(), Some(Suite::X25519HkdfSha256Aes128Gcm));
+        assert!(matches!(
+            encapsulate_chunked_request_checked(&hybrid, floor, &mut pin, b"req"),
+            Err(Error::KeyConfig(_))
+        ));
+        assert_eq!(pin.suite(), Some(Suite::X25519HkdfSha256Aes128Gcm));
+    }
+
+    /// A deterministic source whose bytes 32 to `32 + 48 * rejected` are `0xff` (after the 32
+    /// bytes ML-KEM-1024 draws first: `rejected` P-384 scalar draws at or above the group
+    /// order, each rejected), the rest from [`SeededRng`]; it counts what was drawn.
+    struct RejectingRng {
+        rejected_bytes: usize,
+        drawn: usize,
+        inner: SeededRng,
+    }
+
+    impl RejectingRng {
+        fn new(rejected: usize, seed: u64) -> Self {
+            Self {
+                rejected_bytes: rejected.saturating_mul(48),
+                drawn: 0,
+                inner: SeededRng::new(seed),
+            }
+        }
+    }
+
+    impl RngCore for RejectingRng {
+        fn next_u32(&mut self) -> u32 {
+            let mut b = [0u8; 4];
+            self.fill_bytes(&mut b);
+            u32::from_le_bytes(b)
+        }
+        fn next_u64(&mut self) -> u64 {
+            let mut b = [0u8; 8];
+            self.fill_bytes(&mut b);
+            u64::from_le_bytes(b)
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            self.inner.fill_bytes(dest);
+            for byte in dest.iter_mut() {
+                if self.drawn >= 32 && self.drawn - 32 < self.rejected_bytes {
+                    *byte = 0xff;
+                }
+                self.drawn += 1;
+            }
+        }
+    }
+
+    impl CryptoRng for RejectingRng {}
+
+    /// The ephemeral P-384 scalar of the hybrid suite is drawn by rejection sampling: a sealing
+    /// draws exactly 80 bytes (32 classic) when nothing is rejected; rejected candidates are
+    /// drawn again, 83 of them and then a usable one seal normally; 84 rejected candidates
+    /// reach the bound, the sealing fails with [`Error::Seal`], and the caller's RNG is not read
+    /// again after that (4064 bytes drawn either way: 32 + 84 * 48).
+    #[test]
+    fn rejected_ephemeral_scalars_are_drawn_again_within_a_bound() {
+        let [classic, hybrid] = configs(5, 0x31);
+        let mut rng = RejectingRng::new(0, 10);
+        prepare_chunked_request_for_with_rng(&classic, &mut rng).unwrap();
+        assert_eq!(rng.drawn, 32);
+        let mut rng = RejectingRng::new(0, 10);
+        prepare_chunked_request_for_with_rng(&hybrid, &mut rng).unwrap();
+        assert_eq!(
+            rng.drawn, 80,
+            "an hpke upgrade changed what a hybrid sealing draws"
+        );
+
+        let mut rng = RejectingRng::new(83, 11);
+        let prepared = prepare_chunked_request_for_with_rng(&hybrid, &mut rng).unwrap();
+        assert_eq!(rng.drawn, 32 + 84 * 48);
+        assert!(prepared.is_for(&hybrid));
+        let (sealed, _opener) = prepared.seal_unchecked(b"request").unwrap();
+        assert_eq!(&sealed[1..3], &[0x00, 0x51]);
+
+        for rejected in [84, usize::MAX] {
+            let mut rng = RejectingRng::new(rejected, 12);
+            assert!(matches!(
+                prepare_chunked_request_for_with_rng(&hybrid, &mut rng),
+                Err(Error::Seal(_))
+            ));
+            assert_eq!(rng.drawn, 32 + 84 * 48, "nothing read after the bound");
+            let mut rng = RejectingRng::new(rejected, 13);
+            assert!(matches!(
+                encapsulate_chunked_request_for_with_rng(&hybrid, b"request", &mut rng),
+                Err(Error::Seal(_))
+            ));
+            assert_eq!(rng.drawn, 32 + 84 * 48);
         }
     }
 }

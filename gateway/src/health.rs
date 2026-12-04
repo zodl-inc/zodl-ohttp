@@ -17,7 +17,7 @@
 // Health checks and metrics
 
 use prometheus::Histogram;
-use prometheus::{HistogramVec, IntCounter, IntCounterVec, IntGaugeVec, Opts, Registry};
+use prometheus::{HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry};
 
 /// Buckets of `ohttp_request_duration_seconds` and `ohttp_upstream_request_duration_seconds`.
 /// Fine enough between 25 ms and 1.5 s that a quantile of a call crossing a long network path
@@ -129,6 +129,13 @@ pub fn record_hub_check_path(network: &str, path: &str) {
         .inc();
 }
 
+/// Buckets of `ohttp_decapsulate_duration_seconds`: from tens of microseconds (X25519) to tens
+/// of milliseconds (a large request, or a saturated host).
+const DECAPSULATE_BUCKETS: [f64; 16] = [
+    0.000_025, 0.000_05, 0.000_1, 0.000_2, 0.000_3, 0.000_5, 0.000_75, 0.001, 0.001_5, 0.002,
+    0.003, 0.005, 0.01, 0.025, 0.05, 0.1,
+];
+
 /// Buckets of `ohttp_write_stage_duration_seconds`: from a store on the same host (well under a
 /// millisecond) to a long round trip between origins and a slow upstream, with bounds every
 /// 25 to 50 ms between 25 ms and 300 ms (then 400 ms), where one round trip between distant
@@ -168,8 +175,8 @@ lazy_static::lazy_static! {
     pub static ref REGISTRY: Registry = Registry::new();
 
     static ref OHTTP_REQUESTS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_requests_total", "Total OHTTP requests by status and labels; relay = the RELAY_SECRETS entry that authenticated the request (for a forwarded WRITE the WRITE_FORWARD_SECRETS entry), - when relay authentication is off or the request was refused before it"),
-        &["status", "mode", "network", "hop", "method", "http_status", "grpc_status", "backend", "route_class", "relay"]
+        Opts::new("ohttp_requests_total", "Total OHTTP requests by status and labels; relay = the RELAY_SECRETS entry that authenticated the request (for a forwarded WRITE the WRITE_FORWARD_SECRETS entry), - when relay authentication is off or the request was refused before it; kem = the HPKE suite of the request's key (x25519, mlkem1024p384), - before the request was decapsulated"),
+        &["status", "mode", "network", "hop", "method", "http_status", "grpc_status", "backend", "route_class", "relay", "kem"]
     )
     .unwrap();
 
@@ -553,6 +560,63 @@ lazy_static::lazy_static! {
     .unwrap();
 }
 
+// The suite metrics (a block of their own: one block of every metric reaches the macro's
+// recursion limit).
+lazy_static::lazy_static! {
+    /// `ohttp_response_class_spill_total`: see `record_response_class_spill`.
+    static ref OHTTP_RESPONSE_CLASS_SPILL_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_response_class_spill_total", "Padded responses that took one more chunk than the classic suite would have: the rest after the last full chunk fitted a classic final chunk but not this suite's (whose response nonce is longer). kem = the suite"),
+        &["network", "kem"]
+    )
+    .unwrap();
+
+    /// `ohttp_response_wire_budget_exceeded_total`: see `record_response_wire_budget_exceeded`.
+    static ref OHTTP_RESPONSE_WIRE_BUDGET_EXCEEDED_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_response_wire_budget_exceeded_total", "Chunked responses ended without a final chunk because their next chunk would have taken the sealed response over the largest one a client reads (chunked_stream.rs); kem = the suite"),
+        &["network", "kem"]
+    )
+    .unwrap();
+
+    /// `ohttp_admission_rejected_total`: see `record_admission_rejected`.
+    static ref OHTTP_ADMISSION_REJECTED_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_admission_rejected_total", "Encapsulated Requests refused with the outer 503 before decapsulation (admission.rs): reason = decapsulate_queue_full (every decapsulation slot busy and the wait queue full), decapsulate_queue_timeout (no slot within the wait), body_budget (the request body would take the in-flight body bytes over their budget)"),
+        &["network", "reason"]
+    )
+    .unwrap();
+
+    /// `ohttp_hpke_key_info`: see `record_hpke_key_info`.
+    static ref OHTTP_HPKE_KEY_INFO: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_hpke_key_info", "Always 1, one series per HPKE key the gateway holds: key_id, kem (x25519, mlkem1024p384), state (advertised, accept_only), fingerprint = first 16 hex of SHA-256 of the key's public key. Compare across origins, and see a hybrid key before it is advertised."),
+        &["network", "key_id", "kem", "state", "fingerprint"]
+    )
+    .unwrap();
+
+    /// `ohttp_decapsulate_waiting`: see `set_decapsulate_waiting`.
+    static ref OHTTP_DECAPSULATE_WAITING: IntGaugeVec = IntGaugeVec::new(
+        Opts::new(
+            "ohttp_decapsulate_waiting",
+            "Encapsulated Requests waiting for a decapsulation slot of their suite now (admission.rs)"
+        ),
+        &["kem"]
+    )
+    .unwrap();
+
+    /// `ohttp_inflight_request_body_bytes`: see `set_inflight_body_bytes`.
+    static ref OHTTP_INFLIGHT_REQUEST_BODY_BYTES: IntGauge = IntGauge::new(
+        "ohttp_inflight_request_body_bytes",
+        "Bytes of Encapsulated Request bodies held in memory now, in 1 KiB steps, against the per-process budget (admission.rs)"
+    )
+    .unwrap();
+
+    /// `ohttp_decapsulate_duration_seconds`: see `observe_decapsulate`.
+    static ref OHTTP_DECAPSULATE_DURATION_SECONDS: HistogramVec = HistogramVec::new(
+        prometheus::HistogramOpts::new("ohttp_decapsulate_duration_seconds", "Time to decapsulate and open one Encapsulated Request (key schedule and every request chunk), in seconds, by the suite of its key (kem) and result (ok, error). Requests refused before decapsulation (an unknown suite or key id) are not observed")
+            .buckets(DECAPSULATE_BUCKETS.to_vec()),
+        &["network", "kem", "result"]
+    )
+    .unwrap();
+}
+
 // A second block: one more static in the first exceeds the macro recursion limit.
 lazy_static::lazy_static! {
     static ref OHTTP_RELAY_WEIGHTS_REFRESH_FAILURES: IntCounterVec = IntCounterVec::new(
@@ -695,6 +759,27 @@ pub fn init_metrics() {
         .ok();
     REGISTRY
         .register(Box::new(OHTTP_REQUESTS_TOTAL.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_RESPONSE_CLASS_SPILL_TOTAL.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_DECAPSULATE_DURATION_SECONDS.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_ADMISSION_REJECTED_TOTAL.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_RESPONSE_WIRE_BUDGET_EXCEEDED_TOTAL.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_DECAPSULATE_WAITING.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_HPKE_KEY_INFO.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_INFLIGHT_REQUEST_BODY_BYTES.clone()))
         .ok();
     REGISTRY
         .register(Box::new(OHTTP_REQUEST_DURATION_SECONDS.clone()))
@@ -968,7 +1053,9 @@ pub fn normalize_backend(
 // Legacy API for backward compatibility
 pub fn record_request(status: &str, mode: &str) {
     OHTTP_REQUESTS_TOTAL
-        .with_label_values(&[status, mode, "unknown", "-", "-", "-", "-", "-", "-", "-"])
+        .with_label_values(&[
+            status, mode, "unknown", "-", "-", "-", "-", "-", "-", "-", "-",
+        ])
         .inc();
 }
 
@@ -990,6 +1077,91 @@ pub async fn as_forwarded<F: std::future::Future>(f: F) -> F::Output {
 
 fn forwarded() -> bool {
     FORWARDED.try_with(|_| ()).is_ok()
+}
+
+tokio::task_local! {
+    /// The suite of the request being handled, once it is decapsulated (`set_request_kem`).
+    static REQUEST_KEM: std::cell::Cell<&'static str>;
+}
+
+/// Run `f`, the handling of one Encapsulated Request, so that the request counters it records
+/// carry the `kem` label: `-` until [`set_request_kem`] names the suite. Like
+/// [`as_forwarded`], it covers the handler future only, where every request counter is recorded.
+pub async fn with_request_kem<F: std::future::Future>(f: F) -> F::Output {
+    REQUEST_KEM.scope(std::cell::Cell::new("-"), f).await
+}
+
+/// The request being handled was decapsulated under the suite `kem` (its metric label).
+pub fn set_request_kem(kem: &'static str) {
+    let _ = REQUEST_KEM.try_with(|cell| cell.set(kem));
+}
+
+fn request_kem() -> &'static str {
+    REQUEST_KEM.try_with(|cell| cell.get()).unwrap_or("-")
+}
+
+/// `stream` with the `kem` label of the request being handled carried into it: the response
+/// body is polled after the handler has returned (outside [`with_request_kem`]), so every
+/// counter recorded while it streams would otherwise carry `-`.
+pub fn carry_request_kem<S>(stream: S) -> impl futures_util::Stream<Item = S::Item> + Send
+where
+    S: futures_util::Stream + Send + 'static,
+    S::Item: Send,
+{
+    use futures_util::StreamExt;
+    let kem = request_kem();
+    async_stream::stream! {
+        let mut stream = Box::pin(stream);
+        loop {
+            let next = REQUEST_KEM.scope(std::cell::Cell::new(kem), stream.next()).await;
+            match next {
+                Some(item) => yield item,
+                None => break,
+            }
+        }
+    }
+}
+
+/// An Encapsulated Request was refused before decapsulation (`ohttp_admission_rejected_total`).
+pub fn record_admission_rejected(network: &str, reason: &str) {
+    OHTTP_ADMISSION_REJECTED_TOTAL
+        .with_label_values(&[network, reason])
+        .inc();
+}
+
+/// `n` requests of the suite `kem` wait for a decapsulation slot (`ohttp_decapsulate_waiting`).
+pub fn set_decapsulate_waiting(kem: &str, n: usize) {
+    OHTTP_DECAPSULATE_WAITING
+        .with_label_values(&[kem])
+        .set(i64::try_from(n).unwrap_or(i64::MAX));
+}
+
+/// `bytes` of request bodies are held now (`ohttp_inflight_request_body_bytes`).
+pub fn set_inflight_body_bytes(bytes: usize) {
+    OHTTP_INFLIGHT_REQUEST_BODY_BYTES.set(i64::try_from(bytes).unwrap_or(i64::MAX));
+}
+
+/// A padded response took one more chunk than the classic suite would have
+/// (`ohttp_response_class_spill_total`).
+pub fn record_response_class_spill(network: &str, kem: &str) {
+    OHTTP_RESPONSE_CLASS_SPILL_TOTAL
+        .with_label_values(&[network, kem])
+        .inc();
+}
+
+/// A chunked response was ended before a chunk that would have taken it over the wire budget
+/// (`ohttp_response_wire_budget_exceeded_total`).
+pub fn record_response_wire_budget_exceeded(network: &str, kem: &str) {
+    OHTTP_RESPONSE_WIRE_BUDGET_EXCEEDED_TOTAL
+        .with_label_values(&[network, kem])
+        .inc();
+}
+
+/// One decapsulation took `elapsed` (`ohttp_decapsulate_duration_seconds`).
+pub fn observe_decapsulate(network: &str, kem: &str, ok: bool, elapsed: std::time::Duration) {
+    OHTTP_DECAPSULATE_DURATION_SECONDS
+        .with_label_values(&[network, kem, if ok { "ok" } else { "error" }])
+        .observe(elapsed.as_secs_f64());
 }
 
 /// A request refused as a replay in its outer answer (`ohttp_replay_rejected_total`). Not while a
@@ -1038,6 +1210,7 @@ pub fn record_request_detailed(
             backend,
             route_class,
             relay,
+            request_kem(),
         ])
         .inc();
 }
@@ -1295,6 +1468,29 @@ pub fn record_origin_info(network: &str, origin_id: &str) {
 pub fn record_key_config_info(network: &str, fingerprint: &str, signing_key_id: Option<&str>) {
     OHTTP_KEY_CONFIG_INFO
         .with_label_values(&[network, fingerprint, signing_key_id.unwrap_or("-")])
+        .set(1);
+}
+
+/// `ohttp_hpke_key_info{key_id, kem, state, fingerprint}` = 1 for one key.
+pub fn record_hpke_key_info(
+    network: &str,
+    key_id: u8,
+    kem: &str,
+    advertised: bool,
+    fingerprint: &str,
+) {
+    OHTTP_HPKE_KEY_INFO
+        .with_label_values(&[
+            network,
+            &key_id.to_string(),
+            kem,
+            if advertised {
+                "advertised"
+            } else {
+                "accept_only"
+            },
+            fingerprint,
+        ])
         .set(1);
 }
 
@@ -2274,6 +2470,40 @@ pub fn record_third_party_limited(network: &str, authority: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// The `kem` label of a request reaches counters recorded while its response streams,
+    /// after the handler has returned; outside a request it is `-`.
+    #[tokio::test]
+    async fn the_kem_label_reaches_the_response_stream() {
+        use futures_util::StreamExt;
+        super::init_metrics();
+        let net = "kem-stream-test";
+        let record = || {
+            super::record_request_detailed(
+                "ok", "ohttp", net, "ohttp", "POST", 200, "0", "-", "lwd", "-",
+            )
+        };
+        let stream = super::with_request_kem(async {
+            super::set_request_kem("mlkem1024p384");
+            super::carry_request_kem(futures_util::stream::iter(0..3).map(move |i| {
+                record();
+                i
+            }))
+        })
+        .await;
+        // The handler's scope has ended; the stream is polled now.
+        assert_eq!(stream.collect::<Vec<_>>().await, vec![0, 1, 2]);
+        record();
+        let count = |kem: &str| {
+            super::OHTTP_REQUESTS_TOTAL
+                .with_label_values(&[
+                    "ok", "ohttp", net, "ohttp", "POST", "200", "0", "-", "lwd", "-", kem,
+                ])
+                .get()
+        };
+        assert_eq!(count("mlkem1024p384"), 3);
+        assert_eq!(count("-"), 1);
+    }
+
     #[test]
     fn write_stages_are_counted_by_stage_and_result() {
         init_metrics();

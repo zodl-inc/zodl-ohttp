@@ -27,6 +27,7 @@
 //! in either framing, interim (1xx) responses set apart, and a message that stops before its
 //! content or trailer section (RFC 9292 §3.1) reads as having none.
 
+use crate::suite::Suite;
 use crate::{Error, Request};
 
 /// One header or trailer field: name and value, as bytes.
@@ -332,6 +333,157 @@ pub(crate) fn padded_request_len(path: &[u8], len: usize) -> usize {
     class.min(MAX_PADDED_LEN).max(len)
 }
 
+/// The largest value of a QUIC varint (RFC 9000 §16): 2^62 - 1.
+const VARINT_MAX: u64 = (1 << 62) - 1;
+
+/// The AEAD tag of every sealed chunk.
+const SEALED_CHUNK_TAG: u64 = 16;
+
+/// The length of a request sealed as a chunked request under `suite` whose message is `len`
+/// bytes: `hdr` (7) and `enc` (Nenc), then, for a non-empty message, its length prefix (the
+/// QUIC varint of `len + 16`, at its actual width) and the sealed chunk (`len + 16`), then the
+/// final chunk's prefix (1) and its tag (16). `None` on overflow, and for a sealed chunk above
+/// [`VARINT_MAX`], which no length prefix can carry.
+pub(crate) const fn sealed_request_len(suite: Suite, len: u64) -> Option<u64> {
+    let fixed = 7 + suite.n_enc() as u64 + 1 + SEALED_CHUNK_TAG;
+    if len == 0 {
+        return Some(fixed);
+    }
+    let Some(sealed) = len.checked_add(SEALED_CHUNK_TAG) else {
+        return None;
+    };
+    if sealed > VARINT_MAX {
+        return None;
+    }
+    let Some(chunk) = sealed.checked_add(varint_len(sealed) as u64) else {
+        return None;
+    };
+    fixed.checked_add(chunk)
+}
+
+/// The longest message whose sealed request under `suite` is at most `target` bytes long
+/// ([`sealed_request_len`]), or `None` when not even an empty message fits.
+///
+/// For each width of the chunk's length prefix (1, 2, 4 or 8 bytes) the longest message that
+/// both fits `target` with that prefix and has a sealed chunk inside the width's value range
+/// (`[0, 63]`, `[64, 16383]`, `[16384, 2^30 - 1]`, `[2^30, 2^62 - 1]`); the largest of the
+/// four. Exact at a width transition too, where a message one byte shorter takes a shorter
+/// prefix.
+pub(crate) const fn request_capacity(suite: Suite, target: u64) -> Option<u64> {
+    let fixed = 7 + suite.n_enc() as u64 + 1 + SEALED_CHUNK_TAG;
+    // (prefix width, smallest and largest sealed chunk it carries)
+    let widths: [(u64, u64, u64); 4] = [
+        (1, 0, 0x3f),
+        (2, 0x40, 0x3fff),
+        (4, 0x4000, 0x3fff_ffff),
+        (8, 0x4000_0000, VARINT_MAX),
+    ];
+    let mut best: Option<u64> = None;
+    let mut i = 0;
+    while i < widths.len() {
+        let (width, lo, hi) = widths[i];
+        i += 1;
+        let Some(room) = target.checked_sub(fixed + width + SEALED_CHUNK_TAG) else {
+            continue;
+        };
+        let len = if room < hi - SEALED_CHUNK_TAG {
+            room
+        } else {
+            hi - SEALED_CHUNK_TAG
+        };
+        if len == 0 || len + SEALED_CHUNK_TAG < lo {
+            continue;
+        }
+        best = match best {
+            Some(b) if b >= len => Some(b),
+            _ => Some(len),
+        };
+    }
+    if best.is_none() && fixed <= target {
+        best = Some(0);
+    }
+    best
+}
+
+/// The longest request message (Binary HTTP, before padding) [`encode_bhttp_request_for_suite`]
+/// accepts, in either suite: the hybrid suite's capacity of the largest size class, so that no
+/// message is accepted under one suite and refused under the other (10 MiB less about 1.7 KB).
+pub const MAX_REQUEST_CONTENT_BYTES: usize = {
+    let Some(target) = sealed_request_len(Suite::X25519HkdfSha256Aes128Gcm, MAX_PADDED_LEN as u64)
+    else {
+        panic!("the largest class has a sealed length")
+    };
+    let Some(hybrid) = request_capacity(Suite::MlKem1024P384HkdfSha384Aes256Gcm, target) else {
+        panic!("the largest class holds a hybrid request")
+    };
+    let classic = MAX_PADDED_LEN as u64;
+    (if hybrid < classic { hybrid } else { classic }) as usize
+};
+
+/// The size class after `class` for a request to `path` (the same classes as
+/// [`padded_request_len`]), or `None` past the largest.
+pub(crate) fn next_request_class(path: &[u8], class: usize) -> Option<usize> {
+    if class >= MAX_PADDED_LEN {
+        return None;
+    }
+    let step = if path == SEND_TRANSACTION_PATH.as_bytes() {
+        SEND_PAD_STEP
+    } else {
+        REQUEST_PAD_STEP
+    };
+    let next = (class / step).checked_add(1)?.checked_mul(step)?;
+    Some(next.min(MAX_PADDED_LEN))
+}
+
+/// The length a request message of `len` bytes to `path` is padded to under `suite`, or `None`
+/// above [`MAX_REQUEST_CONTENT_BYTES`].
+///
+/// The classic suite pads exactly as [`encode_bhttp_request`] does. Another suite pads to its
+/// capacity of the same size class: the longest message whose sealed request is exactly as long
+/// as a classic request of that class ([`request_capacity`]), so that the relay sees the same
+/// lengths from both suites. A message longer than that capacity but no longer than the class
+/// goes to the next class up (the spill; the only case where the sealed lengths differ).
+pub(crate) fn padded_request_len_for(path: &[u8], len: usize, suite: Suite) -> Option<usize> {
+    if len > MAX_REQUEST_CONTENT_BYTES {
+        return None;
+    }
+    let mut class = padded_request_len(path, len);
+    if suite == Suite::X25519HkdfSha256Aes128Gcm {
+        return Some(class);
+    }
+    loop {
+        let target = sealed_request_len(Suite::X25519HkdfSha256Aes128Gcm, class as u64)?;
+        let capacity = usize::try_from(request_capacity(suite, target)?).ok()?;
+        if len <= capacity {
+            return Some(capacity);
+        }
+        class = next_request_class(path, class)?;
+    }
+}
+
+/// [`encode_bhttp_request`] with the padding of `suite`: for the
+/// classic suite the same bytes, for the hybrid suite padded so that its sealed request is as
+/// long as a classic request of the same size class. A message above
+/// [`MAX_REQUEST_CONTENT_BYTES`] (in either suite) is refused with [`Error::TooLarge`].
+///
+/// The message's length is computed before anything is allocated or written, so a message
+/// above the cap is refused without being encoded.
+pub fn encode_bhttp_request_for_suite(
+    request: &BhttpRequest,
+    options: &EncodeOptions,
+    suite: Suite,
+) -> Result<Vec<u8>, Error> {
+    let padded_len = |len| {
+        padded_request_len_for(&request.path, len, suite).ok_or(Error::TooLarge {
+            max: MAX_REQUEST_CONTENT_BYTES,
+        })
+    };
+    let mut out = Vec::new();
+    let written = encode_unpadded_into(&mut out, request, options, padded_len)?;
+    out.resize(padded_len(written)?, 0);
+    Ok(out)
+}
+
 /// [`encode_bhttp_request`] appending to `out`, which is grown once, to the exact size. The
 /// whole request is in memory here (the clients send known-length requests only, sealed in one
 /// piece), so its padding follows from its full length.
@@ -342,7 +494,7 @@ pub(crate) fn encode_bhttp_request_into(
 ) -> Result<(), Error> {
     let start = out.len();
     let written = encode_unpadded_into(out, request, options, |len| {
-        padded_request_len(&request.path, len)
+        Ok(padded_request_len(&request.path, len))
     })?;
     // RFC 9292 §3.8: zero bytes after the trailer section, sized by what was written.
     out.resize(start + padded_request_len(&request.path, written), 0);
@@ -350,12 +502,13 @@ pub(crate) fn encode_bhttp_request_into(
 }
 
 /// The message without padding, appended to `out` with room reserved for `reserve(len)` bytes
-/// in all, `len` being the message's computed length; returns the length written.
+/// in all, `len` being the message's computed length; returns the length written. An error of
+/// `reserve` is returned before anything is allocated or written.
 pub(crate) fn encode_unpadded_into(
     out: &mut Vec<u8>,
     request: &BhttpRequest,
     options: &EncodeOptions,
-    reserve: impl Fn(usize) -> usize,
+    reserve: impl Fn(usize) -> Result<usize, Error>,
 ) -> Result<usize, Error> {
     let start = out.len();
     let stamp: Option<(Vec<u8>, Vec<u8>)> = (options.freshness
@@ -388,7 +541,7 @@ pub(crate) fn encode_unpadded_into(
     ]
     .into_iter()
     .fold(0, usize::saturating_add);
-    out.try_reserve_exact(reserve(total).max(total))
+    out.try_reserve_exact(reserve(total)?.max(total))
         .map_err(|_| format_error("the request does not fit in memory"))?;
     write_varint(out, 0)?;
     write_vec(out, &request.method)?;
@@ -417,7 +570,7 @@ fn vec_len(len: usize) -> usize {
     len.saturating_add(varint_len(len as u64))
 }
 
-fn varint_len(value: u64) -> usize {
+const fn varint_len(value: u64) -> usize {
     match value {
         0..=0x3f => 1,
         0x40..=0x3fff => 2,
@@ -616,8 +769,240 @@ mod tests {
     /// `request` encoded without its padding.
     fn unpadded(request: &BhttpRequest, options: &EncodeOptions) -> Vec<u8> {
         let mut out = Vec::new();
-        encode_unpadded_into(&mut out, request, options, |len| len).unwrap();
+        encode_unpadded_into(&mut out, request, options, Ok).unwrap();
         out
+    }
+
+    const CLASSIC: Suite = Suite::X25519HkdfSha256Aes128Gcm;
+    const HYBRID: Suite = Suite::MlKem1024P384HkdfSha384Aes256Gcm;
+
+    /// The sealed length of a message of `len` bytes, as `chunked.rs` frames it.
+    fn sealed(suite: Suite, len: usize) -> u64 {
+        sealed_request_len(suite, len as u64).unwrap()
+    }
+
+    /// Every size class of `path` in increasing order, the capped largest one last.
+    fn classes(path: &[u8]) -> Vec<usize> {
+        let mut out = vec![padded_request_len(path, 0)];
+        while let Some(next) = next_request_class(path, *out.last().unwrap()) {
+            out.push(next);
+        }
+        out
+    }
+
+    #[test]
+    fn the_sealed_length_follows_the_framing() {
+        // hdr 7, enc 32, varint(len + 16), len + 16, final chunk 1 + 16.
+        assert_eq!(sealed(CLASSIC, 0), 7 + 32 + 1 + 16);
+        assert_eq!(sealed(CLASSIC, 47), 7 + 32 + 1 + 63 + 17);
+        assert_eq!(sealed(CLASSIC, 48), 7 + 32 + 2 + 64 + 17);
+        assert_eq!(sealed(CLASSIC, 4096), 7 + 32 + 2 + 4112 + 17);
+        assert_eq!(sealed(HYBRID, 4096), 7 + 1665 + 2 + 4112 + 17);
+        assert_eq!(sealed(CLASSIC, 16_368), 7 + 32 + 4 + 16_384 + 17);
+        assert_eq!(sealed_request_len(HYBRID, u64::MAX), None);
+        assert_eq!(sealed_request_len(HYBRID, u64::MAX - 16), None);
+        // The capacity of the smallest class is the 2463 bytes the design names.
+        let target = sealed(CLASSIC, 4096);
+        assert_eq!(request_capacity(HYBRID, target), Some(2463));
+        assert_eq!(request_capacity(CLASSIC, target), Some(4096));
+        assert_eq!(request_capacity(HYBRID, 0), None);
+        assert_eq!(
+            request_capacity(HYBRID, u64::MAX).map(|c| c > 0),
+            Some(true)
+        );
+    }
+
+    /// The longest message that fits `target`, by search: an oracle for `request_capacity`
+    /// that shares nothing with it but `sealed_request_len`.
+    fn capacity_by_search(suite: Suite, target: u64) -> Option<u64> {
+        let fixed = sealed_request_len(suite, 0).unwrap();
+        if fixed > target {
+            return None;
+        }
+        let mut len = target;
+        while len > 0 {
+            if sealed_request_len(suite, len).is_some_and(|s| s <= target) {
+                return Some(len);
+            }
+            len -= 1;
+        }
+        Some(0)
+    }
+
+    #[test]
+    fn the_capacity_is_the_longest_message_that_fits_at_every_width_transition() {
+        for suite in [CLASSIC, HYBRID] {
+            let fixed = sealed_request_len(suite, 0).unwrap();
+            // Around each transition of the prefix width (sealed chunk 63/64, 16383/16384), and
+            // around the first size classes.
+            let mut targets = Vec::new();
+            for sealed_chunk in [16u64, 17, 63, 64, 16_383, 16_384] {
+                for width in [1u64, 2, 4] {
+                    let centre = fixed + width + sealed_chunk;
+                    targets.extend(centre.saturating_sub(6)..centre + 6);
+                }
+            }
+            targets.extend(0..fixed + 40);
+            for class in [4096u64, 8192, 16_384, 16_443, 18_075, 32_768] {
+                let t = sealed_request_len(CLASSIC, class).unwrap();
+                targets.extend(t - 3..t + 3);
+            }
+            for target in targets {
+                assert_eq!(
+                    request_capacity(suite, target),
+                    capacity_by_search(suite, target),
+                    "{suite} target {target}"
+                );
+            }
+        }
+        // The boundary cases: 16367 fits a target of 16443 classic (a 2-byte prefix).
+        assert_eq!(request_capacity(CLASSIC, 16_443), Some(16_367));
+        assert_eq!(
+            sealed_request_len(CLASSIC, 16_367),
+            Some(7 + 32 + 2 + 16_383 + 17)
+        );
+        // The 62-bit cap of a length prefix: no sealed chunk above 2^62 - 1.
+        let max_len = VARINT_MAX - SEALED_CHUNK_TAG;
+        assert!(sealed_request_len(CLASSIC, max_len).is_some());
+        assert_eq!(sealed_request_len(CLASSIC, max_len + 1), None);
+        assert_eq!(request_capacity(CLASSIC, u64::MAX), Some(max_len));
+        assert_eq!(request_capacity(HYBRID, u64::MAX), Some(max_len));
+    }
+
+    /// A message above the cap is refused before it is encoded: the reservation callback
+    /// refuses it, and nothing is written to the output.
+    #[test]
+    fn a_message_above_the_cap_is_refused_before_it_is_encoded() {
+        let request = BhttpRequest {
+            method: b"POST".to_vec(),
+            scheme: b"https".to_vec(),
+            authority: b"gateway.example".to_vec(),
+            path: b"/x".to_vec(),
+            headers: vec![],
+            body: vec![1; MAX_REQUEST_CONTENT_BYTES],
+        };
+        let mut out = Vec::new();
+        let refused = encode_unpadded_into(&mut out, &request, &EncodeOptions::LOWERCASE, |len| {
+            padded_request_len_for(b"/x", len, HYBRID).ok_or(Error::TooLarge {
+                max: MAX_REQUEST_CONTENT_BYTES,
+            })
+        });
+        assert!(matches!(
+            refused,
+            Err(Error::TooLarge { max }) if max == MAX_REQUEST_CONTENT_BYTES
+        ));
+        assert!(out.is_empty() && out.capacity() == 0, "nothing was encoded");
+    }
+
+    /// Every size class of both paths, the largest included: the content just under, at and
+    /// just over the hybrid capacity of the class, and at the class itself.
+    #[test]
+    fn hybrid_requests_are_as_long_as_classic_ones_of_their_class() {
+        let send = SEND_TRANSACTION_PATH.as_bytes();
+        for path in [&b"/x"[..], send] {
+            let all = classes(path);
+            assert_eq!(*all.last().unwrap(), MAX_PADDED_LEN);
+            for (i, &class) in all.iter().enumerate() {
+                let target = sealed(CLASSIC, class);
+                let capacity = usize::try_from(request_capacity(HYBRID, target).unwrap()).unwrap();
+                // Equal lengths at the capacity: the target is reachable in every class.
+                assert_eq!(sealed(HYBRID, capacity), target, "class {class}");
+                let previous = if i == 0 { 0 } else { all[i - 1] };
+                for len in [
+                    previous + 1,
+                    capacity - 1,
+                    capacity,
+                    capacity + 1,
+                    class - 1,
+                    class,
+                ] {
+                    if len <= previous || len > class || len > MAX_REQUEST_CONTENT_BYTES {
+                        continue;
+                    }
+                    let classic = padded_request_len_for(path, len, CLASSIC).unwrap();
+                    assert_eq!(classic, class, "{len}");
+                    let hybrid = padded_request_len_for(path, len, HYBRID).unwrap();
+                    assert!(hybrid >= len);
+                    if len <= capacity {
+                        assert_eq!(hybrid, capacity, "{len}");
+                        assert_eq!(sealed(HYBRID, hybrid), sealed(CLASSIC, classic), "{len}");
+                    } else {
+                        // The spill: exactly one class up, and as long as a classic request of
+                        // that class.
+                        let next = all[i + 1];
+                        assert_eq!(sealed(HYBRID, hybrid), sealed(CLASSIC, next), "{len}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_largest_content_is_the_same_in_both_suites() {
+        let cap = MAX_REQUEST_CONTENT_BYTES;
+        let target = sealed(CLASSIC, MAX_PADDED_LEN);
+        assert_eq!(cap as u64, request_capacity(HYBRID, target).unwrap());
+        assert!(MAX_PADDED_LEN - cap <= 1633 + 8, "{}", MAX_PADDED_LEN - cap);
+        for path in [&b"/x"[..], SEND_TRANSACTION_PATH.as_bytes()] {
+            for suite in [CLASSIC, HYBRID] {
+                let padded = padded_request_len_for(path, cap, suite).unwrap();
+                assert!(
+                    sealed(suite, padded) <= crate::GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES as u64
+                );
+                assert_eq!(padded_request_len_for(path, cap + 1, suite), None);
+                assert_eq!(padded_request_len_for(path, usize::MAX, suite), None);
+            }
+        }
+        // Lengths across the whole range, never a panic or an overflow.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..10_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let len = (x % (cap as u64 + 4096)) as usize;
+            for suite in [CLASSIC, HYBRID] {
+                if let Some(padded) = padded_request_len_for(b"/x", len, suite) {
+                    assert!(padded >= len && len <= cap);
+                }
+            }
+            let _ = request_capacity(HYBRID, x);
+            let _ = sealed_request_len(HYBRID, x);
+        }
+    }
+
+    #[test]
+    fn the_classic_suite_pads_as_before_and_the_hybrid_one_pads_less() {
+        let request = BhttpRequest {
+            method: b"POST".to_vec(),
+            scheme: b"https".to_vec(),
+            authority: b"gateway.example".to_vec(),
+            path: b"/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock".to_vec(),
+            headers: vec![(b"content-type".to_vec(), b"application/grpc".to_vec())],
+            body: vec![0, 0, 0, 0, 0],
+        };
+        let options = EncodeOptions::LOWERCASE;
+        let classic = encode_bhttp_request_for_suite(&request, &options, CLASSIC).unwrap();
+        assert_eq!(classic, encode_bhttp_request(&request, &options).unwrap());
+        assert_eq!(classic.len(), 4096);
+        let hybrid = encode_bhttp_request_for_suite(&request, &options, HYBRID).unwrap();
+        assert_eq!(hybrid.len(), 2463);
+        assert_eq!(
+            hybrid[..],
+            classic[..2463],
+            "the same message, less padding"
+        );
+        assert!(classic[2463..].iter().all(|&b| b == 0));
+        // Too large for either suite.
+        let huge = BhttpRequest {
+            body: vec![1; MAX_REQUEST_CONTENT_BYTES],
+            ..request
+        };
+        for suite in [CLASSIC, HYBRID] {
+            assert!(matches!(
+                encode_bhttp_request_for_suite(&huge, &options, suite),
+                Err(Error::TooLarge { .. })
+            ));
+        }
     }
 
     #[test]
