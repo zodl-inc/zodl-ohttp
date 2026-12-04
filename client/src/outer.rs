@@ -232,6 +232,9 @@ pub const RELAY_ACCEPT_LANGUAGE: &str = "en";
 /// The `Accept` of the fetch of the signed key configuration (`/ohttp-configs/signed`), the
 /// media type the gateway labels the envelope with.
 pub const SIGNED_CONFIG_MEDIA_TYPE: &str = "application/json";
+/// The media type of the version 2 envelope (a binary document).
+#[cfg(feature = "unstable-anti-rollback")]
+pub const ENVELOPE_V2_MEDIA_TYPE: &str = "application/octet-stream";
 
 /// The media type of an unsigned key-configuration document (`/ohttp-configs`, RFC 9458 §3).
 pub const KEY_CONFIG_MEDIA_TYPE: &str = "application/ohttp-keys";
@@ -335,6 +338,13 @@ impl OuterHeaders {
     /// asking for [`SIGNED_CONFIG_MEDIA_TYPE`].
     pub fn key_fetch_signed(&self, trace: Option<&str>) -> Vec<(&'static str, String)> {
         self.key_fetch_for(SIGNED_CONFIG_MEDIA_TYPE, trace)
+    }
+
+    /// The headers of the fetch of the version 2 envelope (`/ohttp-configs/signed/v2`), asking
+    /// for [`ENVELOPE_V2_MEDIA_TYPE`].
+    #[cfg(feature = "unstable-anti-rollback")]
+    pub fn key_fetch_envelope_v2(&self, trace: Option<&str>) -> Vec<(&'static str, String)> {
+        self.key_fetch_for(ENVELOPE_V2_MEDIA_TYPE, trace)
     }
 
     /// The headers of the fetch of the unsigned key-configuration document (`/ohttp-configs`),

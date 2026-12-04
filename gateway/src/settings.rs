@@ -229,6 +229,11 @@ pub const SETTINGS: &[Setting] = &[
     tuning("PREFETCH_BLOCK_TXS_MAX", Int),
     tuning("PREFETCH_TREE_STATE", Bool(Flag::Strict)),
     tuning("PINNED_TREESTATE_RANGE", Str),
+    // The version 2 key-configuration envelope (signing_v2.rs).
+    tuning("CONFIGS_SIGNING_V2_PUBLIC_KEYS", List),
+    tuning("CONFIGS_V2_KEYSET_GENERATION", Int),
+    tuning("CONFIGS_V2_MIN_SIGNING_GENERATION", Int),
+    tuning("CONFIGS_V2_PQ_FLOOR", Str),
     // Secrets the same on every origin.
     secret("HPKE_KEYS", Place::Common),
     secret("HPKE_PRIVATE_KEY", Place::Common),
@@ -236,6 +241,7 @@ pub const SETTINGS: &[Setting] = &[
     secret("RELAY_SECRET", Place::Common),
     secret("RELAY_SECRETS", Place::Common),
     secret("CONFIGS_SIGNING_SEED_HEX", Place::Common),
+    secret("CONFIGS_SIGNING_V2_KEYS", Place::Common),
     secret("FLEXA_PUBLISHABLE_KEY", Place::Common),
     // Identity and addresses (and the log filter, raised per host for debugging).
     deployment("RUST_LOG", Str),
@@ -244,6 +250,7 @@ pub const SETTINGS: &[Setting] = &[
     deployment("INTERNAL_BIND_ADDR", Str),
     deployment("ORIGIN_ID", Str),
     deployment("RELAY_WEIGHTS_FILE", Str),
+    deployment("CONFIGS_V2_STATE_FILE", Str),
     deployment("LWD_ADDR", Str),
     deployment("LWD_ENDPOINTS", Str),
     deployment("LWD_CONNECTION_POOL", Bool(Flag::OneTrueOn)),
@@ -969,6 +976,11 @@ pub fn parsed_view() -> BTreeMap<String, String> {
     put(&mut out, "max_inflight_requests", max_inflight_requests());
     put(&mut out, "chain_tip_stale_after", chain_tip_stale_after());
     put(&mut out, "pinned_range", check_pinned_range());
+    put(
+        &mut out,
+        "envelope_v2",
+        crate::signing_v2::Settings::from_env().map(|s| s.map(|s| format!("{s:?}"))),
+    );
     // The variables the serving process reads in place (main), as its parsers read them.
     for env in [
         "CACHE_KEY_BACKEND",
@@ -1098,6 +1110,30 @@ pub fn startup_checks(config: &crate::config::Config, omitted: &[&str], keys: bo
         if let Some(seed) = &config.configs_signing_seed {
             crate::signing::SigningState::new(seed, config.network.clone())
                 .map_err(|e| anyhow!("Failed to initialize signing key in OHTTP mode: {e}"))?;
+        }
+    }
+    // The version 2 envelope's settings; with the keys read, the key pair against every other
+    // key, against the advertised keys (the floor) and against its issuance record, exactly as
+    // the serving process checks them.
+    if known(&[crate::signing_v2::KEYS_SETTING]) {
+        if let Some(settings) = crate::signing_v2::Settings::from_env()? {
+            if keys
+                && known(&[
+                    "HPKE_KEYS",
+                    "HPKE_PRIVATE_KEY",
+                    "HPKE_ACCEPT_ONLY_KEYS",
+                    "CONFIGS_SIGNING_SEED_HEX",
+                ])
+            {
+                settings.check_separation(&crate::signing_v2::other_secrets(config)?)?;
+                let ks = crate::hpke::KeyState::new(config)?;
+                crate::signing_v2::EnvelopeV2Signer::check_config(
+                    &config.network,
+                    &settings,
+                    ks.public_config_all(),
+                    crate::signing_v2::advertises_hybrid(&ks),
+                )?;
+            }
         }
     }
     Ok(())

@@ -940,7 +940,14 @@ fn keygen_to_file<R: RngCore>(
     hex::encode_to_slice(seed.as_ref(), &mut text[..64])
         .map_err(|_| anyhow!("the seed does not encode"))?;
     text[64] = b'\n';
+    write_new_secret_file(out, &text[..])?;
+    Ok(public_key_fingerprint(&public_key))
+}
 
+/// Write `text` to `out`, which must not exist yet (mode 0600 on Unix): to a temporary file next
+/// to it, synced, then linked to `out` (which fails if `out` exists, so nothing is ever
+/// overwritten) and the directory synced, so that the file appears whole or not at all.
+pub(crate) fn write_new_secret_file(out: &std::path::Path, text: &[u8]) -> Result<()> {
     let mut tmp_name = out.as_os_str().to_owned();
     tmp_name.push(format!(".tmp-{}", std::process::id()));
     let tmp = std::path::PathBuf::from(tmp_name);
@@ -954,7 +961,7 @@ fn keygen_to_file<R: RngCore>(
     let mut file = options
         .open(&tmp)
         .map_err(|e| anyhow!("cannot create the output file: {}", e.kind()))?;
-    let written = std::io::Write::write_all(&mut file, &text[..])
+    let written = std::io::Write::write_all(&mut file, text)
         .and_then(|_| file.sync_all())
         .map_err(|e| anyhow!("cannot write the output file: {}", e.kind()))
         .and_then(|()| {
@@ -974,7 +981,7 @@ fn keygen_to_file<R: RngCore>(
         .map_err(|e| anyhow!("cannot sync the output directory: {}", e.kind()))?;
     #[cfg(not(unix))]
     let _ = dir;
-    Ok(public_key_fingerprint(&public_key))
+    Ok(())
 }
 
 #[cfg(test)]

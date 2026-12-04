@@ -415,3 +415,67 @@ pub fn inner_request(plaintext: &[u8]) {
             &request.path,
         );
 }
+
+/// The gateway clock the version 2 envelope target judges validity against.
+pub const ENVELOPE_V2_NOW: u64 = 1_700_000_000;
+
+/// The version 2 envelope's key pair of the fuzz targets (generation 1): its entries and public
+/// keys.
+fn envelope_v2_pair() -> (String, [String; 2]) {
+    let ed = SigningKey::from_bytes(&[0x31; 32]).verifying_key();
+    let slh = slh_dsa::SigningKey::<slh_dsa::Sha2_256s>::slh_keygen_internal(
+        &[0x41; 32],
+        &[0x42; 32],
+        &[0x43; 32],
+    );
+    (
+        format!(
+            "ed25519:1:{}\nslh-dsa-sha2-256s:1:{}{}{}",
+            "31".repeat(32),
+            "41".repeat(32),
+            "42".repeat(32),
+            "43".repeat(32)
+        ),
+        [
+            format!("ed25519:1:{}", hex::encode(ed.to_bytes())),
+            format!(
+                "slh-dsa-sha2-256s:1:{}",
+                hex::encode(slh.as_ref().to_bytes().as_slice())
+            ),
+        ],
+    )
+}
+
+/// The client's keys of [`envelope_v2_pair`].
+pub fn envelope_v2_keys() -> &'static zodl_ohttp_client::EnvelopeV2Keys {
+    static KEYS: OnceLock<zodl_ohttp_client::EnvelopeV2Keys> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let (_, public) = envelope_v2_pair();
+        zodl_ohttp_client::EnvelopeV2Keys::new(&[(&public[0], &public[1])]).unwrap()
+    })
+}
+
+/// A valid version 2 envelope of the hybrid key state at [`ENVELOPE_V2_NOW`], signed by the
+/// gateway's signer (for the seed corpus).
+pub fn envelope_v2() -> Vec<u8> {
+    let (keys, public) = envelope_v2_pair();
+    let settings = zodl_ohttp_gateway::signing_v2::Settings::new(
+        &keys,
+        &[&public[0], &public[1]],
+        1,
+        0,
+        "pq1",
+        None,
+    )
+    .unwrap();
+    let ks = hybrid_key_state();
+    zodl_ohttp_gateway::signing_v2::EnvelopeV2Signer::new(
+        "testnet",
+        &settings,
+        ks.public_config_all(),
+        true,
+    )
+    .unwrap()
+    .sign_at(ENVELOPE_V2_NOW)
+    .unwrap()
+}

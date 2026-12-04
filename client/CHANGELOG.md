@@ -42,8 +42,43 @@ before).
 - Feature `unstable-anti-rollback` (off by default, not covered by semantic versioning):
   `AntiRollback`, the persistent anti-rollback state of a network (signing and key-set generation,
   revocation floor, signed post-quantum floor, relay weights position), with `RollbackStorage` (the
-  application's durable compare-and-swap store) and, on Unix, `FileRollbackStorage`. Nothing feeds
-  it yet: the signed document that carries these fields comes with a later release.
+  application's durable compare-and-swap store) and, on Unix, `FileRollbackStorage`; fed by the
+  version 2 envelope (below).
+- The version 2 key-configuration envelope, under the same unstable feature (which now also
+  brings in its crates, `slh-dsa` 0.2.0 and `signature` 3.0.0, pinned; without it the client does
+  not depend on them): a binary document on its own path (`/ohttp-configs/signed/v2`; the version
+  1 envelope and its path are unchanged) carrying the network, the signing, minimum signing and
+  key-set generations, a policy version, the signed post-quantum floor, the validity and the
+  gateway's full key list (the hybrid key included), signed with Ed25519 (domain
+  `zodl-ohttp-envelope-v2`) and SLH-DSA-SHA2-256s (FIPS 205, pure, context
+  `zodl-ohttp-envelope-v2`). `EnvelopeV2Keys` (the configured current and successor pairs,
+  `ed25519:<generation>:<hex>` and `slh-dsa-sha2-256s:<generation>:<hex>`; any other algorithm
+  refused). `EnvelopeV2Verifier` is the only way to accept one (`AcceptedEnvelopeV2`): the cheap
+  checks first (layout, network, the pair of the declared signing generation only, key ids, the
+  validity: 5 minutes of skew, at most a day, Ed25519, the anti-rollback verdict), then SLH-DSA,
+  then the anti-rollback state, persisted before the configurations are handed out
+  (`Error::Rollback` when it refuses). Its budget: at most 6 SLH-DSA verifications per 10 minutes
+  (only envelopes that pass every cheaper check count). `Client::with_envelope_v2` (only the version 2 path, built by
+  path segment, never a fall back to version 1) and `Client::accept_envelope_v2_from_dns` (the
+  DNS parts through the same verifier); DNS parts: `envelope_v2_manifest_name`,
+  `EnvelopeV2Manifest` (a manifest `pq.<name>` and at most 24 immutable parts of at most 3,900
+  characters, every answer bounded before it is parsed, assembled only when every part of the
+  named generation is there once and their SHA-256 matches). The version 1 DNS record must not be
+  used by a client that reads version 2. Limits: 96 KiB per envelope, 16 KiB of key
+  configurations; a relay weights object is refused under policy version 1.
+- The anti-rollback state keeps a time floor (the largest accepted `not_before`, blob format 2):
+  a timed candidate (`EnvelopeCandidate::at_time`) is refused when the clock reads more than
+  `TIME_SKEW_SECS` before it (`RollbackError::ClockBehind`); an older validity start at an equal
+  position is accepted and changes nothing. A format 1 blob is read (time floor 0) and written as
+  format 2 at the next update; a stored blob that is no readable state (another format, damaged,
+  truncated) is refused (`RollbackError::UnreadableState`) instead of being read as no state, until
+  the application clears its storage. No format 1 blob was ever written by a released crate.
+- The verifier runs the read-only anti-rollback verdict before charging an SLH-DSA verification,
+  remembers only final refusals (layout, signatures, a refusal by the envelope's own fields and the
+  compiled floors alone), never the ones that may change (time, budget, and every verdict of the
+  stored state, which the application may reset), and checks only the time and the state again for the
+  bytes it last accepted. `Client::new` and `Client::insecure_for_local_testing` refuse a version 2
+  source.
 - `prepare_chunked_request_for` / `_with_rng` and `PreparedChunkedRequest`: the request-independent
   part of `encapsulate_chunked_request_for` (the KEM's encapsulation, the HPKE key schedule and the
   response secret) done ahead of the request, for a pool of sender contexts the caller fills off the

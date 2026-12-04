@@ -97,7 +97,17 @@ jobs:
       - name: Check the construction pins
         run: |
           bash scripts/check-pq-pins.sh client/Cargo.lock gateway/Cargo.lock fuzz/Cargo.lock e2e-client/Cargo.lock
+          # The version 2 envelope's crates: the gateway, and the builds with the client feature.
+          bash scripts/check-pq-pins.sh --envelope-v2 client/Cargo.lock gateway/Cargo.lock fuzz/Cargo.lock
+          # The crate the gateway signs the version 2 envelope with.
+          bash scripts/check-pq-pins.sh --signer gateway/Cargo.lock fuzz/Cargo.lock
           bash scripts/check-pq-pins-test.sh
+
+      # The SLH-DSA known-answer vectors of the client's and the gateway's tests: re-extracted
+      # from NIST's ACVP files at the pinned commit (each checked against its SHA-256) and
+      # compared byte for byte with docs/vectors/ (docs/pq-pins.md).
+      - name: Check the SLH-DSA vector extract
+        run: bash scripts/check-slh-dsa-acvp.sh
 
       # The texts of the drafts whose Appendix A.6 vectors the client's tests compare with the
       # vector file (client/tests/draft_text.rs), each checked against its SHA-256 in
@@ -197,7 +207,7 @@ jobs:
           # The construction crates of the hybrid suite as the published crate resolves them
           # (docs/pq-pins.md): pinned exactly in the manifest, checked in the lock file cargo
           # package wrote.
-          bash "$GITHUB_WORKSPACE/scripts/check-pq-pins.sh" Cargo.lock
+          bash "$GITHUB_WORKSPACE/scripts/check-pq-pins.sh" --envelope-v2 Cargo.lock
           test "$(cargo tree --locked -e normal -i hpke | sed -n 1p)" = 'hpke v0.15.2'
           # The lock file cargo package wrote for the crate (dev-dependency on the gateway
           # stripped): the published crate's tests run on exactly the versions it resolved.
@@ -223,6 +233,12 @@ jobs:
           export RUSTUP_TOOLCHAIN
           cargo generate-lockfile
           bash "$GITHUB_WORKSPACE/scripts/check-pq-pins.sh" Cargo.lock
+          cargo check --locked
+          # With the version 2 envelope (feature unstable-anti-rollback): its crates too.
+          sed -i 's/default-features = false }/default-features = false, features = ["unstable-anti-rollback"] }/' Cargo.toml
+          rm Cargo.lock
+          cargo generate-lockfile
+          bash "$GITHUB_WORKSPACE/scripts/check-pq-pins.sh" --envelope-v2 Cargo.lock
           cargo check --locked
 
       - name: Build and test e2e-client

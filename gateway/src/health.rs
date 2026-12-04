@@ -702,6 +702,30 @@ lazy_static::lazy_static! {
     .unwrap();
 }
 
+// The version 2 key-configuration envelope (signing_v2.rs).
+lazy_static::lazy_static! {
+    static ref OHTTP_ENVELOPE_V2_ISSUE_FAILURES: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_envelope_v2_issue_failures_total", "Version 2 envelopes not issued, by reason (sign: signing failed; verify: the signed envelope did not check out before publishing, it was discarded; record: the issuance record refused the configuration (a newer record stops issuing) or could not be read, written or synced, or its lock failed; record_lock: another process held the record's lock for over 30 s; clock: the clock is before 1970; task: the signing task failed), per network. Never served."),
+        &["network", "reason"]
+    )
+    .unwrap();
+    static ref OHTTP_ENVELOPE_V2_NEWEST_AGE: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_envelope_v2_newest_age_seconds", "Seconds since the start of the slot of the version 2 envelope served now (below 3600 while issuance keeps up; it grows when it stalls; the largest value when none is served), per network; updated every minute."),
+        &["network"]
+    )
+    .unwrap();
+    static ref OHTTP_ENVELOPE_V2_CURRENT_SLOT_ISSUED: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_envelope_v2_current_slot_issued", "1 when the current one-hour slot has its own version 2 envelope, 0 when an older one (or none) is served, per network; updated every minute."),
+        &["network"]
+    )
+    .unwrap();
+    static ref OHTTP_ENVELOPE_V2_INFO: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_envelope_v2_info", "1 for the version 2 envelope's signing generation, key-set generation and the first 16 hex digits of the SHA-256 of the key configurations it lists (the same on every origin of a network), per network."),
+        &["network", "signing_generation", "keyset_generation", "configs_sha256"]
+    )
+    .unwrap();
+}
+
 // The configuration in force (the files).
 lazy_static::lazy_static! {
     static ref OHTTP_CONFIG_INFO: IntGaugeVec = IntGaugeVec::new(
@@ -751,6 +775,18 @@ pub fn init_metrics() {
         .register(Box::new(OHTTP_QUERY_VALUE_SOURCE_SKIPPED_TOTAL.clone()))
         .ok();
     REGISTRY.register(Box::new(OHTTP_CONFIG_INFO.clone())).ok();
+    REGISTRY
+        .register(Box::new(OHTTP_ENVELOPE_V2_ISSUE_FAILURES.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_ENVELOPE_V2_NEWEST_AGE.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_ENVELOPE_V2_CURRENT_SLOT_ISSUED.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_ENVELOPE_V2_INFO.clone()))
+        .ok();
     REGISTRY
         .register(Box::new(OHTTP_INTEGRATION_DENIED_TOTAL.clone()))
         .ok();
@@ -2444,6 +2480,40 @@ pub fn record_query_value_source_success(network: &str, source: &str) {
     OHTTP_QUERY_VALUE_SOURCE_LAST_SUCCESS
         .with_label_values(&[network, source])
         .set(now);
+}
+
+/// A version 2 envelope of `network` was not issued, for `reason` (`sign`, `verify`, `task`).
+pub fn inc_envelope_v2_issue_failure(network: &str, reason: &str) {
+    OHTTP_ENVELOPE_V2_ISSUE_FAILURES
+        .with_label_values(&[network, reason])
+        .inc();
+}
+
+/// Seconds since the slot start of `network`'s newest issued version 2 envelope.
+pub fn set_envelope_v2_newest_age(network: &str, seconds: i64) {
+    OHTTP_ENVELOPE_V2_NEWEST_AGE
+        .with_label_values(&[network])
+        .set(seconds);
+}
+
+/// Whether the current slot of `network` has its version 2 envelope.
+pub fn set_envelope_v2_current_slot_issued(network: &str, issued: bool) {
+    OHTTP_ENVELOPE_V2_CURRENT_SLOT_ISSUED
+        .with_label_values(&[network])
+        .set(i64::from(issued));
+}
+
+/// The version 2 envelope's generations and configurations digest of `network`.
+pub fn set_envelope_v2_info(network: &str, signing: u64, keyset: u64, configs_sha256: &str) {
+    OHTTP_ENVELOPE_V2_INFO.reset();
+    OHTTP_ENVELOPE_V2_INFO
+        .with_label_values(&[
+            network,
+            &signing.to_string(),
+            &keyset.to_string(),
+            configs_sha256,
+        ])
+        .set(1);
 }
 
 /// The configuration in force: `source` (`file`), the digest of its policy and the digest of

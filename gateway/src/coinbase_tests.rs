@@ -177,6 +177,7 @@ fn gateway_state_shared(
         flights,
         sources,
         signing: None,
+        signing_v2: None,
         lwd_semaphore,
         global_semaphore: Arc::new(tokio::sync::Semaphore::new(global_permits)),
         cache_get_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),

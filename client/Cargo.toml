@@ -20,6 +20,8 @@ exclude = [
     "tests/gateway_core.rs",
     "tests/workspace.rs",
     "tests/draft_text.rs",
+    "tests/envelope_v2.rs",
+    "tests/slh_dsa_acvp.rs",
     "benches/",
 ]
 
@@ -111,6 +113,13 @@ zeroize = "1.7"
 aes-gcm-zeroize = { package = "aes-gcm", version = "=0.11.1", default-features = false, features = ["zeroize"] }
 # The signed key-configuration envelope (/ohttp-configs/signed).
 ed25519-dalek = "2"
+# The second signature of the version 2 envelope (/ohttp-configs/signed/v2): SLH-DSA-SHA2-256s,
+# FIPS 205, verification only. Pinned exactly like the hybrid suite's crates, with the traits
+# crate it implements (docs/pq-pins.md, table "Crates of the version 2 envelope"); its hashes
+# (SHA-256, SHA-512, HMAC) are the pinned sha2 and hmac above, so that a lock file resolves
+# the reviewed release. Only in builds with the feature `unstable-anti-rollback`.
+slh-dsa = { version = "=0.2.0", default-features = false, optional = true }
+pin-signature = { package = "signature", version = "=3.0.0", default-features = false, optional = true }
 base64 = "0.22"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -132,18 +141,32 @@ client = ["dep:reqwest", "dep:rustls"]
 ## `KeyConfigSource::Plain`, an unsigned key configuration, for tests against a local gateway
 ## (`Client::insecure_for_local_testing` only). Never enable it in a wallet build.
 insecure-plain-key-config = ["client"]
-## The anti-rollback state machine (`AntiRollback`, `RollbackStorage`, `FileRollbackStorage`)
-## for the next envelope version. Unstable: not covered by semantic versioning until that
-## envelope's verifier uses it. Off in every wallet build.
-unstable-anti-rollback = []
+## The version 2 key-configuration envelope (Ed25519 and SLH-DSA-SHA2-256s: `accept_envelope_v2`,
+## `Client::with_envelope_v2`, its DNS parts `EnvelopeV2Manifest`) and the anti-rollback state
+## machine it feeds (`AntiRollback`, `RollbackStorage`, `FileRollbackStorage`). Unstable: not
+## covered by semantic versioning yet. Off in every wallet build.
+unstable-anti-rollback = ["dep:slh-dsa", "dep:pin-signature"]
 
 [[bench]]
 name = "encap"
 harness = false
 
+[[bench]]
+name = "envelope_v2"
+harness = false
+required-features = ["unstable-anti-rollback"]
+
 [[test]]
 name = "gateway"
 required-features = ["client", "insecure-plain-key-config"]
+
+[[test]]
+name = "envelope_v2"
+required-features = ["unstable-anti-rollback"]
+
+[[test]]
+name = "slh_dsa_acvp"
+required-features = ["unstable-anti-rollback"]
 
 [dev-dependencies]
 # The gateway's own decapsulation and key configuration, so the tests check this client
@@ -168,3 +191,24 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 anyhow = "1"
 # The benchmarks of the two suites (`benches/`), classic against hybrid.
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+# A second, independent SLH-DSA implementation for the tests of the version 2 envelope
+# (`tests/envelope_v2.rs`, `tests/slh_dsa_acvp.rs`): the gateway's signatures and the NIST
+# vectors checked by both. Tests only.
+fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-256s"] }
+# fips205's random source traits, for its hedged signing in those tests.
+rand_core_06 = { package = "rand_core", version = "0.6", default-features = false }
+
+# SLH-DSA-SHA2-256s signs and verifies with many thousands of hashes: the tests run its crates
+# optimized (this has no effect on a consumer's build).
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.fips205]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.block-buffer]
+opt-level = 3

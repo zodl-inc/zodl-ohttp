@@ -35,7 +35,8 @@
 //!
 //! The values compiled into the application's release ([`CompiledFloors`]) are a floor of their
 //! own: the effective post-quantum floor is `max(compiled, signed)`, the effective revocation
-//! floor `max(compiled, stored)`. A lost, cleared or unreadable state falls back to them.
+//! floor `max(compiled, stored)`. A lost or cleared state falls back to them; an unreadable one is
+//! refused until the application clears it (below).
 //!
 //! Accepting a document (the caller has verified its signatures with the configured key pair of
 //! the declared signing generation, and its validity window; [`EnvelopeCandidate`]), in this
@@ -52,7 +53,24 @@
 //!    the stored floor (a successor generation clears a floor a compromised older signer
 //!    raised), else raised; written through the storage before the document is used.
 //!
-//! No step depends on the device clock: positions are compared, never times.
+//! Positions decide rollback; a candidate that carries its validity start and the time it is
+//! checked at ([`EnvelopeCandidate::at_time`], what the version 2 envelope's verifier always
+//! sets) is also held to the time floor, the largest `not_before` accepted so far: refused when
+//! the clock reads more than [`TIME_SKEW_SECS`] before it (a clock moved back could otherwise
+//! revive an expired envelope). The time floor only grows. An older validity start at an equal
+//! position is accepted (the same position holds the same configurations, and an older slot of
+//! the same key set is still valid during its overlap): it changes nothing and writes nothing.
+//! The limit of the time floor: it only refuses a clock more than [`TIME_SKEW_SECS`] before the
+//! last accepted `not_before`; it cannot tell that an envelope of a key set the client never saw
+//! replaced is superseded. A first use with an empty state relies on the device clock and the
+//! release's compiled floors alone: nothing can tell there that a valid envelope is the latest
+//! one.
+//!
+//! The stored state is format 2 (with the time floor). A format 1 state (without it) is read
+//! with a time floor of 0 and written as format 2 at the next update. A stored blob that is no
+//! state this crate reads (another format, damaged, truncated) is refused
+//! ([`RollbackError::UnreadableState`]), never read as no state: only the application resets it,
+//! by clearing its storage on purpose.
 //!
 //! Stated limits of this version:
 //!
@@ -63,8 +81,9 @@
 //! - Rule 3 reads the configurations under [`KeySelection::LIBRARY`] whatever preset the
 //!   application uses, and validates every key ([`SuiteKeyConfig`]), without sealing to one.
 //!
-//! This module is unstable (feature `unstable-anti-rollback`): its API changes without a major
-//! release until the verifier of the next envelope version builds [`EnvelopeCandidate`]s.
+//! The verifier of the version 2 envelope ([`crate::accept_envelope_v2`]) builds the
+//! [`EnvelopeCandidate`]s. This module is unstable (feature `unstable-anti-rollback`), with that
+//! verifier: its API changes without a major release until the version 2 envelope is.
 
 #[cfg(unix)]
 use std::io::{Read, Write};
@@ -101,6 +120,7 @@ impl CompiledFloors {
 /// The state of one network ([`AntiRollback`]): see the module documentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RollbackState {
+    time_floor: u64,
     position: Option<(u64, u64)>,
     position_digest: [u8; 32],
     min_signing_generation: u64,
@@ -112,6 +132,7 @@ pub struct RollbackState {
 impl RollbackState {
     /// The state before any document was accepted.
     const INITIAL: RollbackState = RollbackState {
+        time_floor: 0,
         position: None,
         position_digest: [0; 32],
         min_signing_generation: 0,
@@ -145,6 +166,11 @@ impl RollbackState {
         self.weights_position
     }
 
+    /// The largest `not_before` accepted (Unix seconds; 0 before the first timed acceptance).
+    pub fn time_floor(&self) -> u64 {
+        self.time_floor
+    }
+
     /// The number of writes the stored state has seen (0 before the first).
     pub fn version(&self) -> u64 {
         self.version
@@ -163,9 +189,9 @@ impl RollbackState {
             .max(self.min_signing_generation)
     }
 
-    /// The blob of this state for `network`: `ZOHTTPAR`, format 1, the network name, the
-    /// version, a presence byte, the fields (big-endian, absent ones as zeros), then the SHA-256
-    /// of everything before it.
+    /// The blob of this state for `network`: `ZOHTTPAR`, format 2, the network name, the
+    /// version, a presence byte, the fields (big-endian, absent ones as zeros), the time floor,
+    /// then the SHA-256 of everything before it.
     fn encode(&self, network: Network) -> Vec<u8> {
         let name = network.as_str().as_bytes();
         let mut out = Vec::with_capacity(BLOB_FIXED_LEN + name.len());
@@ -193,6 +219,7 @@ impl RollbackState {
         let (wg, seq) = self.weights_position.unwrap_or((0, 0));
         out.extend_from_slice(&wg.to_be_bytes());
         out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(&self.time_floor.to_be_bytes());
         let digest = Sha256::digest(&out);
         out.extend_from_slice(&digest);
         out
@@ -206,7 +233,13 @@ impl RollbackState {
             return None;
         }
         let mut r = Reader(body);
-        if r.take(BLOB_MAGIC.len())? != BLOB_MAGIC || r.u8()? != BLOB_FORMAT {
+        if r.take(BLOB_MAGIC.len())? != BLOB_MAGIC {
+            return None;
+        }
+        // Format 1 (before the time floor): the same fields without it, read with a time floor
+        // of 0 and written back as format 2 at the next update.
+        let format = r.u8()?;
+        if format != BLOB_FORMAT && format != 1 {
             return None;
         }
         let name_len = usize::from(r.u8()?);
@@ -222,6 +255,7 @@ impl RollbackState {
         let floor = PqFloor::from_level(r.u8()?)?;
         let floor_sg = r.u64()?;
         let (wg, seq) = (r.u64()?, r.u64()?);
+        let time_floor = if format == 1 { 0 } else { r.u64()? };
         if !r.0.is_empty() {
             return None;
         }
@@ -236,6 +270,7 @@ impl RollbackState {
         }
         Some((
             RollbackState {
+                time_floor,
                 position: (present & 1 != 0).then_some((sg, kg)),
                 position_digest,
                 min_signing_generation,
@@ -249,9 +284,12 @@ impl RollbackState {
 }
 
 const BLOB_MAGIC: &[u8; 8] = b"ZOHTTPAR";
-const BLOB_FORMAT: u8 = 1;
+const BLOB_FORMAT: u8 = 2;
 /// The blob's length without the network name.
-const BLOB_FIXED_LEN: usize = 8 + 1 + 1 + 8 + 1 + 8 + 8 + 32 + 8 + 1 + 8 + 8 + 8 + 32;
+const BLOB_FIXED_LEN: usize = 8 + 1 + 1 + 8 + 1 + 8 + 8 + 32 + 8 + 1 + 8 + 8 + 8 + 8 + 32;
+
+/// The clock skew the time floor allows (the version 2 envelope's validity skew).
+pub const TIME_SKEW_SECS: u64 = 300;
 
 struct Reader<'a>(&'a [u8]);
 
@@ -338,6 +376,11 @@ impl MemoryRollbackStorage {
     /// An empty storage.
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Clears the storage, as an application resetting its storage does.
+    pub(crate) fn clear(&self) {
+        *self.blob.lock().expect("never poisoned") = None;
     }
 }
 
@@ -516,6 +559,7 @@ impl FileRollbackStorage {
 /// and whose validity window holds.
 #[derive(Clone, Copy, Debug)]
 pub struct EnvelopeCandidate<'a> {
+    time: Option<(u64, u64)>,
     signing_generation: u64,
     min_signing_generation: u64,
     keyset_generation: u64,
@@ -535,12 +579,20 @@ impl<'a> EnvelopeCandidate<'a> {
         configs: &'a [u8],
     ) -> Self {
         Self {
+            time: None,
             signing_generation,
             min_signing_generation,
             keyset_generation,
             pq_floor,
             configs,
         }
+    }
+
+    /// This candidate with its validity start `not_before` and the time `now` it is checked at
+    /// (Unix seconds), so that the time floor applies (module documentation).
+    pub fn at_time(mut self, not_before: u64, now: u64) -> Self {
+        self.time = Some((not_before, now));
+        self
     }
 }
 
@@ -569,6 +621,15 @@ pub enum RollbackError {
     /// The configurations do not parse.
     #[error("malformed configurations: {0}")]
     Malformed(String),
+    /// The clock reads more than [`TIME_SKEW_SECS`] before the time floor (a clock moved back).
+    #[error("the clock is behind the latest accepted envelope")]
+    ClockBehind,
+    /// The storage holds something that is not a state this crate can read (an unknown blob
+    /// format, a damaged or truncated blob): refused, never read as an empty state or written
+    /// over. Only the application resets it, by clearing its storage on purpose (the compiled
+    /// floors then apply alone).
+    #[error("the anti-rollback storage holds no readable state")]
+    UnreadableState,
     /// A relay weights position not above the stored one.
     #[error("a relay weights position not above the accepted one")]
     WeightsNotNewer,
@@ -621,13 +682,18 @@ impl AntiRollback {
         }
     }
 
+    /// The network whose state this is.
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
     /// The release's compiled floors.
     pub fn compiled(&self) -> CompiledFloors {
         self.compiled
     }
 
-    /// The stored state; the initial state when nothing or a corrupt blob is stored (the
-    /// compiled floors then apply alone). A valid blob of another network is
+    /// The stored state; the initial state when nothing is stored (the compiled floors then
+    /// apply alone); [`RollbackError::UnreadableState`] for a blob that is no state. A valid blob of another network is
     /// [`RollbackError::OtherNetwork`].
     pub fn state(&self) -> Result<RollbackState, RollbackError> {
         let blob = self.storage.load()?;
@@ -636,8 +702,11 @@ impl AntiRollback {
 
     /// The state in `blob` for this network ([`AntiRollback::state`]).
     fn decode(&self, blob: Option<&[u8]>) -> Result<RollbackState, RollbackError> {
-        match blob.and_then(RollbackState::decode) {
-            None => Ok(RollbackState::INITIAL),
+        let Some(blob) = blob else {
+            return Ok(RollbackState::INITIAL);
+        };
+        match RollbackState::decode(blob) {
+            None => Err(RollbackError::UnreadableState),
             Some((state, name)) if name == self.network.as_str() => Ok(state),
             Some(_) => Err(RollbackError::OtherNetwork),
         }
@@ -646,6 +715,25 @@ impl AntiRollback {
     /// The effective post-quantum floor: `max(compiled, signed)`.
     pub fn effective_floor(&self) -> Result<PqFloor, RollbackError> {
         Ok(self.state()?.effective_floor(&self.compiled))
+    }
+
+    /// Whether `candidate` would be accepted by the state stored now, without writing anything
+    /// (a verdict to act on before costly work; [`AntiRollback::accept_envelope`] still decides).
+    pub(crate) fn check_envelope(
+        &self,
+        candidate: &EnvelopeCandidate<'_>,
+    ) -> Result<(), RollbackError> {
+        let state = self.state()?;
+        decide_envelope(&state, &self.compiled, candidate).map(|_| ())
+    }
+
+    /// Whether `candidate` is refused whatever the stored state: by its own bytes and the
+    /// compiled floors alone (the initial state is the most permissive one). Only such a verdict
+    /// holds for good; any other refusal (an older position, a revoked generation, another key
+    /// set at the stored position, a signed floor) depends on the storage, which the application
+    /// may reset.
+    pub(crate) fn refuses_in_every_state(&self, candidate: &EnvelopeCandidate<'_>) -> bool {
+        refused_in_every_state(&self.compiled, candidate)
     }
 
     /// Accept `candidate` (see the module documentation), persisting the new state before it
@@ -719,6 +807,23 @@ impl AntiRollback {
     }
 }
 
+/// Whether the initial state refuses `candidate` with a verdict of the candidate's own fields
+/// and `compiled` alone: a minimum signing generation above its own, a signing generation
+/// below the compiled minimum, an unknown floor level, configurations that do not parse or
+/// offer no suite at the compiled and signed floor. The initial state is the most permissive
+/// one (no position, no time floor, only the compiled floors), so such a verdict holds in every
+/// state; any other refusal of the initial state (none exists today) is not taken as final.
+fn refused_in_every_state(compiled: &CompiledFloors, candidate: &EnvelopeCandidate<'_>) -> bool {
+    matches!(
+        decide_envelope(&RollbackState::INITIAL, compiled, candidate),
+        Err(RollbackError::MinAboveSigning
+            | RollbackError::Revoked
+            | RollbackError::UnknownFloor(_)
+            | RollbackError::BelowFloor(_)
+            | RollbackError::Malformed(_))
+    )
+}
+
 /// Rules 1 to 4 of the module documentation: the next state, or why `candidate` is refused.
 fn decide_envelope(
     state: &RollbackState,
@@ -734,6 +839,11 @@ fn decide_envelope(
     }
     let position = (sg, candidate.keyset_generation);
     let digest: [u8; 32] = Sha256::digest(candidate.configs).into();
+    if let Some((_, now)) = candidate.time {
+        if now.saturating_add(TIME_SKEW_SECS) < state.time_floor {
+            return Err(RollbackError::ClockBehind);
+        }
+    }
     if let Some(stored) = state.position {
         if position < stored {
             return Err(RollbackError::Rollback);
@@ -755,6 +865,9 @@ fn decide_envelope(
         _ => (signed, sg),
     };
     Ok(RollbackState {
+        time_floor: candidate.time.map_or(state.time_floor, |(not_before, _)| {
+            state.time_floor.max(not_before)
+        }),
         position: Some(position),
         position_digest: digest,
         min_signing_generation: state
@@ -827,6 +940,89 @@ mod tests {
             min_signing_generation: 0,
         }
     }
+
+    #[test]
+    fn a_refusal_by_the_initial_state_holds_in_every_state() {
+        let classic = configs(0x0020);
+        let hybrid = configs(0x0051);
+        let both = both();
+        let docs: [&[u8]; 5] = [&classic, &hybrid, &both, b"not configurations", &[]];
+        let gens = [0u64, 1, 5];
+        let mut states = vec![RollbackState::INITIAL];
+        for position in [None, Some((1, 1)), Some((2, 0)), Some((5, 5))] {
+            for digest in [[0u8; 32], Sha256::digest(&both).into()] {
+                for min_signing_generation in [0, 2, 6] {
+                    for signed_floor in [None, Some((PqFloor::None, 1)), Some((PqFloor::Pq1, 2))] {
+                        for time_floor in [0, u64::MAX] {
+                            states.push(RollbackState {
+                                time_floor,
+                                position,
+                                position_digest: digest,
+                                min_signing_generation,
+                                signed_floor,
+                                weights_position: None,
+                                version: 1,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut finals = std::collections::HashSet::new();
+        for compiled in [
+            CompiledFloors::default(),
+            pq1(),
+            CompiledFloors {
+                pq_floor: PqFloor::None,
+                min_signing_generation: 2,
+            },
+        ] {
+            for doc in docs {
+                for &sg in &gens {
+                    for &msg in &gens {
+                        for kg in [0u64, 1, 5] {
+                            for floor in [0u8, 1, 2] {
+                                for time in [None, Some((NOW_FOR_STATES, NOW_FOR_STATES))] {
+                                    let mut c = EnvelopeCandidate::new(sg, msg, kg, floor, doc);
+                                    if let Some((nb, now)) = time {
+                                        c = c.at_time(nb, now);
+                                    }
+                                    if !refused_in_every_state(&compiled, &c) {
+                                        continue;
+                                    }
+                                    let initial =
+                                        decide_envelope(&RollbackState::INITIAL, &compiled, &c)
+                                            .unwrap_err();
+                                    finals.insert(std::mem::discriminant(&initial));
+                                    for state in &states {
+                                        assert!(
+                                            decide_envelope(state, &compiled, &c).is_err(),
+                                            "{initial:?} by the initial state, accepted by {state:?}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Every final kind was reached.
+        assert_eq!(finals.len(), 5, "{finals:?}");
+        // An older position than a stored one is refused there, and not for good.
+        let stored = RollbackState {
+            position: Some((5, 5)),
+            ..RollbackState::INITIAL
+        };
+        let c = EnvelopeCandidate::new(1, 0, 1, 1, &both);
+        assert_eq!(
+            decide_envelope(&stored, &pq1(), &c),
+            Err(RollbackError::Rollback)
+        );
+        assert!(!refused_in_every_state(&pq1(), &c));
+    }
+
+    const NOW_FOR_STATES: u64 = 1_800_000_000;
 
     #[test]
     fn positions_only_go_up() {
@@ -999,7 +1195,156 @@ mod tests {
     }
 
     #[test]
-    fn the_blob_round_trips_and_any_damage_reads_as_no_state() {
+    fn the_time_floor_survives_a_restart_and_refuses_a_clock_moved_back() {
+        let doc = both();
+        let (m, storage) = machine(pq1());
+        m.accept_envelope(&EnvelopeCandidate::new(1, 0, 1, 1, &doc).at_time(10_000, 10_100))
+            .unwrap();
+        assert_eq!(m.state().unwrap().time_floor(), 10_000);
+        // The application restarts: the floor comes back from the storage.
+        let m = AntiRollback::new(Network::Mainnet, pq1(), Box::new(SharedStorage(storage)));
+        assert_eq!(m.state().unwrap().time_floor(), 10_000);
+        // The clock set back past the skew: refused, whatever the envelope.
+        assert_eq!(
+            m.accept_envelope(&EnvelopeCandidate::new(1, 0, 1, 1, &doc).at_time(10_000, 9_699)),
+            Err(RollbackError::ClockBehind)
+        );
+        assert_eq!(
+            m.accept_envelope(&EnvelopeCandidate::new(2, 0, 0, 1, &doc).at_time(9_000, 9_000)),
+            Err(RollbackError::ClockBehind)
+        );
+        // Within the skew the same envelope is fine.
+        m.accept_envelope(&EnvelopeCandidate::new(1, 0, 1, 1, &doc).at_time(10_000, 9_700))
+            .unwrap();
+        // An older slot at the same position is accepted and changes nothing (no write); a newer
+        // one raises the floor.
+        let before = m.state().unwrap();
+        m.accept_envelope(&EnvelopeCandidate::new(1, 0, 1, 1, &doc).at_time(6_400, 10_200))
+            .unwrap();
+        assert_eq!(m.state().unwrap(), before);
+        m.accept_envelope(&EnvelopeCandidate::new(1, 0, 1, 1, &doc).at_time(13_600, 13_700))
+            .unwrap();
+        assert_eq!(m.state().unwrap().time_floor(), 13_600);
+        // A higher position may start earlier (another origin's slot), the floor never drops; the
+        // same envelope again, and after a restart, is still accepted.
+        let higher = EnvelopeCandidate::new(1, 0, 2, 1, &doc).at_time(10_000, 13_700);
+        m.accept_envelope(&higher).unwrap();
+        assert_eq!(m.state().unwrap().time_floor(), 13_600);
+        let version = m.state().unwrap().version();
+        m.accept_envelope(&higher).unwrap();
+        assert_eq!(m.state().unwrap().version(), version, "nothing written");
+        // An untimed candidate leaves the floor as it is.
+        m.accept_envelope(&EnvelopeCandidate::new(1, 0, 3, 1, &doc))
+            .unwrap();
+        assert_eq!(m.state().unwrap().time_floor(), 13_600);
+    }
+
+    /// A format 1 blob (before the time floor) of `state`, as that format wrote it.
+    fn format_1(state: &RollbackState, network: Network) -> Vec<u8> {
+        let mut v2 = state.encode(network);
+        v2.truncate(v2.len() - 32 - 8);
+        v2[BLOB_MAGIC.len()] = 1;
+        let digest = Sha256::digest(&v2);
+        v2.extend_from_slice(&digest);
+        v2
+    }
+
+    #[test]
+    fn a_format_1_state_is_read_and_migrated_through_the_compare_and_swap() {
+        let doc = both();
+        let (m, storage) = machine(pq1());
+        m.accept_envelope(&EnvelopeCandidate::new(3, 2, 5, 1, &doc))
+            .unwrap();
+        m.accept_weights(4, 9).unwrap();
+        let state = m.state().unwrap();
+        let old = format_1(&state, Network::Mainnet);
+        *storage.blob.lock().unwrap() = Some(old.clone());
+        // Read: every field kept, the time floor 0, the version unchanged.
+        let read = m.state().unwrap();
+        assert_eq!(read, state);
+        assert_eq!(read.time_floor(), 0);
+        assert_eq!(rollback_blob_version(&old), state.version());
+        // Its protections hold: an older position and a revoked generation are refused.
+        assert_eq!(
+            m.accept_envelope(&EnvelopeCandidate::new(3, 2, 4, 1, &doc)),
+            Err(RollbackError::Rollback)
+        );
+        assert_eq!(
+            m.accept_envelope(&EnvelopeCandidate::new(1, 0, 9, 1, &doc)),
+            Err(RollbackError::Revoked)
+        );
+        // The first update swaps it for a format 2 blob, through the version compare-and-swap.
+        m.accept_envelope(&EnvelopeCandidate::new(3, 2, 6, 1, &doc).at_time(500, 600))
+            .unwrap();
+        let new = storage.load().unwrap().unwrap();
+        assert_eq!(new[BLOB_MAGIC.len()], BLOB_FORMAT);
+        assert_eq!(rollback_blob_version(&new), state.version() + 1);
+        let after = m.state().unwrap();
+        assert_eq!(after.position(), Some((3, 6)));
+        assert_eq!(after.min_signing_generation(), 2);
+        assert_eq!(after.weights_position(), Some((4, 9)));
+        assert_eq!(after.time_floor(), 500);
+        // An unknown format with a valid digest is refused, not read as no state.
+        let mut unknown = old[..old.len() - 32].to_vec();
+        unknown[BLOB_MAGIC.len()] = 3;
+        let digest = Sha256::digest(&unknown);
+        unknown.extend_from_slice(&digest);
+        *storage.blob.lock().unwrap() = Some(unknown);
+        assert_eq!(m.state(), Err(RollbackError::UnreadableState));
+    }
+
+    #[test]
+    fn two_processes_migrating_a_format_1_state_settle_on_one_state() {
+        let doc = both();
+        let (m, storage) = machine(pq1());
+        m.accept_envelope(&EnvelopeCandidate::new(1, 0, 1, 1, &doc))
+            .unwrap();
+        let state = m.state().unwrap();
+        *storage.blob.lock().unwrap() = Some(format_1(&state, Network::Mainnet));
+        let a = AntiRollback::new(
+            Network::Mainnet,
+            pq1(),
+            Box::new(SharedStorage(storage.clone())),
+        );
+        let b = AntiRollback::new(
+            Network::Mainnet,
+            pq1(),
+            Box::new(SharedStorage(storage.clone())),
+        );
+        std::thread::scope(|scope| {
+            let ta = scope.spawn(|| {
+                a.accept_envelope(&EnvelopeCandidate::new(1, 0, 2, 1, &doc).at_time(1_000, 1_000))
+            });
+            let tb = scope.spawn(|| {
+                b.accept_envelope(&EnvelopeCandidate::new(1, 0, 3, 1, &doc).at_time(2_000, 2_000))
+            });
+            let (ra, rb) = (ta.join().unwrap(), tb.join().unwrap());
+            // Both may win in either order; the loser of (1, 2) after (1, 3) is a rollback.
+            assert!(
+                ra.is_ok()
+                    || ra == Err(RollbackError::Rollback)
+                    || ra == Err(RollbackError::ClockBehind),
+                "{ra:?}"
+            );
+            rb.unwrap();
+        });
+        let end = AntiRollback::new(
+            Network::Mainnet,
+            pq1(),
+            Box::new(SharedStorage(storage.clone())),
+        )
+        .state()
+        .unwrap();
+        assert_eq!(end.position(), Some((1, 3)));
+        assert_eq!(end.time_floor(), 2_000);
+        assert_eq!(
+            storage.load().unwrap().unwrap()[BLOB_MAGIC.len()],
+            BLOB_FORMAT
+        );
+    }
+
+    #[test]
+    fn the_blob_round_trips_and_any_damage_is_refused() {
         let doc = both();
         let (m, storage) = machine(pq1());
         m.accept_envelope(&EnvelopeCandidate::new(u64::MAX, 3, u64::MAX, 1, &doc))
@@ -1023,7 +1368,8 @@ mod tests {
         let mut longer = blob.clone();
         longer.push(0);
         assert!(RollbackState::decode(&longer).is_none());
-        // A corrupt blob is no state: the compiled floors apply, and the next write replaces it.
+        // A blob that is no state is refused, read or write, and never written over; once the
+        // application clears it, the compiled floors apply and the next write stores a state.
         let corrupt = Arc::new(MemoryRollbackStorage::new());
         corrupt.compare_and_swap(0, b"not a blob at all").unwrap();
         let m = AntiRollback::new(
@@ -1031,6 +1377,22 @@ mod tests {
             pq1(),
             Box::new(SharedStorage(corrupt.clone())),
         );
+        assert_eq!(m.state(), Err(RollbackError::UnreadableState));
+        assert_eq!(
+            m.accept_envelope(&EnvelopeCandidate::new(1, 0, 0, 1, &doc)),
+            Err(RollbackError::UnreadableState)
+        );
+        assert_eq!(
+            corrupt.load().unwrap().as_deref(),
+            Some(&b"not a blob at all"[..])
+        );
+        for damaged in [&blob[..blob.len() - 1], &longer[..]] {
+            let s = Arc::new(MemoryRollbackStorage::new());
+            s.compare_and_swap(0, damaged).unwrap();
+            let m = AntiRollback::new(Network::Mainnet, pq1(), Box::new(SharedStorage(s)));
+            assert_eq!(m.state(), Err(RollbackError::UnreadableState));
+        }
+        *corrupt.blob.lock().unwrap() = None;
         assert_eq!(m.state().unwrap(), RollbackState::INITIAL);
         assert_eq!(m.effective_floor().unwrap(), PqFloor::Pq1);
         m.accept_envelope(&EnvelopeCandidate::new(1, 0, 0, 1, &doc))

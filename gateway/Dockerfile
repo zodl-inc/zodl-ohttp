@@ -12,13 +12,14 @@ RUN apk add --no-cache musl-dev openssl-dev openssl-libs-static pkgconfig
 # Build context: the repository root (the integrations crate is a path dependency).
 WORKDIR /build
 
-# Cache dependencies (manifests only, stub sources). The manifest names a benchmark target
-# (`[[bench]] decap`), which must exist for cargo to read it: a stub, kept for both builds
+# Cache dependencies (manifests only, stub sources). The manifest names benchmark targets
+# (`[[bench]] decap`, `sign_v2`), which must exist for cargo to read it: stubs, kept for both builds
 # (no benchmark is built into the image).
 COPY integrations/Cargo.toml integrations/Cargo.lock ./integrations/
 COPY gateway/Cargo.toml gateway/Cargo.lock ./gateway/
 RUN mkdir -p integrations/src gateway/src gateway/benches && \
     echo "fn main() {}" > gateway/benches/decap.rs && \
+    echo "fn main() {}" > gateway/benches/sign_v2.rs && \
     echo "pub fn placeholder() {}" > integrations/src/lib.rs && \
     echo "fn main() {}" > gateway/src/main.rs && \
     echo "pub fn placeholder() {}" > gateway/src/lib.rs && \

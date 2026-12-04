@@ -25,7 +25,7 @@ use std::process::Command;
 const SECRET_VALUE: &str = "1:5ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7";
 
 /// The variables of the secret settings.
-const SECRETS: [&str; 9] = [
+const SECRETS: [&str; 10] = [
     "HPKE_KEYS",
     "HPKE_PRIVATE_KEY",
     "HPKE_ACCEPT_ONLY_KEYS",
@@ -35,6 +35,7 @@ const SECRETS: [&str; 9] = [
     "FLEXA_PUBLISHABLE_KEY",
     "REPLAY_WRITE_FORWARD_SECRET",
     "WRITE_FORWARD_SECRETS",
+    "CONFIGS_SIGNING_V2_KEYS",
 ];
 
 const MISSING: &str = "/nonexistent/ohttp-key-environment-test.toml";

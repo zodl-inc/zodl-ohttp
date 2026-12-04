@@ -1758,6 +1758,7 @@ fn state(config: crate::config::Config) -> Arc<crate::AppState> {
         flights,
         sources,
         signing: None,
+        signing_v2: None,
         lwd_semaphore,
         global_semaphore: Arc::new(Semaphore::new(256)),
         cache_get_semaphore: Arc::new(Semaphore::new(64)),

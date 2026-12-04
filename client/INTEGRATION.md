@@ -281,9 +281,17 @@ persist nothing for it. For a diagnostics screen, `config.relay_weights()` gives
 
    The anti-rollback state (`AntiRollback`, behind the unstable feature
    `unstable-anti-rollback`, kept through the application's `RollbackStorage`, a durable
-   compare-and-swap of an opaque blob in app-private storage, one storage per network) is for the
-   next version of the signed document, which carries the generations and the signed floor it
-   checks; nothing feeds it yet.
+   compare-and-swap of an opaque blob in app-private storage, one storage per network) is fed by
+   the version 2 envelope: `client.with_envelope_v2(EnvelopeV2Keys::new(&[(ed25519, slh_dsa)])?,
+   Arc::new(AntiRollback::new(network, CompiledFloors::new(PqFloor::Pq1, min_generation),
+   storage)))` makes the client fetch `/ohttp-configs/signed/v2` only and accept an envelope only
+   when both signatures verify with the configured pair of its signing generation and the state
+   accepts it (persisted first). The keys, the floor and the minimum generation come from the
+   application's release, never from the network. The DNS last-resort source of such a client
+   is the version 2 manifest and parts (`EnvelopeV2Manifest`), handed to
+   `client.accept_envelope_v2_from_dns(&envelope)`; never the version 1 record. The state's
+   time floor refuses an older envelope after the device clock was set back; a first start with
+   an empty state relies on the device clock and the release's compiled floors.
 
 The network of a gateway host comes from the configuration
 (`NetworkRule::KnownHosts.network_for(&networks, host)`), never from the host name.
