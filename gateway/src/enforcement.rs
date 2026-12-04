@@ -275,117 +275,16 @@ pub fn truncate_relay_id(relay_id: &str) -> String {
     )
 }
 
-/// Whether a body read error of `axum::body::to_bytes` is the size limit, not a broken stream.
-pub fn body_too_large(error: &axum::Error) -> bool {
-    std::iter::successors(std::error::Error::source(error), |s| s.source())
-        .any(|s| s.is::<http_body_util::LengthLimitError>())
-}
-
-/// How long the whole request body may take to arrive (`read_body`). The handler holds an
+/// How long the whole request body may take to arrive (`admission::read_body`). The handler holds an
 /// in-flight permit while it reads, so a sender that trickles bytes must not be able to keep a
 /// permit for longer than this. One deadline for the body, not per byte: even the 10 MiB cap fits
 /// at ~2.8 Mbit/s, and a real Encapsulated Request is a few KiB (the relay forwards it at line
 /// rate), so only a sender that stalls or trickles is refused.
 pub const BODY_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Why `read_body` returned no body.
-#[derive(Debug)]
-pub enum BodyReadError {
-    /// More than the limit: outer 413.
-    TooLarge(axum::Error),
-    /// The stream broke before the end: outer 400 `body_unreadable`.
-    Unreadable(axum::Error),
-    /// The end did not arrive within the deadline: outer 400 `body_unreadable`.
-    TimedOut,
-}
-
-impl std::fmt::Display for BodyReadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            BodyReadError::TooLarge(e) | BodyReadError::Unreadable(e) => write!(f, "{e}"),
-            BodyReadError::TimedOut => write!(
-                f,
-                "request body not received within {} s",
-                BODY_READ_DEADLINE.as_secs()
-            ),
-        }
-    }
-}
-
-/// The whole request body, at most `limit` bytes, complete within `deadline` (one deadline for the
-/// body, not per frame). On expiry the body is dropped, which closes the request stream.
-pub async fn read_body(
-    body: axum::body::Body,
-    limit: usize,
-    deadline: std::time::Duration,
-) -> Result<bytes::Bytes, BodyReadError> {
-    match tokio::time::timeout(deadline, axum::body::to_bytes(body, limit)).await {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(e)) if body_too_large(&e) => Err(BodyReadError::TooLarge(e)),
-        Ok(Err(e)) => Err(BodyReadError::Unreadable(e)),
-        Err(_elapsed) => Err(BodyReadError::TimedOut),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn a_stalled_body_is_refused_at_the_deadline_not_before() {
-        use futures_util::StreamExt;
-        // One frame now, then nothing: the sender holds the connection open without finishing.
-        let stalled = axum::body::Body::from_stream(
-            futures_util::stream::once(async {
-                Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"abc"))
-            })
-            .chain(futures_util::stream::pending()),
-        );
-        let read = tokio::spawn(read_body(stalled, 1024, BODY_READ_DEADLINE));
-        // Just inside the deadline the read is still waiting for the rest of the body.
-        tokio::time::sleep(BODY_READ_DEADLINE - std::time::Duration::from_millis(1)).await;
-        assert!(!read.is_finished());
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        assert!(matches!(read.await.unwrap(), Err(BodyReadError::TimedOut)));
-
-        // A complete body is returned whole, well before the deadline.
-        let complete = axum::body::Body::from(vec![7u8; 20]);
-        let bytes = read_body(complete, 1024, BODY_READ_DEADLINE).await.unwrap();
-        assert_eq!(bytes.len(), 20);
-
-        // The two other failures keep their own classes.
-        let big = axum::body::Body::from(vec![0u8; 20]);
-        assert!(matches!(
-            read_body(big, 10, BODY_READ_DEADLINE).await,
-            Err(BodyReadError::TooLarge(_))
-        ));
-        let broken = axum::body::Body::from_stream(futures_util::stream::iter(vec![Err::<
-            bytes::Bytes,
-            std::io::Error,
-        >(
-            std::io::Error::other("connection reset"),
-        )]));
-        assert!(matches!(
-            read_body(broken, 10, BODY_READ_DEADLINE).await,
-            Err(BodyReadError::Unreadable(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn only_the_size_limit_is_a_body_too_large() {
-        let big = axum::body::Body::from(vec![0u8; 20]);
-        let err = axum::body::to_bytes(big, 10).await.unwrap_err();
-        assert!(body_too_large(&err));
-
-        let broken = axum::body::Body::from_stream(futures_util::stream::iter(vec![Err::<
-            bytes::Bytes,
-            std::io::Error,
-        >(
-            std::io::Error::other("connection reset"),
-        )]));
-        let err = axum::body::to_bytes(broken, 10).await.unwrap_err();
-        assert!(!body_too_large(&err));
-    }
 
     #[test]
     fn test_check_block_range_allows_small_span() {

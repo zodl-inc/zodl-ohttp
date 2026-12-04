@@ -24,7 +24,7 @@ use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
 use rand_core::{CryptoRng, RngCore};
 use sha2::{Digest, Sha256};
-use zodl_ohttp_client::{ChunkedResponseOpener, KeyConfig};
+use zodl_ohttp_client::{ChunkedResponseOpener, KeyConfig, PqFloor, SuiteKeyConfig};
 use zodl_ohttp_gateway::{
     block_cache::{BlockRangeRequest, GET_BLOCK_RANGE_PATH},
     chunked_stream::ChunkSealer,
@@ -129,6 +129,60 @@ pub fn seal_request(plaintext: &[u8]) -> (Vec<u8>, ChunkedResponseOpener) {
         &mut FixedRng(0x9e37_79b9_7f4a_7c15),
     )
     .expect("sealing to the gateway's key")
+}
+
+/// The hybrid (MLKEM1024-P384) key the fuzz gateway also holds, its id and 32-byte seed.
+pub const HYBRID_KEY_ID: u8 = 9;
+pub const HYBRID_SEED_HEX: &str =
+    "00000000000000000000000000000000000000000000000000000000000000b9";
+
+/// A gateway key state with the classic key and the hybrid one.
+pub fn hybrid_key_state() -> &'static KeyState {
+    static KEYS: OnceLock<KeyState> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        KeyState::from_keys(
+            &[
+                (KEY_ID, PRIVATE_KEY_HEX.to_string()),
+                (
+                    HYBRID_KEY_ID,
+                    format!("mlkem1024-p384.hpkepq04:{HYBRID_SEED_HEX}"),
+                ),
+            ],
+            &[],
+        )
+        .expect("the fuzz hybrid key")
+    })
+}
+
+/// The client's configuration of the hybrid key.
+pub fn hybrid_key_config() -> &'static SuiteKeyConfig {
+    static CONFIG: OnceLock<SuiteKeyConfig> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        SuiteKeyConfig::select(&hybrid_key_state().public_config_all(), PqFloor::Pq1)
+            .expect("the gateway's own hybrid key configuration")
+    })
+}
+
+/// `plaintext` sealed to the hybrid key, deterministically.
+pub fn seal_hybrid_request(plaintext: &[u8]) -> (Vec<u8>, ChunkedResponseOpener) {
+    zodl_ohttp_client::encapsulate_chunked_request_for_with_rng(
+        hybrid_key_config(),
+        plaintext,
+        &mut FixedRng(0x9e37_79b9_7f4a_7c15),
+    )
+    .expect("sealing to the gateway's hybrid key")
+}
+
+/// [`decapsulate`] by the gateway that holds both keys.
+pub fn decapsulate_hybrid(sealed: &[u8]) -> anyhow::Result<(Vec<u8>, ResponseContext)> {
+    let opened =
+        zodl_ohttp_gateway::ohttp_chunked::open_chunked_request(sealed, hybrid_key_state())?;
+    assert_eq!(
+        opened.replay_id,
+        <[u8; 32]>::from(sha2::Sha256::digest(sealed)),
+        "the replay identity of an accepted request is the SHA-256 of its bytes"
+    );
+    Ok((opened.plaintext, opened.response_ctx))
 }
 
 pub fn block_on<F: std::future::Future>(future: F) -> F::Output {

@@ -42,6 +42,7 @@ use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+mod admission;
 mod backfill;
 mod block_cache;
 mod cache;
@@ -86,10 +87,16 @@ mod write_forward;
 mod signing;
 use config::Config;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     // The command line: no flag serves; `backfill`; the configuration file actions, which
     // print and exit (diagnostics on stderr).
+    // `zodl-ohttp-gateway keygen ...`: generate a hybrid HPKE key into a file and exit.
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if let Some(code) = hpke::keygen_command(&args) {
+        std::process::exit(code);
+    }
     let command = match config_source::Command::parse(std::env::args_os()) {
         Ok(command) => command,
         Err(usage) => {
@@ -97,6 +104,16 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(2);
         }
     };
+    // Secrets come from secret files only: a secret variable in the environment refuses the
+    // start, checked here on the one thread of the process, before the runtime exists.
+    config_source::refuse_secret_environment(&command.cli.action)?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(command))
+}
+
+async fn run(command: config_source::Command) -> anyhow::Result<()> {
     let cli = command.cli.clone();
     if !matches!(
         cli.action,
@@ -140,9 +157,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // The configuration: the files of the command line, and nothing else.
-    let policy_source = config_source::install_command(&command)?;
+    let mut policy_source = config_source::install_command(&command)?;
 
-    let config = Config::from_env()?;
+    let mut config = Config::from_env()?;
     config_source::report(&policy_source);
     // Multi-origin settings (ORIGIN_ID, REPLAY_PEER_URLS, ...): all inert when unset.
     let origin = origin::OriginSettings::from_env()?;
@@ -358,10 +375,15 @@ async fn main() -> anyhow::Result<()> {
     let hpke_state = if config.mode == "ohttp" {
         // HPKE_KEYS (or HPKE_PRIVATE_KEY) is required: settings::startup_checks.
         let ks = hpke::KeyState::new(&config)?;
+        // The keys live on in the key state only: wiped from the configuration and from the
+        // settings in force.
+        config.scrub_hpke_keys();
+        config_source::wipe_hpke_key_settings(Some(&mut policy_source));
         info!(
             network = %config.network,
             origin = origin.label(),
             key_config_fingerprint = %ks.fingerprint(),
+            key_config_all_fingerprint = %ks.fingerprint_all(),
             key_ids = ?ks.key_ids(),
             accept_only_key_ids = ?ks.accept_only_key_ids(),
             "HPKE key configuration loaded (fingerprint = sha256(/ohttp-configs)[..8]; must match on every origin)"
@@ -682,6 +704,15 @@ async fn main() -> anyhow::Result<()> {
             &ks.fingerprint(),
             signing_state.as_ref().map(|s| s.key_id()).as_deref(),
         );
+        for (key_id, suite, advertised, fingerprint) in ks.key_fingerprints() {
+            health::record_hpke_key_info(
+                &config.network,
+                key_id,
+                suite.label(),
+                advertised,
+                &fingerprint,
+            );
+        }
     }
     let lwd_semaphore = Arc::new(Semaphore::new(config.max_inflight_lwd));
 
@@ -1265,7 +1296,7 @@ pub struct AppState {
 }
 
 /// Largest Encapsulated Request the gateway reads (ZIP: Gateways and Relays accept at least 10 MiB).
-const MAX_ENCAPSULATED_REQUEST_BYTES: usize = 10 * 1024 * 1024;
+const MAX_ENCAPSULATED_REQUEST_BYTES: usize = ohttp_chunked::MAX_ENCAPSULATED_REQUEST_BYTES;
 
 /// Builds the one kind of answer the gateway gives once a request has been opened: a chunked
 /// OHTTP response (`message/ohttp-chunked-res`) sealed under the request's context, streamed
@@ -1277,6 +1308,9 @@ struct ChunkedResponder {
     network: String,
     /// Whether the final chunk is padded (padding.rs); set again once the inner path is known.
     pad: bool,
+    /// MAX_UPSTREAM_RESPONSE_BYTES: the encoder keeps room for what the upstream may still send
+    /// when it decides a stall flush.
+    content_limit: usize,
     /// The request's MAX_INFLIGHT_REQUESTS permit, released when the response body ends.
     permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -1334,6 +1368,7 @@ impl ChunkedResponder {
             flush: Duration::from_millis(config.chunk_flush_ms),
             network: config.network.clone(),
             pad: padding::mode().pads(None),
+            content_limit: config.max_upstream_response_bytes,
             permit,
         }
     }
@@ -1371,8 +1406,11 @@ impl ChunkedResponder {
             self.flush,
             self.network,
             self.pad,
+            self.content_limit,
         );
         let permit = self.permit;
+        // The request's `kem` label goes with the body, which is polled after the handler.
+        let body = health::carry_request_kem(body);
         let body = async_stream::stream! {
             let _permit = permit;
             let mut body = Box::pin(body);
@@ -1665,13 +1703,40 @@ async fn ohttp_configs_signed_handler(
 
 /// Decapsulate the Encapsulated Request `body` (`ohttp_chunked`): the plaintext, the context
 /// its answer is sealed under and its replay identity, or the outer answer when it cannot be
-/// opened (503 without HPKE keys, 400 otherwise; neither can be encrypted).
-fn open_request(
-    state: &AppState,
-    body: &bytes::Bytes,
+/// opened (503 without HPKE keys or when it is not admitted, 400 otherwise; none can be
+/// encrypted).
+async fn open_request(
+    state: &Arc<AppState>,
+    body: &admission::ChargedBody,
     request_id: Uuid,
     network: &str,
     relay: &str,
+) -> Result<ohttp_chunked::OpenedRequest, axum::response::Response> {
+    open_request_with(
+        state,
+        body,
+        request_id,
+        network,
+        relay,
+        admission::SuiteSlots::global(),
+    )
+    .await
+}
+
+/// [`open_request`] under the decapsulation bound `slots`.
+///
+/// In this order: the cheap checks of `ohttp_chunked::precheck` (header, suite, key id, the
+/// exact `Nenc` length, the shortest request), which refuse a request that names nothing the
+/// gateway holds before it waits for anything; then a decapsulation slot (a bounded, timed
+/// wait, else the outer 503); then the KEM work and the opening of every chunk on a blocking
+/// thread, so the runtime's workers stay free however many hybrid requests arrive.
+async fn open_request_with(
+    state: &Arc<AppState>,
+    body: &admission::ChargedBody,
+    request_id: Uuid,
+    network: &str,
+    relay: &str,
+    slots: &'static admission::SuiteSlots,
 ) -> Result<ohttp_chunked::OpenedRequest, axum::response::Response> {
     let Some(hpke_state) = &state.hpke else {
         warn!(
@@ -1684,19 +1749,91 @@ fn open_request(
         );
         return Err((StatusCode::SERVICE_UNAVAILABLE, "OHTTP mode disabled").into_response());
     };
-    // `body` is bounded by `MAX_ENCAPSULATED_REQUEST_BYTES` (`enforcement::read_body`).
-    match ohttp_chunked::open_chunked_request(body, hpke_state) {
-        Ok(v) => Ok(v),
-        Err(e) => {
+    let refused = |e: anyhow::Error| {
+        warn!(
+            request_id = %request_id,
+            network = %network,
+            error = %e,
+            "OHTTP decapsulation failed"
+        );
+        health::record_decrypt_error();
+        health::record_request_detailed(
+            "decrypt_error",
+            "ohttp",
+            network,
+            "ohttp",
+            "-",
+            400,
+            "-",
+            "-",
+            "other",
+            relay,
+        );
+        health::record_upstream_error(network, "-", "decrypt");
+        (
+            StatusCode::BAD_REQUEST,
+            [("Content-Type", "text/plain")],
+            "Bad Request",
+        )
+            .into_response()
+    };
+    let suite = ohttp_chunked::precheck(body.bytes(), hpke_state).map_err(&refused)?;
+    let permit = match slots.for_suite(suite).admit().await {
+        Ok(permit) => permit,
+        Err(why) => {
             warn!(
                 request_id = %request_id,
                 network = %network,
-                error = %e,
-                "OHTTP decapsulation failed"
+                reason = why.label(),
+                "Encapsulated request not admitted to decapsulation"
             );
-            health::record_decrypt_error();
+            health::record_admission_rejected(network, why.label());
             health::record_request_detailed(
-                "decrypt_error",
+                "gateway_busy",
+                "ohttp",
+                network,
+                "ohttp",
+                "-",
+                503,
+                "-",
+                "-",
+                "other",
+                relay,
+            );
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                [("Content-Type", "text/plain"), ("Retry-After", "1")],
+                "Gateway busy",
+            )
+                .into_response());
+        }
+    };
+    let started = Instant::now();
+    let (task_state, task_body) = (state.clone(), body.clone());
+    let opened = tokio::task::spawn_blocking(move || {
+        // The slot and the body's budget charge are held until the work is done, also when the
+        // request goes away meanwhile.
+        let _permit = permit;
+        let keys = task_state.hpke.as_ref().expect("checked above");
+        ohttp_chunked::open_chunked_request(task_body.bytes(), keys)
+    })
+    .await;
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(join) => {
+            // The decapsulation itself failed (a panic on this input, or the runtime shutting
+            // down): the same outer 400 to the relay, but counted and logged as what it is, so a
+            // crash on some input is not lost among bad requests.
+            tracing::error!(
+                request_id = %request_id,
+                network = %network,
+                kem = suite.label(),
+                panic = join.is_panic(),
+                "OHTTP decapsulation task failed"
+            );
+            health::observe_decapsulate(network, suite.label(), false, started.elapsed());
+            health::record_request_detailed(
+                "decapsulate_task_failed",
                 "ohttp",
                 network,
                 "ohttp",
@@ -1707,14 +1844,21 @@ fn open_request(
                 "other",
                 relay,
             );
-            health::record_upstream_error(network, "-", "decrypt");
-            Err((
+            return Err((
                 StatusCode::BAD_REQUEST,
                 [("Content-Type", "text/plain")],
                 "Bad Request",
             )
-                .into_response())
+                .into_response());
         }
+    };
+    health::observe_decapsulate(network, suite.label(), opened.is_ok(), started.elapsed());
+    match opened {
+        Ok(v) => {
+            health::set_request_kem(v.response_ctx.suite().label());
+            Ok(v)
+        }
+        Err(e) => Err(refused(e)),
     }
 }
 
@@ -1879,6 +2023,16 @@ enum Entry<'a> {
 }
 
 async fn handle_ohttp(
+    state: Arc<AppState>,
+    headers: axum::http::HeaderMap,
+    body: Body,
+    entry: Entry<'_>,
+) -> axum::response::Response {
+    // Every request counter of this request carries the suite of its key once it is opened.
+    health::with_request_kem(handle_ohttp_request(state, headers, body, entry)).await
+}
+
+async fn handle_ohttp_request(
     state: Arc<AppState>,
     headers: axum::http::HeaderMap,
     body: Body,
@@ -2098,43 +2252,86 @@ async fn handle_ohttp(
         }
     };
 
+    let too_large = |declared: Option<usize>| {
+        warn!(
+            request_id = %request_id,
+            network = %network,
+            declared = ?declared,
+            limit = MAX_ENCAPSULATED_REQUEST_BYTES,
+            "Encapsulated request too large"
+        );
+        health::record_request_detailed(
+            "request_too_large",
+            "ohttp",
+            &network,
+            "ohttp",
+            "-",
+            413,
+            "-",
+            "-",
+            "other",
+            relay_name,
+        );
+        (StatusCode::PAYLOAD_TOO_LARGE, "Request entity too large").into_response()
+    };
+    // A declared length over the cap is refused before anything is read. A declared length is
+    // never reserved: the budget below is charged by what arrives.
+    let declared = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|len| len > MAX_ENCAPSULATED_REQUEST_BYTES as u64) {
+        return too_large(declared.map(|len| usize::try_from(len).unwrap_or(usize::MAX)));
+    }
+
     // The body is read only now, after relay authentication: 413 for more than 10 MiB (ZIP
     // "Outer response contract"), never to a sender that did not authenticate (unless
-    // ALLOW_UNAUTHENTICATED_RELAY=1). The whole body must
-    // arrive within BODY_READ_DEADLINE (30 s), else 400 like any other unreadable body: the permit
-    // taken above is released with the early return.
-    let body = match enforcement::read_body(
+    // ALLOW_UNAUTHENTICATED_RELAY=1). The whole body must arrive within BODY_READ_DEADLINE
+    // (30 s) with no gap of BODY_IDLE_TIMEOUT (10 s), else 400 like any other unreadable body:
+    // the permit taken above is released with the early return. The request body bytes the
+    // process holds at once are bounded (admission.rs): the body's buffer is charged as it
+    // grows with the frames that arrive, and the outer 503 refuses the request when it does
+    // not fit (small bodies draw on a reserved share first). `charged` holds the charge until
+    // the handler returns; a copy moved into a decapsulation keeps it as long.
+    let charged = match admission::read_body(
         body,
         MAX_ENCAPSULATED_REQUEST_BYTES,
         enforcement::BODY_READ_DEADLINE,
+        admission::BodyBudget::global(),
     )
     .await
     {
         Ok(b) => b,
-        Err(enforcement::BodyReadError::TooLarge(e)) => {
+        Err(admission::BodyReadError::TooLarge { .. }) => return too_large(None),
+        Err(admission::BodyReadError::OverBudget) => {
             warn!(
                 request_id = %request_id,
                 network = %network,
-                error = %e,
-                "Encapsulated request too large"
+                "Request body budget exhausted"
             );
+            health::record_admission_rejected(&network, admission::Refusal::BodyBudget.label());
             health::record_request_detailed(
-                "request_too_large",
+                "gateway_busy",
                 "ohttp",
                 &network,
                 "ohttp",
                 "-",
-                413,
+                503,
                 "-",
                 "-",
                 "other",
                 relay_name,
             );
-            return (StatusCode::PAYLOAD_TOO_LARGE, "Request entity too large").into_response();
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [("Content-Type", "text/plain"), ("Retry-After", "1")],
+                "Gateway busy",
+            )
+                .into_response();
         }
         Err(e) => {
-            // A body that could not be read (the sender went away, or did not finish within the
-            // deadline) is not a size violation.
+            // A body that could not be read (the sender went away, stalled, or did not finish
+            // within the deadline) is not a size violation.
             warn!(request_id = %request_id, network = %network, error = %e, "Encapsulated request unreadable");
             health::record_request_detailed(
                 "body_unreadable",
@@ -2151,6 +2348,7 @@ async fn handle_ohttp(
             return (StatusCode::BAD_REQUEST, "Request body unreadable").into_response();
         }
     };
+    let body = charged.bytes().clone();
 
     // Privacy audit (LOG_OUTER_HEADER_NAMES=1): which outer headers does the relay let through?
     // Names only, sorted, lowercase; values are never logged.
@@ -2201,7 +2399,7 @@ async fn handle_ohttp(
     // forwarded WRITE this gateway cannot open (keys that differ from the read origin's, e.g.
     // during a rotation) is answered before any replay entry exists, so the read origin can
     // still decide it itself.
-    let opened = match open_request(&state, &body, request_id, &network, relay_name) {
+    let opened = match open_request(&state, &charged, request_id, &network, relay_name).await {
         Ok(v) => v,
         Err(response) => return response,
     };
@@ -3682,15 +3880,33 @@ mod handler_tests {
 
     /// The inner response: (status, every header and trailer as `name: value`, body).
     fn open(enc: &[u8], secret: &[u8], wire: &[u8]) -> (u64, String, Vec<u8>) {
-        let (response_nonce, mut rest) = wire.split_at(hpke::N_N.max(hpke::N_K));
+        open_suite(enc, secret, wire, false)
+    }
+
+    /// [`open`] under the classic or (`hybrid`) the hybrid suite: a 32-byte response nonce,
+    /// HKDF-SHA384 and AES-256-GCM.
+    fn open_suite(enc: &[u8], secret: &[u8], wire: &[u8], hybrid: bool) -> (u64, String, Vec<u8>) {
+        let nonce_len = if hybrid { 32 } else { hpke::N_N.max(hpke::N_K) };
+        let (response_nonce, mut rest) = wire.split_at(nonce_len);
         let mut salt = enc.to_vec();
         salt.extend_from_slice(response_nonce);
-        let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), secret);
-        let mut key = [0u8; hpke::N_K];
-        hkdf.expand(b"key", &mut key).unwrap();
         let mut base_nonce = [0u8; hpke::N_N];
-        hkdf.expand(b"nonce", &mut base_nonce).unwrap();
-        let cipher = aes_gcm::Aes128Gcm::new_from_slice(&key).unwrap();
+        type Open = Box<dyn Fn(&[u8], Payload) -> Result<Vec<u8>, aes_gcm::Error>>;
+        let decrypt: Open = if hybrid {
+            let hkdf = hkdf::Hkdf::<sha2::Sha384>::new(Some(&salt), secret);
+            let mut key = [0u8; 32];
+            hkdf.expand(b"key", &mut key).unwrap();
+            hkdf.expand(b"nonce", &mut base_nonce).unwrap();
+            let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).unwrap();
+            Box::new(move |n, p| cipher.decrypt(aes_gcm::Nonce::from_slice(n), p))
+        } else {
+            let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), secret);
+            let mut key = [0u8; hpke::N_K];
+            hkdf.expand(b"key", &mut key).unwrap();
+            hkdf.expand(b"nonce", &mut base_nonce).unwrap();
+            let cipher = aes_gcm::Aes128Gcm::new_from_slice(&key).unwrap();
+            Box::new(move |n, p| cipher.decrypt(aes_gcm::Nonce::from_slice(n), p))
+        };
         let mut plain = Vec::new();
         let mut counter = 0u64;
         loop {
@@ -3701,12 +3917,11 @@ mod handler_tests {
                 let (s, t) = tail.split_at(len as usize);
                 (s, &b""[..], t)
             };
-            let chunk = cipher
-                .decrypt(
-                    aes_gcm::Nonce::from_slice(&chunked_stream::chunk_nonce(&base_nonce, counter)),
-                    Payload { msg: sealed, aad },
-                )
-                .expect("the response opens under the client's keys");
+            let chunk = decrypt(
+                &chunked_stream::chunk_nonce(&base_nonce, counter),
+                Payload { msg: sealed, aad },
+            )
+            .expect("the response opens under the client's keys");
             counter += 1;
             plain.extend_from_slice(&chunk);
             rest = tail;
@@ -3867,6 +4082,308 @@ mod handler_tests {
             write_forward: None,
             config,
         })
+    }
+
+    /// A hybrid request (`hdr || enc || chunk || final chunk`) sealed to the hybrid entry of
+    /// `doc` (the document of every key, hybrid last), and its response secret.
+    fn seal_hybrid(doc: &[u8], request: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use ::hpke::{aead::AesGcm256, kdf::HkdfSha384, kem::MlKem1024P384};
+        let entry = &doc[doc.len() - 1676..];
+        let pk = <MlKem1024P384 as Kem>::PublicKey::from_bytes(&entry[5..5 + 1665]).unwrap();
+        let hdr = [entry[2], 0x00, 0x51, 0x00, 0x02, 0x00, 0x02];
+        let mut info = b"message/bhttp chunked request".to_vec();
+        info.push(0);
+        info.extend_from_slice(&hdr);
+        let (enc, mut ctx) = ::hpke::setup_sender::<AesGcm256, HkdfSha384, MlKem1024P384>(
+            &OpModeS::Base,
+            &pk,
+            &info,
+        )
+        .unwrap();
+        let sealed = ctx.seal(request, b"").unwrap();
+        let fin = ctx.seal(&[], b"final").unwrap();
+        let mut out = hdr.to_vec();
+        out.extend_from_slice(&enc.to_bytes());
+        varint(sealed.len(), &mut out);
+        out.extend_from_slice(&sealed);
+        out.push(0);
+        out.extend_from_slice(&fin);
+        let mut secret = vec![0u8; 32];
+        ctx.export(b"message/bhttp chunked response", &mut secret)
+            .unwrap();
+        (out, enc.to_bytes().to_vec(), secret)
+    }
+
+    /// The keys of the admission tests: classic key 1, hybrid key 9.
+    fn hybrid_config(network: &str) -> Config {
+        let mut config = config(network, NO_PEER, "127.0.0.1:1", "http://127.0.0.1:1");
+        config.hpke_keys = vec![
+            (1, format!("{:064x}", 0xa1u64)),
+            (9, format!("{}:{}", hpke::HYBRID_KEY_TAG, "b2".repeat(32))),
+        ];
+        config
+    }
+
+    /// A flood of invalid requests is refused by the cheap checks before it waits for a
+    /// decapsulation slot (with every slot taken, each still gets its 400 at once), a valid
+    /// request beyond the bounded queue gets the outer 503, and a 7-byte body naming another
+    /// suite gets the suite error, not a length error.
+    #[tokio::test]
+    async fn invalid_requests_never_wait_for_a_decapsulation_slot() {
+        health::init_metrics();
+        let net = "testnet-admission";
+        let state = app_state_with(hybrid_config(net), origin_env("sync", true), None);
+        let keys = state.hpke.as_ref().unwrap();
+        let doc = keys.public_config_all();
+        let slots: &'static admission::SuiteSlots =
+            Box::leak(Box::new(admission::SuiteSlots::new(
+                admission::Decapsulations::new(1, 0, Duration::from_millis(50), "x25519-test"),
+                admission::Decapsulations::new(1, 0, Duration::from_millis(50), "hybrid-test"),
+            )));
+        let hybrid_slots = slots.for_suite(hpke::Suite::MlKem1024P384);
+        let (valid, _, _) = seal_hybrid(&doc, b"a valid hybrid request");
+        let (classic, _, _) = seal(&keys.public_config(), b"a valid classic request");
+
+        // The 7-byte body: the suite is checked before the length.
+        let e = ohttp_chunked::precheck(&[9, 0x00, 0x52, 0, 2, 0, 2], keys).unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "Unsupported HPKE suite kem=0x0052 kdf=0x0002 aead=0x0002"
+        );
+        assert!(ohttp_chunked::precheck(&valid[..7], keys).is_err());
+
+        let held = hybrid_slots.admit().await.unwrap();
+        let mut invalid: Vec<Vec<u8>> = Vec::new();
+        for i in 0..300u32 {
+            let mut body = valid.clone();
+            match i % 5 {
+                0 => body[2] = 0x52,               // another KEM
+                1 => body[0] = 3,                  // an unknown key id
+                2 => body[0] = 1,                  // the hybrid suite to the classic key
+                3 => body.truncate(7 + 1665 - 1),  // `enc` cut short
+                _ => body.truncate(7 + 1665 + 16), // shorter than an empty request
+            }
+            invalid.push(body);
+        }
+        let opened = futures_util::future::join_all(invalid.into_iter().map(|body| {
+            let state = state.clone();
+            async move {
+                open_request_with(
+                    &state,
+                    &admission::ChargedBody::uncharged(bytes::Bytes::from(body)),
+                    Uuid::new_v4(),
+                    net,
+                    "-",
+                    slots,
+                )
+                .await
+                .map(|_| ())
+                .unwrap_err()
+                .status()
+            }
+        }))
+        .await;
+        assert!(
+            opened.iter().all(|s| *s == StatusCode::BAD_REQUEST),
+            "{opened:?}"
+        );
+        assert_eq!(hybrid_slots.waiting(), 0, "no invalid request waited");
+        // A valid request with every slot taken and no room to wait: the outer 503, counted.
+        let before = counter(
+            "ohttp_admission_rejected_total",
+            &[("network", net), ("reason", "decapsulate_queue_full")],
+        );
+        let busy = open_request_with(
+            &state,
+            &admission::ChargedBody::uncharged(bytes::Bytes::from(valid.clone())),
+            Uuid::new_v4(),
+            net,
+            "-",
+            slots,
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            counter(
+                "ohttp_admission_rejected_total",
+                &[("network", net), ("reason", "decapsulate_queue_full")],
+            ),
+            before + 1.0
+        );
+        // The classic suite has slots of its own: with every hybrid slot taken and the hybrid
+        // queue full, a classic request still opens at once.
+        let plaintext = open_request_with(
+            &state,
+            &admission::ChargedBody::uncharged(bytes::Bytes::from(classic.clone())),
+            Uuid::new_v4(),
+            net,
+            "-",
+            slots,
+        )
+        .await
+        .unwrap()
+        .plaintext;
+        assert!(plaintext.starts_with(b"a valid classic"));
+        // The slot free again: both suites open, on blocking threads.
+        drop(held);
+        for body in [valid, classic] {
+            let plaintext = open_request_with(
+                &state,
+                &admission::ChargedBody::uncharged(bytes::Bytes::from(body)),
+                Uuid::new_v4(),
+                net,
+                "-",
+                slots,
+            )
+            .await
+            .unwrap()
+            .plaintext;
+            assert!(plaintext.starts_with(b"a valid"));
+        }
+        assert_eq!(hybrid_slots.available(), 1);
+    }
+
+    /// 26 senders that declare a 10 MiB body each (more than the 256 MiB body budget in all)
+    /// and then stall do not make the gateway refuse a 4 KiB request with the outer 503: a
+    /// declared length reserves nothing, so the request is read and goes on to the next step.
+    #[tokio::test]
+    async fn stalled_declared_uploads_do_not_refuse_a_small_request() {
+        use futures_util::StreamExt;
+        health::init_metrics();
+        let net = "testnet-body-budget";
+        let state = app_state_with(hybrid_config(net), origin_env("sync", true), None);
+        // Room for the stalled senders and the request in the in-flight bound.
+        state.request_semaphore.add_permits(64);
+        let stalled: Vec<_> = (0..26)
+            .map(|_| {
+                let state = state.clone();
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(
+                    "content-type",
+                    ohttp_chunked::CONTENT_TYPE_CHUNKED_REQ.parse().unwrap(),
+                );
+                headers.insert("content-length", (10usize << 20).into());
+                let body = Body::from_stream(
+                    futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"\x01\x00\x20"))
+                    })
+                    .chain(futures_util::stream::pending()),
+                );
+                tokio::spawn(async move {
+                    gateway_handler(
+                        State(state),
+                        axum::extract::ConnectInfo("127.0.0.1:9".parse().unwrap()),
+                        headers,
+                        body,
+                    )
+                    .await
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before = counter(
+            "ohttp_admission_rejected_total",
+            &[("network", net), ("reason", "body_budget")],
+        );
+        // Read past the body budget and decided by the step after it: here the cheap checks
+        // before decapsulation (`precheck`: the bytes name no suite the gateway holds: the outer
+        // 400), not the outer 503 "Gateway busy" of a budget.
+        let (status, answer) = post_sealed(&state, vec![0x5a; 4096]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(answer, b"Bad Request", "read, not refused");
+        assert_eq!(
+            counter(
+                "ohttp_admission_rejected_total",
+                &[("network", net), ("reason", "body_budget")],
+            ),
+            before
+        );
+        for s in &stalled {
+            assert!(!s.is_finished(), "the stalled senders are still being read");
+        }
+        for s in stalled {
+            s.abort();
+        }
+    }
+
+    /// Nothing reaches the upstream before the request's final chunk has opened: a final chunk
+    /// that is missing, altered or followed by more bytes is the outer 400 with no upstream
+    /// call, in both suites; the intact request then goes upstream once.
+    #[tokio::test]
+    async fn nothing_is_forwarded_before_the_final_chunk_opens() {
+        if !store_up("redis://127.0.0.1:6379", "the test Redis").await {
+            return;
+        }
+        health::init_metrics();
+        let (tp, tp_hits) = upstream(true).await;
+        let (lwd, lwd_hits) = upstream(false).await;
+        let mut config = config(
+            "testnet-handler-final",
+            "redis://127.0.0.1:6379/1",
+            &lwd,
+            &tp,
+        );
+        config.hpke_keys = hybrid_config("unused").hpke_keys;
+        // A single origin without replay peers: the request is run, so the upstream is reached.
+        let origin = origin::OriginSettings::parse_env(origin::RawOriginEnv::default()).unwrap();
+        let cache = base_cache(&config, &origin, PEER_WAIT).await;
+        let state = app_state(config, origin, cache);
+        let keys = state.hpke.as_ref().unwrap();
+        let request = |n: usize| {
+            bhttp(
+                "GET",
+                "api.example.com",
+                &format!("/v1/final-{n}-{}", Uuid::new_v4()),
+                "application/json",
+                b"",
+            )
+        };
+        let mut n = 0;
+        for hybrid in [false, true] {
+            let mut seal_one = || {
+                n += 1;
+                if hybrid {
+                    seal_hybrid(&keys.public_config_all(), &request(n)).0
+                } else {
+                    seal(&keys.public_config(), &request(n)).0
+                }
+            };
+            let cases: [(&str, Box<dyn Fn(&mut Vec<u8>)>); 4] = [
+                (
+                    "final chunk altered",
+                    Box::new(|r: &mut Vec<u8>| *r.last_mut().unwrap() ^= 1),
+                ),
+                (
+                    "final chunk missing",
+                    Box::new(|r: &mut Vec<u8>| r.truncate(r.len() - 17)),
+                ),
+                (
+                    "final chunk empty",
+                    Box::new(|r: &mut Vec<u8>| r.truncate(r.len() - 16)),
+                ),
+                (
+                    "bytes after the final chunk",
+                    Box::new(|r: &mut Vec<u8>| r.extend_from_slice(&[0, 0])),
+                ),
+            ];
+            for (what, change) in &cases {
+                let mut sealed = seal_one();
+                change(&mut sealed);
+                let (status, _) = post_sealed(&state, sealed).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{what} (hybrid {hybrid})");
+                assert_eq!(
+                    tp_hits.load(Ordering::SeqCst),
+                    0,
+                    "{what}: nothing forwarded"
+                );
+            }
+        }
+        let (status, _, _) = post(&state, request(0)).await;
+        assert_eq!(status, 200);
+        assert_eq!(tp_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(lwd_hits.load(Ordering::SeqCst), 0);
     }
 
     /// `ohttp_requests_total{relay}`: the `RELAY_SECRETS` entry that authenticated the request, the
@@ -4240,7 +4757,11 @@ mod handler_tests {
     /// Requests that do not decapsulate, each built from `sealed` (one chunk, then the final
     /// one, as `seal` frames it).
     fn malformed(sealed: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
-        let at = 7 + hpke::N_ENC;
+        malformed_at(sealed, 7 + hpke::N_ENC)
+    }
+
+    /// [`malformed`] of a request whose chunks start at `at` (`hdr` and `enc` of its suite).
+    fn malformed_at(sealed: &[u8], at: usize) -> Vec<(&'static str, Vec<u8>)> {
         let (len, rest) = read_varint(&sealed[at..]);
         let prefix = sealed.len() - at - rest.len();
         let chunk_end = at + prefix + len as usize;
@@ -4396,6 +4917,126 @@ mod handler_tests {
         assert_eq!(tp_hits.load(Ordering::SeqCst), 2);
         assert_eq!(replay_entries().await.len(), 2);
         assert_eq!(lwd_hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// [`malformed_at`] for the hybrid suite (`enc` of 1665 bytes), and every longer encoding
+    /// of the chunk length and of the final marker (`40 00`, `80 00 00 00`, `c0 ..`).
+    fn malformed_hybrid(sealed: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        let at = 7 + 1665;
+        let mut cases = malformed_at(sealed, at);
+        let (len, rest) = read_varint(&sealed[at..]);
+        let chunk_end = sealed.len() - rest.len() + len as usize;
+        let minimal = sealed.len() - at - rest.len();
+        for width in [2usize, 4, 8].into_iter().filter(|w| *w > minimal) {
+            let tag = (width.trailing_zeros() as u64) << (8 * width - 2);
+            let mut v = sealed[..at].to_vec();
+            v.extend_from_slice(&(len | tag).to_be_bytes()[8 - width..]);
+            v.extend_from_slice(rest);
+            cases.push(("longer chunk length", v));
+        }
+        for marker in [
+            &[0x40u8, 0x00][..],
+            &[0x80, 0, 0, 0],
+            &[0xc0, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            let mut v = sealed[..chunk_end].to_vec();
+            v.extend_from_slice(marker);
+            v.extend_from_slice(&sealed[chunk_end + 1..]);
+            cases.push(("longer final marker", v));
+        }
+        cases
+    }
+
+    /// The decapsulation before the replay check, for the hybrid suite: every request that does
+    /// not decapsulate (tampered or missing final chunk, any longer length encoding, the cases
+    /// of [`malformed_at`]) is the same outer 400 and creates no replay entry, the intact
+    /// request is admitted once under the SHA-256 of its bytes and is a replay the second time;
+    /// without a security store the malformed ones stay 400 and the intact one is the outer 503.
+    #[tokio::test]
+    async fn the_replay_check_runs_on_the_decapsulated_hybrid_request() {
+        let up = store_up("redis://127.0.0.1:6379", "the test Redis").await;
+        assert!(
+            up || std::env::var_os("CI").is_none(),
+            "the test Redis is required in CI"
+        );
+        if !up {
+            return;
+        }
+        health::init_metrics();
+        let net = format!("testnet-handler-replay-hybrid-{}", Uuid::new_v4().simple());
+        let (tp, tp_hits) = upstream(true).await;
+        let (lwd, lwd_hits) = upstream(false).await;
+        let mut config = config(&net, "redis://127.0.0.1:6379/1", &lwd, &tp);
+        config.hpke_keys = hybrid_config(&net).hpke_keys;
+        let cache = own_store_cache(&config).await;
+        let state = app_state(config.clone(), read_routes_origin(), cache);
+        let doc = state.hpke.as_ref().unwrap().public_config_all();
+        let (sealed, enc, secret) =
+            seal_hybrid(&doc, &third_party_write(&Uuid::new_v4().to_string()));
+        assert_eq!(&sealed[1..3], &[0x00, 0x51]);
+        let cases = malformed_hybrid(&sealed);
+
+        let store = redis::aio::ConnectionManager::new(
+            redis::Client::open("redis://127.0.0.1:6379/1").unwrap(),
+        )
+        .await
+        .unwrap();
+        let replay_entries = || {
+            let mut store = store.clone();
+            let pattern = format!("replay:{net}:*");
+            async move {
+                let keys: Vec<String> = redis::cmd("KEYS")
+                    .arg(pattern)
+                    .query_async(&mut store)
+                    .await
+                    .unwrap();
+                keys
+            }
+        };
+        let mut first: Option<(axum::http::HeaderMap, Vec<u8>)> = None;
+        for (what, bytes) in &cases {
+            let (status, headers, body) = post_outer(&state, bytes.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{what}");
+            let seen = first.get_or_insert_with(|| (headers.clone(), body.clone()));
+            assert_eq!(seen, &(headers, body), "{what}: the same 400");
+        }
+        assert!(replay_entries().await.is_empty(), "no replay entry");
+        assert_eq!(tp_hits.load(Ordering::SeqCst), 0, "no upstream call");
+
+        let (status, wire) = post_sealed(&state, sealed.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let (inner_status, _, body) = open_suite(&enc, &secret, &wire, true);
+        assert_eq!(inner_status, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            replay_entries().await,
+            vec![format!(
+                "replay:{net}:{}",
+                hex::encode(sha2::Sha256::digest(&sealed))
+            )]
+        );
+        let (status, _) = post_sealed(&state, sealed.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "the same bytes again: a replay"
+        );
+        assert_eq!(tp_hits.load(Ordering::SeqCst), 1, "upstream reached once");
+        assert_eq!(lwd_hits.load(Ordering::SeqCst), 0);
+
+        // Without a security store.
+        let state = app_state_with(config, read_routes_origin(), None);
+        for (what, bytes) in &cases {
+            let (status, _, _) = post_outer(&state, bytes.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{what}, no store");
+        }
+        let (status, _, body) = post_outer(&state, sealed).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, b"Replay protection unavailable");
+        assert_eq!(
+            tp_hits.load(Ordering::SeqCst),
+            1,
+            "no upstream call without a store"
+        );
     }
 
     /// Without the security store: a request that does not decapsulate is the outer 400 in

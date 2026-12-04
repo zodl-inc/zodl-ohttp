@@ -20,8 +20,8 @@
 use std::path::Path;
 
 use ohttp_fuzz::{
-    key_state, seal_chunks, seal_request, seal_response, signed_envelope, ALIASES, GATEWAY_HOST,
-    VECTOR_NOW,
+    key_state, seal_chunks, seal_hybrid_request, seal_request, seal_response, signed_envelope,
+    ALIASES, GATEWAY_HOST, VECTOR_NOW,
 };
 use zodl_ohttp_client::{encode_bhttp_request, BhttpRequest, EncodeOptions};
 use zodl_ohttp_gateway::{
@@ -198,6 +198,15 @@ fn main() {
         sealed.push(cat(&[0], &seal_chunks(chunks, last)));
     }
     write(dir, "gateway_chunked_request", &sealed);
+
+    let mut hybrid: Vec<Vec<u8>> = requests
+        .iter()
+        .map(|r| cat(&[0], &seal_hybrid_request(r).0))
+        .collect();
+    hybrid.extend(prefixed(&[2], &requests));
+    hybrid.push(vec![1, 0, 1, 0, 1, 2, 3]);
+    hybrid.push(cat(&[3], &[0x5a; 64]));
+    write(dir, "gateway_hybrid_request", &hybrid);
 
     let frames = [
         rpc_cache::grpc_block_id(3_000_000, &[0x11; 32]),

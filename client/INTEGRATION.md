@@ -232,6 +232,59 @@ persist nothing for it. For a diagnostics screen, `config.relay_weights()` gives
    configuration offering the suite) and cache it until `keys.not_after`
    (`CachePolicy::is_fresh`).
 
+   To speak the post-quantum hybrid suite as well, pick it with
+   `SuiteKeyConfig::select_with(&keys.document, &profile.key_selection, floor)` instead: the
+   strongest suite the document offers (`Suite::PREFERENCE`, hybrid first, wherever the gateway
+   lists it), never one below `floor` (the network's `OhttpConfig::pq_floor()`, `PqFloor::None`
+   unless the application sets one). Then seal with `encapsulate_request_checked(&config, floor,
+   &mut pin, request)`, which encodes the request for the configuration's suite (the hybrid suite
+   pads less, so that its sealed request is as long as a classic one of the same size class),
+   checks the floor (also for a configuration restored from `config.to_bytes()`) and the request's
+   `SuitePin`, and seals; `encapsulate_chunked_request_checked` does the same for bytes already
+   encoded with `encode_request_for_suite(request, config.suite())`. The opener knows the suite's
+   response framing (a 32-byte response nonce). Keep one `SuitePin` per request (`SuitePin::new()`)
+   and pass it to every attempt of that request: an attempt under another suite than the first is
+   refused, so a request is never sent under one suite and then another; across a
+   foreign-function boundary keep `pin.suite()` and rebuild it with `SuitePin::from_suite`. Cache
+   `config.to_bytes()` (33 bytes classic, `HYBRID_KEY_BYTES` hybrid) across a foreign-function
+   boundary if needed. Never seal again under another suite after a refusal: drop the key
+   configuration and fetch it afresh, as for the classic suite. With `PqFloor::Pq1` a document
+   without a hybrid configuration is a failed source; report OHTTP as unavailable, never fall
+   back to the classic suite or to a direct connection on that account.
+
+   A document without a hybrid entry is read exactly as `KeyConfig::select_with` reads it. A
+   document with one (anywhere in it) is read whole and every key of a suite this crate speaks is
+   validated before anything is chosen: one invalid entry refuses the document (report the source
+   as failed; never pick another entry), and so does a hybrid entry that is not exactly the
+   gateway's (one 1665-byte key, HKDF-SHA384 with AES-256-GCM) or a truncated one. The first
+   signed envelope version lists the classic configuration only, so a client with `PqFloor::Pq1`
+   fails closed against it until the gateway serves the next envelope version.
+
+   Nearly all of the hybrid suite's sealing cost is the KEM, which does not depend on the
+   request. A client on slow devices may move it off the request path:
+   `prepare_chunked_request_for(&config)` does that part ahead of time and returns a
+   `PreparedChunkedRequest`, which later seals one request with
+   `seal_request_for(&config, floor, &mut pin, request)` (or `seal_for` for encoded bytes) to the
+   bytes the inline sealing would give, under the configuration, floor and pin current then. Keep a
+   small pool of them per key configuration, filled on background threads; drop the whole pool
+   when the configuration changes (suite, key id or key; `is_for` tells, and `seal_for` refuses a
+   context of another configuration, below the floor or of another suite than the request's pin);
+   keep a context only briefly (drop one whose `age()` is over the pool's limit, seconds to a few
+   minutes) and never persist one (it is the request's secret, zeroized when dropped); drop the
+   pool before the process's memory can be copied (a `fork` without `exec`, a virtual machine or
+   container snapshot, a restored application state): two copies of a context would seal two
+   requests under one key and nonce. When the pool is empty, seal inline with
+   `encapsulate_request_checked(&config, floor, &mut pin, request)`, with the same configuration,
+   floor and pin: never fall back to an unchecked sealing (`seal_unchecked`,
+   `encapsulate_chunked_request_for`) after a refusal of the checked one. A context is single use
+   (every sealing takes it by value; it is neither `Clone` nor `Copy`) and `Send`.
+
+   The anti-rollback state (`AntiRollback`, behind the unstable feature
+   `unstable-anti-rollback`, kept through the application's `RollbackStorage`, a durable
+   compare-and-swap of an opaque blob in app-private storage, one storage per network) is for the
+   next version of the signed document, which carries the generations and the signed floor it
+   checks; nothing feeds it yet.
+
 The network of a gateway host comes from the configuration
 (`NetworkRule::KnownHosts.network_for(&networks, host)`), never from the host name.
 

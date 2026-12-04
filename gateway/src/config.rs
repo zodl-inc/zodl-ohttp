@@ -367,7 +367,11 @@ impl Config {
             .ok()
             .filter(|s| !s.is_empty())
         {
-            Some(raw) => parse_hpke_keys("HPKE_KEYS", &raw)?,
+            Some(raw) => {
+                // The text of the private keys is wiped once parsed.
+                let raw = zeroize::Zeroizing::new(raw);
+                parse_hpke_keys("HPKE_KEYS", &raw)?
+            }
             None => Vec::new(),
         };
 
@@ -470,9 +474,10 @@ impl Config {
             gateway_hosts,
             backends_policy,
             backends_policy_default_allow,
+            // Capped below, with the chunk size known (`chunked_stream::max_response_content`).
             max_upstream_response_bytes: crate::config_source::var("MAX_UPSTREAM_RESPONSE_BYTES")
                 .ok()
-                .and_then(|s| s.parse().ok())
+                .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(64 * 1024 * 1024),
             max_inflight_upstream: crate::config_source::var("MAX_INFLIGHT_UPSTREAM")
                 .ok()
@@ -573,8 +578,19 @@ impl Config {
             &config.network,
             config.max_inflight_per_backend,
         )?;
+        // The suite-independent response cap: a larger body would make a sealed response that
+        // a client refuses under one suite or both.
+        let cap = crate::chunked_stream::max_response_content(config.chunk_size);
+        if config.max_upstream_response_bytes > cap {
+            tracing::warn!(
+                configured = config.max_upstream_response_bytes,
+                cap,
+                "MAX_UPSTREAM_RESPONSE_BYTES above the largest body every client accepts at this CHUNK_SIZE in both suites; capped"
+            );
+        }
         Ok(Self {
             dynamic_hosts,
+            max_upstream_response_bytes: config.max_upstream_response_bytes.min(cap),
             ..config
         })
     }
@@ -682,8 +698,25 @@ pub fn hpke_accept_only_keys_from_env() -> anyhow::Result<Vec<(u8, String)>> {
         .ok()
         .filter(|s| !s.trim().is_empty())
     {
-        Some(raw) => parse_hpke_keys("HPKE_ACCEPT_ONLY_KEYS", &raw),
+        Some(raw) => parse_hpke_keys("HPKE_ACCEPT_ONLY_KEYS", &zeroize::Zeroizing::new(raw)),
         None => Ok(Vec::new()),
+    }
+}
+
+impl Config {
+    /// Wipe and drop the HPKE private keys (`HPKE_KEYS`, `HPKE_PRIVATE_KEY`) once the key state
+    /// holds them: the configuration lives as long as the process, and nothing reads the keys
+    /// from it after `hpke::KeyState::new`.
+    pub fn scrub_hpke_keys(&mut self) {
+        use zeroize::Zeroize;
+        for (_, key) in &mut self.hpke_keys {
+            key.zeroize();
+        }
+        self.hpke_keys.clear();
+        if let Some(key) = &mut self.hpke_private_key {
+            key.zeroize();
+        }
+        self.hpke_private_key = None;
     }
 }
 

@@ -4,7 +4,96 @@
 
 ## Unreleased
 
+No breaking change (a minor release: new public items; the classic suite is byte for byte as
+before).
+
+### Added
+
+- The post-quantum hybrid suite: MLKEM1024-P384 (HPKE KEM `0x0051`, ML-KEM-1024 and P-384, the
+  construction of draft-ietf-hpke-pq-04 with the combiner of draft-irtf-cfrg-concrete-hybrid-kems-03),
+  HKDF-SHA384, AES-256-GCM. `Suite` names both suites; `Suite::PREFERENCE` is the order a client
+  picks in (hybrid first), whatever the order of the gateway's list.
+- `SuiteKeyConfig` (`X25519(KeyConfig)` or `MlKem1024P384(HybridKeyConfig)`) and
+  `SuiteKeyConfig::select` / `select_with`: the strongest suite a key document offers, never one
+  below a `PqFloor`. A document without a hybrid entry is read exactly as `KeyConfig::select_with`
+  reads it (the first usable X25519 entry, nothing after it looked at). A document with one is read
+  whole first (a hybrid entry beyond `max_configs` entries counts, and so does a truncated last entry
+  that names the hybrid KEM: both refuse the document): a malformed entry anywhere refuses it, an
+  entry of the hybrid KEM that is not exactly one 1665-byte key with HKDF-SHA384 and AES-256-GCM
+  refuses it under every layout, and so does any invalid key of a suite this crate speaks (a hybrid key whose ML-KEM half is not canonical or whose P-384 point is compressed,
+  off the curve or the identity; an X25519 key HPKE refuses), whichever entry would be chosen:
+  never a fall back to another entry or suite. `to_bytes` / `from_bytes` (33 bytes classic,
+  unchanged; `HYBRID_KEY_BYTES` hybrid).
+- `encapsulate_chunked_request_for` / `_with_rng`: sealing under the configuration's suite; the
+  response opener (`ChunkedResponseOpener::suite`) reads the suite's 32-byte response nonce
+  (`max(Nn, Nk)`) and derives the AES-256-GCM key with HKDF-SHA384.
+- `encode_request_for_suite` / `encode_bhttp_request_for_suite`: request padding per suite. The
+  hybrid suite pads to the capacity of the same size class (the class less its longer encapsulated
+  key, 1633 bytes, from the complete framing), so a hybrid request is as long on the wire as a
+  classic one of the same class; a message between that capacity and the class goes one class up.
+  `MAX_REQUEST_CONTENT_BYTES`: the largest message either suite accepts (the same in both).
+- `PqFloor` (`none`, `pq1`) and `OhttpConfig::with_pq_floor` / `pq_floor`, `Client::with_pq_floor`
+  / `pq_floor`: with `pq1` a key document without a hybrid configuration is a failed source (OHTTP
+  unavailable, never classic). Default `none`. `Client::with_pq_floor` only raises the floor (the
+  higher of the one it had and the new one) and drops a kept configuration below it; every
+  configuration is checked against the floor before a request is sealed. The signed key document
+  of the first envelope version lists the classic configuration only, so `pq1` fails closed
+  against it until the gateway serves the next envelope version.
+- Feature `unstable-anti-rollback` (off by default, not covered by semantic versioning):
+  `AntiRollback`, the persistent anti-rollback state of a network (signing and key-set generation,
+  revocation floor, signed post-quantum floor, relay weights position), with `RollbackStorage` (the
+  application's durable compare-and-swap store) and, on Unix, `FileRollbackStorage`. Nothing feeds
+  it yet: the signed document that carries these fields comes with a later release.
+- `prepare_chunked_request_for` / `_with_rng` and `PreparedChunkedRequest`: the request-independent
+  part of `encapsulate_chunked_request_for` (the KEM's encapsulation, the HPKE key schedule and the
+  response secret) done ahead of the request, for a pool of sender contexts the caller fills off the
+  request path. `PreparedChunkedRequest::seal_for(config, floor, pin, request)` seals one request
+  with AEAD alone, to the bytes the inline call gives from the same random draws, only for the
+  configuration current at that moment (`is_for`: suite, key id and public key), a suite at or
+  above the `PqFloor` and the suite the request's `SuitePin` holds, else `Error::KeyConfig` and
+  nothing sealed; `seal_request_for` also encodes the request for the context's suite (its
+  padding). `seal_unchecked` skips those checks (for a context sealed right after it was prepared).
+  A context is single use (consumed by every sealing; neither `Clone` nor `Copy`, checked at
+  compile time), `Send` and `Sync`, has a redacted `Debug` and zeroizes its secrets when dropped;
+  `suite()`, `key_id()`, `age()` and `approx_bytes()` describe it. Its HPKE state is boxed, so a
+  context is moved (into and out of a pool) by its pointer and no move leaves a copy of the key
+  schedule behind. `encapsulate_chunked_request_for`
+  and `encapsulate_chunked_request` are now a prepare followed by a seal, byte for byte as before.
+  The crate keeps no pool: the caller drops its contexts when the key configuration changes, keeps
+  them briefly, never persists them, never lets them cross a `fork` or a memory snapshot (two copies
+  of a context would reuse a key and nonce), and seals inline with the checked sealing when it has
+  none.
+- `SuitePin`: the suite of one request across its attempts, for callers without `Client` (the
+  sans-IO path): the first successful sealing pins it, a later attempt under another suite is
+  refused; a sealing that fails (an unusable restored key, a failed random source, a request that
+  cannot be encoded) pins nothing. `Client` uses the same checks.
+  `encapsulate_chunked_request_checked` / `_with_rng` and `encapsulate_request_checked`: the inline
+  sealing with the floor (checked for any configuration, one restored with
+  `SuiteKeyConfig::from_bytes` too) and the pin, the fallback of an empty pool.
+- A sealing draws at most 4096 bytes from its random source: the hybrid suite's ephemeral P-384
+  scalar is drawn by rejection sampling, and a source that only gives rejected values (one that
+  fails into zeros) now ends the sealing with `Error::Seal` instead of drawing forever.
+- The AES-GCM state inside HPKE sender contexts (AES key schedule, GHASH key) is zeroized on drop
+  (the `zeroize` feature of hpke's `aes-gcm`), and so is the AES key schedule of the response
+  ciphers (the `zeroize` features of `aes-gcm` 0.10, `aes`, `ghash` and `polyval`; their GHASH key
+  only on polyval 0.6's software backend, whose hardware backends do not wipe it).
+- `hpke` (`=0.15.2`) and every crate beneath it that computes the hybrid suite (ML-KEM-1024, P-384,
+  SHA3 and SHAKE, HKDF-SHA384, AES-256-GCM and their arithmetic and constant-time crates), and the
+  crates of the response direction (`aes-gcm` 0.10, `hkdf` 0.12, `sha2` 0.10 and those beneath
+  them; the table of `docs/pq-pins.md` in the repository) are pinned exactly: a consumer of the
+  crate resolves the reviewed versions.
+- `tests/vectors/hpke-pq-mlkem1024-p384.json`: the known-answer vectors the hybrid suite is tested
+  against.
+
 ### Changed
+
+- `Client` seals to the hybrid configuration when the key document offers one, and refuses a
+  message above `MAX_REQUEST_CONTENT_BYTES` before encoding it (an outer 413, as before for a
+  sealed request over 10 MiB): in the classic suite that is at most 1633 bytes less than before,
+  at the 10 MiB edge. A retry within one call (after a freshness refusal, or on another relay) is
+  sealed under the suite of the call's first attempt, or not sent (`Error::KeyConfig`).
+- A response chunk counter is capped (`GATEWAY_MAX_SEALED_RESPONSE_BYTES` / 18 + 1 chunks): a
+  longer response fails with `Error::BhttpFormat`, far above any response the gateway sends.
 
 - hpke 0.15 (was 0.13), with no change on the wire: the same suite, key schedule, chunked framing,
   padding and response keys. hpke 0.15 clamps an X25519 private key when it parses it; the public

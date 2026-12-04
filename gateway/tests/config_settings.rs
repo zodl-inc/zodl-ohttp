@@ -1388,71 +1388,46 @@ fn export_config_with_host_writes_the_two_files() {
     let host_out = TempFile::path_for(&format!("export-host-{}.toml", unique()));
     let _cleanup = TempFile(host_out.clone());
     let host_arg = host_out.to_str().unwrap();
-    let (code, common, stderr) = run(&["--export-config", "--host", host_arg], &refs);
+    // A secret setting in the environment refuses the export: the variables named, no value
+    // shown, nothing written.
+    let (code, _, stderr) = run(&["--export-config", "--host", host_arg], &refs);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("secret files only") && stderr.contains("HPKE_KEYS"),
+        "{stderr}"
+    );
+    for secret in secret_values(&vars) {
+        assert!(!stderr.contains(&secret));
+    }
+    assert!(!host_out.exists());
+    // Without them: the policy and every other setting, and no secret setting at all.
+    let public: Vec<(&str, &str)> = refs
+        .iter()
+        .copied()
+        .filter(|(k, _)| !settings::is_secret_variable(k))
+        .collect();
+    let (code, common, stderr) = run(&["--export-config", "--host", host_arg], &public);
     assert_eq!(code, Some(0), "{stderr}");
     let host = std::fs::read_to_string(&host_out).unwrap();
     for secret in secret_values(&vars) {
         assert!(!common.contains(&secret) && !host.contains(&secret) && !stderr.contains(&secret));
     }
+    for var in settings::secret_variables() {
+        let key = format!("{} =", var.to_ascii_lowercase());
+        assert!(!common.contains(&key) && !host.contains(&key), "{var}");
+    }
     assert!(common.contains("\n[settings]\n") && host.starts_with("schema = 1\n"));
     // Without --host the export is the policy alone, as before.
-    let (code, policy_only, _) = run(&["--export-config"], &refs);
+    let (code, policy_only, _) = run(&["--export-config"], &public);
     assert_eq!(code, Some(0));
     assert!(!policy_only.contains("[settings]"));
-    // The export names each secret by the variable that holds it, which the gateway refuses.
-    let common_file = TempFile::new("export-common.toml", &common);
-    let (code, _, stderr) = run(
-        &[
-            "--config",
-            common_file.path(),
-            "--host-config",
-            host_arg,
-            "--check-config",
-        ],
-        &refs,
-    );
-    assert_eq!(code, Some(1));
-    assert!(stderr.contains("files only"), "{stderr}");
-    // With each pointed at a file of its value (and of the new variable the policy export
-    // names), the files pass --check-config, with an empty environment.
-    let mut values: BTreeMap<String, String> = vars.iter().cloned().collect();
-    values.extend(
-        stderr_export_notes(&run(&["--export-config"], &refs).2)
-            .into_iter()
-            .map(|var| (var, "prices-key-fake-1".to_string())),
-    );
-    let (_dir, c, h) = as_files("export", &common, &host, &values);
-    let (code, stdout, stderr) = run(
-        &[
-            "--config",
-            c.as_str(),
-            "--host-config",
-            h.as_str(),
-            "--check-config",
-        ],
-        &[],
-    );
-    assert_eq!(code, Some(0), "{stdout}{stderr}");
-    assert!(stdout.contains("settings OK"), "{stdout}");
     // Never over an existing file.
-    let (code, _, stderr) = run(&["--export-config", "--host", host_arg], &refs);
+    let (code, _, stderr) = run(&["--export-config", "--host", host_arg], &public);
     assert_eq!(code, Some(1));
     assert!(
         stderr.contains("AlreadyExists") || stderr.contains("already exists"),
         "{stderr}"
     );
-}
-
-/// The new variables the policy export names on stderr (`note: secret '<name>' maps to a new
-/// variable <VAR>: ...`).
-fn stderr_export_notes(stderr: &str) -> Vec<String> {
-    stderr
-        .lines()
-        .filter_map(|l| l.strip_prefix("note: secret '"))
-        .filter_map(|l| l.split_once("maps to a new variable "))
-        .filter_map(|(_, rest)| rest.split(':').next())
-        .map(str::to_string)
-        .collect()
 }
 
 #[test]

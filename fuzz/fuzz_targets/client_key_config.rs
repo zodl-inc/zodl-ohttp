@@ -19,7 +19,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use zodl_ohttp_client::{KeyConfig, KeySelection};
+use zodl_ohttp_client::{KeyConfig, KeySelection, PqFloor, SuiteKeyConfig};
 
 fuzz_target!(|data: &[u8]| {
     let library = KeyConfig::select_with(data, &KeySelection::LIBRARY);
@@ -37,4 +37,23 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let _ = KeyConfig::from_bytes(data);
+
+    // The suite-aware selection (hybrid entries of 1665-byte keys included): never a panic, a
+    // choice that survives its byte form, never below the floor, and never the classic entry
+    // when the same document yields a hybrid one under no floor.
+    for selection in [KeySelection::LIBRARY, KeySelection::ANDROID] {
+        let any = SuiteKeyConfig::select_with(data, &selection, PqFloor::None);
+        let pq = SuiteKeyConfig::select_with(data, &selection, PqFloor::Pq1);
+        if let Ok(config) = &any {
+            assert_eq!(
+                SuiteKeyConfig::from_bytes(&config.to_bytes()).as_ref(),
+                Some(config)
+            );
+        }
+        if let Ok(config) = &pq {
+            assert!(PqFloor::Pq1.admits(config.suite()));
+            assert_eq!(any.as_ref().ok(), Some(config), "{selection:?}");
+        }
+    }
+    let _ = SuiteKeyConfig::from_bytes(data);
 });

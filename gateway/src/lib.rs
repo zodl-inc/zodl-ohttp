@@ -15,6 +15,7 @@
 // Commercial licensing: see COMMERCIAL-LICENSE.md.
 
 // Re-export for tests and binary
+pub mod admission;
 pub mod block_cache;
 pub mod cache;
 pub mod coinbase;

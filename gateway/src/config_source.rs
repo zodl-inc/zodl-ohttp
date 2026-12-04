@@ -68,8 +68,69 @@ pub const HOST_FILE_ENV: &str = "GATEWAY_HOST_CONFIG_FILE";
 
 /// The policy in force for the whole process ([`install_command`]).
 static FILE_POLICY: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-/// The settings in force for the whole process ([`install_command`]).
-static FILE_SETTINGS: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+/// The settings in force for the whole process ([`install_command`]). Behind a lock so that the
+/// entries of the HPKE private keys can be wiped once the key state holds them
+/// ([`wipe_hpke_key_settings`]).
+static FILE_SETTINGS: OnceLock<parking_lot::RwLock<BTreeMap<String, String>>> = OnceLock::new();
+
+/// The settings that hold HPKE private keys ([`wipe_hpke_key_settings`]).
+pub const HPKE_KEY_SETTINGS: [&str; 3] = ["HPKE_KEYS", "HPKE_PRIVATE_KEY", "HPKE_ACCEPT_ONLY_KEYS"];
+
+/// Wipe and remove the HPKE private keys from the settings in force and from `installed` (the
+/// files' values kept for the startup report), once the key state holds them: the settings
+/// live as long as the process and nothing reads the keys from them afterwards.
+///
+/// What this cannot reach: buffers the configuration passed through while the files were read
+/// and rendered (the file text, the TOML parser's strings, the rendering of a secret into its
+/// setting) are freed when the load returns but not wiped; the allocator may keep those bytes
+/// until it reuses the memory. The secret files themselves are read into wiping buffers, and
+/// every secret value read is wiped when the load returns.
+pub fn wipe_hpke_key_settings(installed: Option<&mut Installed>) {
+    use zeroize::Zeroize;
+    let wipe = |settings: &mut BTreeMap<String, String>| {
+        for key in HPKE_KEY_SETTINGS {
+            if let Some(mut value) = settings.remove(key) {
+                value.zeroize();
+            }
+        }
+    };
+    if let Some(settings) = FILE_SETTINGS.get() {
+        wipe(&mut settings.write());
+    }
+    if let Some(installed) = installed {
+        wipe(&mut installed.file.settings);
+    }
+}
+
+/// Refuse to start when the environment sets the variable of a secret setting
+/// ([`settings::secret_variables`]: the HPKE private keys `HPKE_KEYS`, `HPKE_PRIVATE_KEY` and
+/// `HPKE_ACCEPT_ONLY_KEYS`, the signing seed `CONFIGS_SIGNING_SEED_HEX`, the relay secrets
+/// `RELAY_SECRET` and `RELAY_SECRETS`, the WRITE forwarding secrets `REPLAY_WRITE_FORWARD_SECRET`
+/// and `WRITE_FORWARD_SECRETS`, the Flexa key `FLEXA_PUBLISHABLE_KEY`) to anything but an empty
+/// or blank value (which counts as unset, as every variable does). Secrets are read from secret
+/// files only (`{ file = "/run/secrets/..." }`); none is ever read from the environment, and a
+/// secret there stays readable for the life of the process (the block of variables the kernel
+/// shows for it, a core dump) and in whatever launched it.
+///
+/// Every action refuses it, `--export-config` included; only `--help` does not, and `keygen`,
+/// which returns before the configuration is looked at and reads no environment. The error names
+/// the variable, never its value. Called by `main` before the runtime is built.
+pub fn refuse_secret_environment(action: &Action) -> Result<()> {
+    if matches!(action, Action::Help) {
+        return Ok(());
+    }
+    let set: Vec<&str> = settings::secret_variables()
+        // An empty or blank variable counts as unset, as every variable does.
+        .filter(|key| std::env::var_os(key).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))
+        .collect();
+    if set.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "the environment sets {}: secrets are read from secret files only (a [secrets] entry of the configuration files, `{{ file = \"/run/secrets/<name>\" }}`), never from the environment; the gateway does not run with a secret there: unset it",
+        set.join(",")
+    )
+}
 
 /// The variables of a [`with_policy`] / [`with_config`] scope.
 struct Scope {
@@ -92,21 +153,21 @@ thread_local! {
 /// that is neither, or that nothing has installed, is not present.
 pub fn var(key: &str) -> Result<String, std::env::VarError> {
     let scoped = SCOPED.with(|s| s.borrow().clone());
-    let map = if POLICY_ENV_KEYS.contains(&key) {
+    let value = if POLICY_ENV_KEYS.contains(&key) {
         scoped
             .as_deref()
             .map(|s| &s.policy)
             .or_else(|| FILE_POLICY.get())
+            .and_then(|m| m.get(key).cloned())
     } else if crate::settings::setting(key).is_some() {
-        scoped
-            .as_deref()
-            .and_then(|s| s.settings.as_ref())
-            .or_else(|| FILE_SETTINGS.get())
+        match scoped.as_deref().and_then(|s| s.settings.as_ref()) {
+            Some(m) => m.get(key).cloned(),
+            None => FILE_SETTINGS.get().and_then(|m| m.read().get(key).cloned()),
+        }
     } else {
         None
     };
-    map.and_then(|m| m.get(key).cloned())
-        .ok_or(std::env::VarError::NotPresent)
+    value.ok_or(std::env::VarError::NotPresent)
 }
 
 /// An entry of the policy in force that is no environment variable (the settings of the
@@ -530,8 +591,13 @@ fn load_files_with(
     let loaded = policy_file::parse(&text).with_context(|| format!("config file {path}"))?;
     // Files only: an `{ env = ... }` secret is refused whether or not the secrets are read.
     check_secret_refs(&loaded.file.secrets).with_context(|| format!("config file {path}"))?;
-    // Every secret is read once, here; the policy and the settings use these values.
-    let mut secret_values: BTreeMap<String, String> = BTreeMap::new();
+    // Every secret is read once, here; the policy and the settings use these values. Wiped when
+    // the load returns (the values live on where they are put in force only).
+    let mut secret_values = scopeguard::guard(BTreeMap::<String, String>::new(), |mut values| {
+        for value in values.values_mut() {
+            zeroize::Zeroize::zeroize(value);
+        }
+    });
     if secrets == Secrets::Require {
         for name in loaded.file.secrets.keys() {
             let v = resolve_secret(&loaded.file, name, secrets)
@@ -814,7 +880,7 @@ pub fn env_policy() -> BTreeMap<String, String> {
 /// The settings variables of `env` (set ones only), as given.
 fn env_setting_values(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     env.iter()
-        .filter(|(k, _)| settings::setting(k).is_some())
+        .filter(|(k, _)| settings::setting(k).is_some() && !settings::is_secret_variable(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -997,9 +1063,13 @@ fn require_config(p: &Paths, what: &str) -> Result<String> {
 }
 
 /// The process environment (variables that are not UTF-8 are no configuration).
+/// The process environment, without the variables of secret settings: a secret is read from a
+/// file only, never from the environment (a non-blank one refuses the start,
+/// [`refuse_secret_environment`]).
 fn process_env() -> BTreeMap<String, String> {
     std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| !settings::is_secret_variable(k))
         .collect()
 }
 
@@ -1077,7 +1147,7 @@ pub fn install_command(cmd: &Command) -> Result<Installed> {
         .set(loaded.policy.clone())
         .map_err(|_| anyhow!("the configuration was installed twice"))?;
     FILE_SETTINGS
-        .set(loaded.settings.clone())
+        .set(parking_lot::RwLock::new(loaded.settings.clone()))
         .map_err(|_| anyhow!("the configuration was installed twice"))?;
     FILE_SECRETS
         .set(loaded.provider_secrets.clone())
@@ -1093,7 +1163,7 @@ pub fn install_environment() -> Result<()> {
         .set(env_policy())
         .map_err(|_| anyhow!("the configuration was installed twice"))?;
     FILE_SETTINGS
-        .set(env_setting_values(&env))
+        .set(parking_lot::RwLock::new(env_setting_values(&env)))
         .map_err(|_| anyhow!("the configuration was installed twice"))?;
     Ok(())
 }
@@ -1659,6 +1729,39 @@ fn export_config(cmd: &Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The HPKE private keys are wiped from the installed files' settings (and from the
+    /// settings in force) once the key state holds them; every other setting stays.
+    #[test]
+    fn hpke_key_settings_are_wiped_once_the_key_state_holds_them() {
+        let dir = std::env::temp_dir().join(format!("ohttp-wipe-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("hpke_keys");
+        std::fs::write(&secret, format!("1:{}", "a1".repeat(32))).unwrap();
+        let common = dir.join("gateway.toml");
+        std::fs::write(
+            &common,
+            format!(
+                "schema = 1\n[settings]\nhpke_keys = {{ secret = \"hpke_keys\" }}\nnetwork = \"testnet\"\n[secrets]\nhpke_keys = {{ file = \"{}\" }}\n",
+                secret.display()
+            ),
+        )
+        .unwrap();
+        let file = read_files(common.to_str().unwrap(), None, Secrets::Require).unwrap();
+        assert!(file.settings.contains_key("HPKE_KEYS"));
+        let mut installed = Installed { file };
+        wipe_hpke_key_settings(Some(&mut installed));
+        assert!(!installed
+            .file
+            .settings
+            .keys()
+            .any(|k| HPKE_KEY_SETTINGS.contains(&k.as_str())));
+        assert_eq!(
+            installed.file.settings.get("NETWORK").map(String::as_str),
+            Some("testnet")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn cli(args: &[&str]) -> std::result::Result<Cli, String> {
         Cli::parse(

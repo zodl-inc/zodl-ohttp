@@ -13,7 +13,16 @@ zodl-ohttp-gateway --config /etc/ohttp/gateway.toml --host-config /etc/ohttp/hos
   settings of one host (addresses, stores, identity, per-host sizing) and its own secrets;
 - **secrets** as files only: a `[secrets]` entry is `name = { file = "/run/secrets/<name>" }`
   (a mounted secret file readable only by the gateway's user); no secret value is in either
-  file.
+  file. Secrets are read from these files only, never from the environment: when the
+  environment sets the variable of a secret setting (`HPKE_KEYS`, `HPKE_PRIVATE_KEY`,
+  `HPKE_ACCEPT_ONLY_KEYS`, `CONFIGS_SIGNING_SEED_HEX`, `RELAY_SECRET`, `RELAY_SECRETS`,
+  `REPLAY_WRITE_FORWARD_SECRET`, `WRITE_FORWARD_SECRETS`, `FLEXA_PUBLISHABLE_KEY`) to a value
+  that is not empty or blank, the gateway does not run, in any mode (serving, `backfill`,
+  `--check-config` with or without `--strict`, `--print-effective-config`, `--export-config`);
+  the error names the variable, never its value. Only `--help` and `keygen` are exempt.
+  `--export-config` exports the policy and the other settings of the environment, and never a
+  secret setting: each one is a `[secrets]` entry the operator adds, pointing at its file. A key in the environment would stay readable
+  for the life of the process (`/proc/<pid>/environ`, a core dump) and in whatever launched it.
 
 No policy and no setting is read from the environment: a key the files leave out is unset (its
 default, the code's). A serving gateway refuses to start when the environment still sets a
@@ -38,7 +47,8 @@ so does a `GATEWAY_CONFIG_FILE` / `GATEWAY_HOST_CONFIG_FILE` that is set but bla
 UTF-8) where its option is not given. `--config` / `--host-config` on the command line need no
 `CONFIG_SOURCE`; with `CONFIG_SOURCE=file`, an option whose variable names another path is a
 warning (the option is read; names only). Two parts of the binary still read the environment, neither of them a serving process: the `backfill` subcommand (see
-[below](#zodl-ohttp-gateway-backfill)) and the migration tool `--export-config`.
+[below](#zodl-ohttp-gateway-backfill)) and the migration tool `--export-config`. Neither reads a
+secret setting from it (above: a non-blank one refuses them).
 
 ## Configuration file
 
@@ -294,12 +304,28 @@ documentation; a mismatch is a constant in `integrations/src/coinbase.rs`):
 | `--check-config [--secrets=require\|skip] [--strict]` | Load and check the files: read every secret file (`require`, the default) or none (`skip`), and run the startup checks on the configuration they stand for. Prints `config OK: <path> (schema 1, digest <16 hex>, ...)` or the error on stderr. The policy and setting variables the environment sets and the files leave out (with which a serving gateway does not start) are named in a warning, an error with `--strict`: a check run in the serving environment before a start must use `--strict` (without it, it exits 0 where serving refuses). | 0 valid, 1 not |
 | `--print-effective-config` | The policy of the files (checked first as by `--check-config --secrets=skip`) as canonical JSON: sorted keys, header values `<redacted>`, no secret names, kinds as declared; with files that carry settings, `settings` too: each as written, a secret as `<secret:name>`. | 0, 1 on error |
 | `--export-config` | Migration tool: the common file equivalent to the **environment's** policy (the only action that reads it), checked before it is printed (it parses, passes the startup checks of the policy and is the environment's policy; it passes `--check-config` once its secrets point at files). A header value becomes a secret reference: to the variable it equals (or equals after `Bearer ` or `Basic `), else to a new variable for the whole value (named on stderr). | 0, 1 on error |
-| `--export-config --host <path>` | Both files of the whole environment: the common file (the policy as above, a `[settings]` table with the common settings) on stdout, the host file (the host settings) written to `<path>`, which must not exist. Each setting goes in the file of its class (table below); a secret, and a store URL with a password, becomes `{ secret = "<key>" }` with a `[secrets]` entry `{ env = "<VARIABLE>" }` naming the variable that holds it. Checked before anything is written: both files parse, stand for exactly the environment's settings and pass the startup checks. A value the files cannot stand for exactly (an integer not written as plain digits, a boolean a strict parser refuses) is an error naming the variable. | 0, 1 on error |
+| `--export-config --host <path>` | Both files of the whole environment: the common file (the policy as above, a `[settings]` table with the common settings) on stdout, the host file (the host settings) written to `<path>`, which must not exist. Each setting goes in the file of its class (table below); a store URL with a password becomes `{ secret = "<key>" }` with a `[secrets]` entry `{ env = "<VARIABLE>" }` naming the variable that holds it. Secret settings are not exported (they are never read from the environment, and a non-blank one refuses the export): add each one as a `[secrets]` entry pointing at its file. Checked before anything is written: both files parse, stand for exactly the environment's settings and pass the startup checks. A value the files cannot stand for exactly (an integer not written as plain digits, a boolean a strict parser refuses) is an error naming the variable. | 0, 1 on error |
 
 The export writes every secret as `{ env = ... }`, which the gateway refuses: before the files
 are used, write each value into a file and point its entry at it (`{ file = "/run/secrets/<name>" }`).
 An unknown option, or two actions, exit with 2. `backfill` as the first argument ignores
 everything after it, as before.
+
+`zodl-ohttp-gateway keygen --kem mlkem1024-p384 --out <path> [--existing <path>]...` generates a
+hybrid HPKE key (MLKEM1024-P384, below under `hpke_keys`) and exits: a fresh 32-byte seed from the
+operating system's random source, written as hex and a newline to `<path>`, which it creates with
+mode 0600 and never overwrites. Only the public key's fingerprint is printed
+(`mlkem1024-p384.hpkepq04 public key sha256:<16 hex>`, the first 16 hex digits of the SHA-256 of
+the 1665-byte public key, as the startup log shows it); the seed is never on the command line, on
+stdout or in a log. The file is written to a temporary file next to it, synced, then linked into
+place (so it appears whole or not at all) and its directory synced; a random source that fails is
+an error. Each `--existing` file is read as key lists in the `HPKE_KEYS` format (one per line or
+comma-separated); every entry must parse (an X25519 private key or a tagged hybrid seed), else the
+command fails naming the entry's position, and a new seed equal to any of those keys is refused (a
+broken random source). Prefix the written seed with `<key_id>:mlkem1024-p384.hpkepq04:` to put it
+in a key list. Exit 0, 1 on an error, 2 on a usage error. Nothing else of the configuration is
+read. The gateway also refuses, at startup, a hybrid seed configured under two key ids or equal to
+an X25519 private key.
 
 `--check-config` with a host file checks both files together. When the files carry settings (a
 `[settings]` table in the common file, an empty one too, or a host file) it runs every startup
@@ -505,10 +531,10 @@ gateway itself):
 
 | Key (variable) | Default | Meaning |
 |---|---|---|
-| `hpke_keys` (`HPKE_KEYS`) | unset | Advertised HPKE keys, `<key_id>:<hex X25519 private key>,...`, preferred first. Takes precedence over `HPKE_PRIVATE_KEY`. |
+| `hpke_keys` (`HPKE_KEYS`) | unset | Advertised HPKE keys, `<key_id>:<hex X25519 private key>,...`, preferred first. Takes precedence over `HPKE_PRIVATE_KEY`. An entry `<key_id>:mlkem1024-p384.hpkepq04:<hex 32-byte seed>` is a key of the post-quantum hybrid suite (KEM MLKEM1024-P384 `0x0051`, HKDF-SHA384, AES-256-GCM; the construction of draft-ietf-hpke-pq-04 with the combiner of draft-irtf-cfrg-concrete-hybrid-kems-03, `docs/pq-pins.md`), generated by `keygen` (above); any other tag is refused, never guessed. At least one X25519 key and at most one hybrid key are advertised (a hybrid rotation accepts the next key in `HPKE_ACCEPT_ONLY_KEYS` first). The X25519 keys alone make `/ohttp-configs` and the signed envelope: a hybrid key does not change them, byte for byte. A request names its key by id and must name that key's suite (else the outer 400, refused before any decapsulation, as an unknown suite or key id is); a hybrid response carries a 32-byte response nonce, and its padded final chunk is 16 bytes shorter, so that a padded response has the same length in both suites (a response whose rest fits a classic final chunk but not the shorter one takes one more chunk: `ohttp_response_class_spill_total`). |
 | `hpke_private_key` (`HPKE_PRIVATE_KEY`) | unset | A single advertised key (hex X25519 private key, 32 bytes), with id `HPKE_KEY_ID`; ignored when `HPKE_KEYS` is set. In `ohttp` mode one of `HPKE_KEYS` or `HPKE_PRIVATE_KEY` is required: the gateway never generates a key and refuses to start without one. In `proxy` mode no key is loaded and the key-configuration endpoints answer 503. |
 | `hpke_key_id` (`HPKE_KEY_ID`) | `1` | Key id (0 to 255) of `HPKE_PRIVATE_KEY`. |
-| `hpke_accept_only_keys` (`HPKE_ACCEPT_ONLY_KEYS`) | unset | Keys accepted for decapsulation but not published, same format as `HPKE_KEYS`. Used during a rotation. Key ids must be distinct across both lists. |
+| `hpke_accept_only_keys` (`HPKE_ACCEPT_ONLY_KEYS`) | unset | Keys accepted for decapsulation but not published, same format as `HPKE_KEYS` (hybrid keys included, any number of them). Used during a rotation. Key ids must be distinct across both lists. |
 | `configs_signing_seed_hex` (`CONFIGS_SIGNING_SEED_HEX`) | unset | Ed25519 seed (64 hex characters) that signs `/ohttp-configs/signed`. Unset: that endpoint answers 503. An invalid seed is a startup error in `ohttp` mode. |
 | `relay_weights_file` (`RELAY_WEIGHTS_FILE`) | unset | Path of a relay weights block (`docs/relay-weights.md`) to serve as the field `relay_weights` of every `/ohttp-configs/signed` envelope, exactly as the file holds it (leading and trailing whitespace removed). The gateway never signs, checks or edits the block (it is signed with a key the gateway does not hold, and the envelope signature does not cover it); it reads the file at startup and every 10 s in the background (no request waits for it), so a new block needs no restart; replace the file by renaming a new one over it. A missing or empty file: no block. A file that is not a regular file holding one JSON object of at most 4096 bytes is not served (warning in the log, `ohttp_relay_weights_block{state="invalid"}`); a read that fails or takes over 2 s keeps what was read before. `ohttp_relay_weights_block_not_after_seconds` is the `not_after` the served block names (read, not checked). Unset: no block, nothing read. |
 
@@ -686,7 +712,7 @@ does with the list: [README.md](README.md), "Third-party host list: wallet integ
 | Key (variable) | Default | Meaning |
 |---|---|---|
 | `max_inflight_requests` (`MAX_INFLIGHT_REQUESTS`) | `1024` | OHTTP requests in flight per process, counted from after relay authentication and the content-type check until the response body ends. Above it: outer 503 with `Retry-After: 1`. Must be a positive integer. |
-| `max_upstream_response_bytes` (`MAX_UPSTREAM_RESPONSE_BYTES`) | `67108864` (64 MiB) | Largest upstream response body; a larger one is cut and answered with an error. Clients accept at most 256 MiB, so keep it at or below that. |
+| `max_upstream_response_bytes` (`MAX_UPSTREAM_RESPONSE_BYTES`) | `67108864` (64 MiB) | Largest upstream response body; a larger one is cut and answered with an error. Capped at the largest body whose sealed response every client accepts in both suites at the configured `CHUNK_SIZE` (256 MiB from 16 KiB chunks up, a few MiB less for smaller chunks; a larger value is lowered to it, with a warning at startup). The sealed response itself is held to the client limit on the wire, stall flushes and the upstream's framing counted: a response that would cross it ends without a final chunk (`ohttp_response_wire_budget_exceeded_total`). |
 | `max_inflight_upstream` (`MAX_INFLIGHT_UPSTREAM`) | `256` | Upstream calls in flight per process, all backends together. |
 | `max_inflight_per_backend` (`MAX_INFLIGHT_PER_BACKEND`) | `64` | Upstream calls in flight per backend alias. |
 | `max_inflight_lwd` (`MAX_INFLIGHT_LWD`) | `128` | lightwalletd calls in flight per process. |
@@ -723,7 +749,7 @@ The Encapsulated Request body is limited to 10 MiB (outer 413 above it) and must
 | Key (variable) | Default | Meaning |
 |---|---|---|
 | `chunk_size` (`CHUNK_SIZE`) | `16384` | Size of every non-final chunk of a chunked OHTTP response, in bytes; 1024 to 65536 (the client refuses response chunks above 64 KiB), anything else refuses to start. |
-| `chunk_flush_ms` (`CHUNK_FLUSH_MS`) | `50` | When upstream data stalls for this long, the bytes collected so far are sent as a short chunk. |
+| `chunk_flush_ms` (`CHUNK_FLUSH_MS`) | `50` | When upstream data stalls for this long, the bytes collected so far are sent as a short chunk. Not limited in number: a flush is skipped only when the sealed response would then have no room left, within the client limit, for the rest of the body `MAX_UPSTREAM_RESPONSE_BYTES` still allows (the encoder then waits for a full chunk or the end). |
 | `response_padding` (`RESPONSE_PADDING`) | `on` | `on`: the final chunk is zero-padded to `CHUNK_SIZE`, so response sizes are rounded up to whole chunks. `sensitive`: `GetLatestBlock`, `GetLightdInfo` and `SendTransaction` answers are left unpadded, every other answer is padded. `off`: no padding. |
 
 ## Replay protection and freshness
