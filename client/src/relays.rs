@@ -39,7 +39,7 @@
 //! decides.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::config::{parse_relay_url, RelayTarget};
@@ -436,8 +436,21 @@ impl RelaySelector {
 
     /// The process-wide selector.
     pub fn global() -> &'static RelaySelector {
-        static GLOBAL: OnceLock<RelaySelector> = OnceLock::new();
-        GLOBAL.get_or_init(RelaySelector::new)
+        // In the unit tests each test thread has a selector of its own, as it has a weights
+        // store of its own: the tests' relays differ only by the port of a local server, which
+        // a later test may be given again, and must not find a hold another test left.
+        #[cfg(test)]
+        {
+            thread_local! {
+                static SELECTOR: &'static RelaySelector = Box::leak(Box::default());
+            }
+            SELECTOR.with(|selector| *selector)
+        }
+        #[cfg(not(test))]
+        {
+            static GLOBAL: std::sync::OnceLock<RelaySelector> = std::sync::OnceLock::new();
+            GLOBAL.get_or_init(RelaySelector::new)
+        }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, SelectorState> {
