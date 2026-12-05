@@ -22,7 +22,7 @@
 //! on iOS, hyper in Slipstream) makes the same decisions as any other given the same policy.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::{Error, RESPONSE_MEDIA_TYPE};
@@ -531,8 +531,21 @@ impl RelayBackoff {
 
     /// The process-wide table.
     pub fn global() -> &'static RelayBackoff {
-        static GLOBAL: OnceLock<RelayBackoff> = OnceLock::new();
-        GLOBAL.get_or_init(RelayBackoff::new)
+        // In the unit tests each test thread has a table of its own, as for
+        // [`crate::RelaySelector::global`]: no test finds a pause another test left on a port
+        // it is given again.
+        #[cfg(test)]
+        {
+            thread_local! {
+                static TABLE: &'static RelayBackoff = Box::leak(Box::default());
+            }
+            TABLE.with(|table| *table)
+        }
+        #[cfg(not(test))]
+        {
+            static GLOBAL: std::sync::OnceLock<RelayBackoff> = std::sync::OnceLock::new();
+            GLOBAL.get_or_init(RelayBackoff::new)
+        }
     }
 
     /// The relay at `relay_url` asked for `delay` (capped at [`MAX_RETRY_AFTER`]) before the

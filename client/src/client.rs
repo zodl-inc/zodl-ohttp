@@ -2514,6 +2514,36 @@ mod tests {
         assert_eq!(total(&seen_with), 7);
     }
 
+    /// A hold or a pause another test thread left on a relay URL (a test given the port of an
+    /// earlier test's server again) does not move this test's posts: each test thread has a
+    /// selector and a pause table of its own.
+    #[tokio::test]
+    async fn another_test_threads_holds_and_pauses_do_not_steer_the_posts() {
+        let (client, config, seen) = weighted_client(42, |config| {
+            Some(crate::weights::tests::Fields::new(config, unix_now(), &[0, 100]).signed(42))
+        })
+        .await;
+        let b = config.relays()[1].url().to_string();
+        std::thread::spawn(move || {
+            RelaySelector::global().note_failure(&b);
+            RelayBackoff::global().note(&b, Duration::from_secs(30));
+        })
+        .join()
+        .unwrap();
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        let Err(Error::Refused { status: 413 }) =
+            client.send(&request, Duration::from_secs(10)).await
+        else {
+            panic!("the request was not posted");
+        };
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            (seen.get("/b"), seen.get("/a")),
+            (Some(&1), None),
+            "{seen:?}"
+        );
+    }
+
     /// With a weights key and every relay paused, the first request fails on the pause: no key
     /// configuration is fetched and nothing is sent.
     #[tokio::test]
