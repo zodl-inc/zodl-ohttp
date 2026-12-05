@@ -41,6 +41,14 @@ fn the_crates_relay_weights_vector_is_the_documented_one() {
 }
 
 #[test]
+fn the_crates_relay_weights_v2_vector_is_the_documented_one() {
+    assert_eq!(
+        include_str!("../testdata/relay-weights-v2-test-vector.json"),
+        include_str!("../../docs/relay-weights-v2-test-vector.json")
+    );
+}
+
+#[test]
 fn the_crates_relay_url_vectors_are_the_documented_ones() {
     assert_eq!(
         include_str!("../testdata/relay-url-vectors.json"),

@@ -198,10 +198,48 @@ persist nothing for it. For a diagnostics screen, `config.relay_weights()` gives
 `RelayWeightsStatus::Block(w)` (show `w.id()`, the block id the public log lists) or
 `RelayWeightsStatus::AppDefaults` ("app defaults").
 
+Version 2 objects (feature `unstable-relay-weights-v2`, unstable, off in wallet builds) add a
+second, ML-DSA-87 signature and a per-relay **exclusion** (`docs/relay-weights.md`, "Version 2").
+Configure the post-quantum half of the weights keys with `with_relay_weights_pq_key(generation,
+hex)` (5,184 hex digits) after `with_relay_weights_key` (it needs that key); from then on no
+version 1 block is taken.
+
+- **Load the state at startup:** `config.load_relay_weights_v2(network,
+  Arc::new(FileRelayWeightsStorage::open(path)?))` (one storage per network; the file is locked
+  for one writer), or a storage of your own implementing `RelayWeightsStorage`. It never fails
+  closed: an unreadable or unusable record is reported and ignored (the application's shares).
+  Forgetting it works from memory only (reported once). Log the events with
+  `set_relay_weights_v2_observer` or read `relay_weights_v2_counters()`.
+  `reset_relay_weights_v2(network)` clears a broken state on purpose (the storage stays attached).
+- **Objects** come in the envelope's field `relay_weights_v2`, which `Client` and
+  `verify_signed_config` read; an integration with its own fetch calls
+  `config.take_relay_weights_v2_from_envelope(network, envelope)`. Only objects valid now are
+  taken from an envelope; an exclusion is in force only while its object is valid; older objects
+  are refused across restarts (the floor is stored). To exclude from the first launch, ship the
+  newest object in the app bundle and `seed_relay_weights_v2` it right after loading (an expired
+  bundled object only raises the floor; `Rollback` means a newer one is held: ignore it).
+- **An excluded relay gets no new request:** never drawn, never taken over to, never the last
+  resort, no envelope through it. With every other relay held out one of them is still used (a hold
+  is advice); with every other relay paused the request fails instead. A relay of weight 0 that is
+  not excluded keeps today's meaning (never drawn, still taken over to).
+- **Own I/O (Tor, platform stacks):** take the relay from `choose_relay_for_where` (never an
+  excluded relay; `None` when no relay is free), envelope sources from
+  `config.signed_config_sources(rule)` (`SignedConfigSource`: the URL and the relays it goes
+  through; the first drawn at random, excluded ones left out), and call `config.relay_permitted(url)`
+  or `config.source_permitted(&source)` immediately before each connection, retry and move (read
+  `relay_policy_epoch()` before choosing, to know when a kept choice needs a new check). This is
+  best effort: bytes already sent are out of reach. `relay_url()` / `relay_for(host)` stay the
+  first relay listed, a stable key only: never a fetch target while exclusions are in force.
+  Exclusions are per relay URL, not per host. `Client::new` knows no relay policy: use
+  `Client::for_network`.
+- `config.excluded_relays()` and `RelayWeights::excluded()` show the marks on a diagnostics screen.
+
 ## 2. Obtaining the key configuration
 
 1. Fetch the signed envelope through the relay (with a relay list, the first one,
-   `relay_for(host)`, and the others in turn when it fails):
+   `relay_for(host)`, and the others in turn when it fails; with the post-quantum relay weights
+   key, take the sources from `config.signed_config_sources(rule)` instead, in that order, and
+   check each with `config.source_permitted` right before fetching it):
    `signed_config_url(relay_url, rule)` derives its
    URL from the relay URL (`.../relay` becomes `.../ohttp-configs/signed` under the default
    rules), with exactly the headers `profile.headers.key_fetch_signed(None)` lists. Do not follow

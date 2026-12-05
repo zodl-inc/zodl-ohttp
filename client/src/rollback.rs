@@ -443,17 +443,23 @@ impl FileRollbackStorage {
 }
 
 #[cfg(unix)]
-fn io_error(what: &str, e: std::io::Error) -> StorageError {
+pub(crate) fn io_error(what: &str, e: std::io::Error) -> StorageError {
     StorageError(format!("{what}: {:?}", e.kind()))
 }
 
 #[cfg(unix)]
 fn read_blob(path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
+    // A blob is about a hundred bytes; anything far larger is not one.
+    read_bounded(path, 4096)
+}
+
+/// The file `path`, at most `max` bytes of it; `None` when there is no file.
+#[cfg(unix)]
+pub(crate) fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, StorageError> {
     match std::fs::File::open(path) {
         Ok(mut file) => {
             let mut blob = Vec::new();
-            // A blob is about a hundred bytes; anything far larger is not one.
-            Read::take(&mut file, 4096)
+            Read::take(&mut file, max)
                 .read_to_end(&mut blob)
                 .map_err(|e| io_error("read", e))?;
             Ok(Some(blob))
@@ -475,14 +481,14 @@ fn parent_dir(path: &Path) -> &Path {
 
 /// Sync the directory `dir` (its entries, a rename included).
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
 /// `tmp` renamed over `path`, then `sync_dir` of their directory: an error from either step is
 /// returned (the rename may then have happened without being durable).
 #[cfg(unix)]
-fn replace_durably(
+pub(crate) fn replace_durably(
     tmp: &Path,
     path: &Path,
     sync_dir: impl Fn(&Path) -> std::io::Result<()>,
@@ -543,15 +549,22 @@ impl RollbackStorage for FileRollbackStorage {
 impl FileRollbackStorage {
     /// The exclusive lock on `<path>.lock`, held until the returned file is dropped.
     fn lock(&self) -> Result<std::fs::File, StorageError> {
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.sibling(".lock"))
-            .map_err(|e| io_error("lock file", e))?;
-        lock.lock().map_err(|e| io_error("lock", e))?;
-        Ok(lock)
+        lock_file(&self.sibling(".lock"))
     }
+}
+
+/// The exclusive lock on the file `path` (created if needed), held until the returned file is
+/// dropped.
+#[cfg(unix)]
+pub(crate) fn lock_file(path: &Path) -> Result<std::fs::File, StorageError> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| io_error("lock file", e))?;
+    lock.lock().map_err(|e| io_error("lock", e))?;
+    Ok(lock)
 }
 
 /// The fields of a key document the state machine decides on. The caller builds it only from a

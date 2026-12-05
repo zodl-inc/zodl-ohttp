@@ -146,6 +146,11 @@ pub(crate) enum RelayWeightsIgnored {
     /// relay lists as it keeps.
     #[error("relay weights blocks of too many configurations held")]
     StoreFull,
+    /// The configuration has a post-quantum relay weights key: only version 2 objects are read
+    /// ([`crate::OhttpConfig::with_relay_weights_pq_key`]), never a version 1 block.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[error("relay weights block of version 1 where version 2 is required")]
+    Superseded,
 }
 
 /// The block as it is written.
@@ -172,6 +177,12 @@ pub struct RelayWeights {
     not_before: u64,
     not_after: u64,
     weights: Vec<u8>,
+    /// Per relay, whether it is excluded (a version 2 object only; never in version 1).
+    pub(crate) excluded: Vec<bool>,
+    /// The generation of the weights keys that signed it (a version 2 object), 0 for version 1.
+    pub(crate) key_generation: u64,
+    /// The clock skew its validity allows on each end: 60 s (version 1), 300 s (version 2).
+    skew: u64,
     id: [u8; 32],
 }
 
@@ -197,16 +208,66 @@ impl RelayWeights {
         self.not_after
     }
 
-    /// The share of each relay, in the order of the configured list; they add up to 100.
+    /// The share of each relay, in the order of the configured list; they add up to 100 in a
+    /// version 1 block, and are relative (any total above 0) in a version 2 object.
     pub fn weights(&self) -> Vec<u32> {
         self.weights.iter().map(|&w| u32::from(w)).collect()
     }
 
+    /// Per relay, in the order of the configured list, whether the block excludes it: an
+    /// excluded relay gets no request at all, not even when every other relay is out. Only a
+    /// version 2 object excludes; a version 1 block never does (all `false`).
+    pub fn excluded(&self) -> Vec<bool> {
+        self.excluded.clone()
+    }
+
+    /// The generation of the weights key pair that signed it (version 2), 0 for a version 1
+    /// block.
+    pub fn key_generation(&self) -> u64 {
+        self.key_generation
+    }
+
+    /// The order in which held blocks replace one another: `(key_generation, seq)`.
+    pub(crate) fn position(&self) -> (u64, u64) {
+        (self.key_generation, self.seq)
+    }
+
+    /// The block id, raw.
+    #[cfg_attr(not(feature = "unstable-relay-weights-v2"), allow(dead_code))]
+    pub(crate) fn id_bytes(&self) -> &[u8; 32] {
+        &self.id
+    }
+
     /// Whether the block applies at `now` (Unix seconds): within its validity, 60 s of clock
-    /// skew allowed on each end.
+    /// skew allowed on each end (300 s for a version 2 object).
     pub fn valid_at(&self, now: u64) -> bool {
-        now >= self.not_before.saturating_sub(CLOCK_SKEW_SECS)
-            && now <= self.not_after.saturating_add(CLOCK_SKEW_SECS)
+        now >= self.not_before.saturating_sub(self.skew)
+            && now <= self.not_after.saturating_add(self.skew)
+    }
+
+    /// A checked version 2 object.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_v2(
+        seq: u64,
+        not_before: u64,
+        not_after: u64,
+        weights: Vec<u8>,
+        excluded: Vec<bool>,
+        key_generation: u64,
+        id: [u8; 32],
+        skew: u64,
+    ) -> Self {
+        RelayWeights {
+            seq,
+            not_before,
+            not_after,
+            weights,
+            excluded,
+            key_generation,
+            skew,
+            id,
+        }
     }
 }
 
@@ -308,7 +369,10 @@ pub(crate) fn check_block(
         seq: wire.seq,
         not_before: wire.not_before,
         not_after: wire.not_after,
+        excluded: vec![false; wire.weights.len()],
         weights: wire.weights,
+        key_generation: 0,
+        skew: CLOCK_SKEW_SECS,
         id: [0; 32],
     };
     if !checked.valid_at(now) {
@@ -374,6 +438,14 @@ pub(crate) fn take_from_envelope(
     let Some(key) = config.relay_weights_key() else {
         return Err(RelayWeightsIgnored::NoKey);
     };
+    // A version 1 block cannot exclude a relay, so it never replaces (or stands in for) the
+    // version 2 object a configuration with a post-quantum key requires.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    if config.relay_weights_pq_key().is_some() {
+        // The version 2 object the envelope may carry instead (`relay_weights_v2`).
+        let _ = crate::weights_v2::take_from_envelope_v2(config, envelope, network, now);
+        return Err(RelayWeightsIgnored::Superseded);
+    }
     let block = block_of_envelope(envelope)?.ok_or(RelayWeightsIgnored::Absent)?;
     let set = config.relay_set_bytes();
     let checked = check_block(
@@ -389,8 +461,15 @@ pub(crate) fn take_from_envelope(
     Ok(checked)
 }
 
-/// Where a held block is filed: the weights key and the relay list's fingerprint.
-type HeldKey = ([u8; 32], [u8; 8]);
+/// Where a held block is filed: the weights key and the relay list's fingerprint, of version 1;
+/// of version 2, the fingerprint of the key pair and generation, and the list's version 2
+/// fingerprint. The two never share an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HeldKey {
+    V1([u8; 32], [u8; 8]),
+    #[cfg_attr(not(feature = "unstable-relay-weights-v2"), allow(dead_code))]
+    V2([u8; 32], [u8; 32]),
+}
 
 /// The blocks a process holds, one per weights key and relay list; in memory only.
 #[derive(Default)]
@@ -432,10 +511,21 @@ impl WeightsStore {
         set: &[u8; 8],
         block: RelayWeights,
     ) -> Result<(), RelayWeightsIgnored> {
+        self.offer_at(HeldKey::V1(key.to_bytes(), *set), block)
+    }
+
+    /// [`offer`](Self::offer) at the entry `at`. Blocks replace one another in the order of
+    /// `(key_generation, seq)`.
+    pub(crate) fn offer_at(
+        &self,
+        at: HeldKey,
+        block: RelayWeights,
+    ) -> Result<(), RelayWeightsIgnored> {
         let mut held = self.held();
-        let at = (key.to_bytes(), *set);
         if let Some(current) = held.get(&at) {
-            if block.seq < current.seq || (block.seq == current.seq && block.id != current.id) {
+            if block.position() < current.position()
+                || (block.position() == current.position() && block.id != current.id)
+            {
                 return Err(RelayWeightsIgnored::Rollback);
             }
         }
@@ -450,25 +540,33 @@ impl WeightsStore {
     }
 
     /// The block held for `key` and `set` that applies at `now`, if any.
+    #[cfg(test)]
     pub(crate) fn active(
         &self,
         key: &VerifyingKey,
         set: &[u8; 8],
         now: u64,
     ) -> Option<RelayWeights> {
+        self.active_at(HeldKey::V1(key.to_bytes(), *set), now)
+    }
+
+    /// [`active`](Self::active) at the entry `at`.
+    pub(crate) fn active_at(&self, at: HeldKey, now: u64) -> Option<RelayWeights> {
         self.held()
-            .get(&(key.to_bytes(), *set))
+            .get(&at)
             .filter(|block| block.valid_at(now))
             .cloned()
     }
 }
 
-/// `relays` with the shares of `block` (in list order).
+/// `relays` with the shares and exclusions of `block` (in list order).
 pub(crate) fn reweighted(relays: &[Relay], block: &RelayWeights) -> Vec<Relay> {
     relays
         .iter()
-        .zip(&block.weights)
-        .map(|(relay, &w)| relay.with_weight(u32::from(w)))
+        .zip(block.weights.iter().zip(&block.excluded))
+        .map(|(relay, (&w, &excluded))| {
+            relay.with_share(if excluded { 0 } else { u32::from(w) }, excluded)
+        })
         .collect()
 }
 

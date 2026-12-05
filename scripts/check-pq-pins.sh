@@ -25,7 +25,7 @@
 # `unstable-anti-rollback`, and the gateway's; with `--signer` the crate the gateway signs it with
 # (table "Crate of the version 2 envelope's signer"), for the gateway's lock files.
 #
-#   check-pq-pins.sh [--envelope-v2] [--signer] <Cargo.lock>...
+#   check-pq-pins.sh [--envelope-v2] [--signer] [--relay-weights-v2] <Cargo.lock>...
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -50,11 +50,12 @@ while [[ "${1:-}" == --* ]]; do
   case "$1" in
     --envelope-v2) add "## Crates of the version 2 envelope" ;;
     --signer) add "## Crate of the version 2 envelope's signer" ;;
-    *) echo "usage: check-pq-pins.sh [--envelope-v2] [--signer] <Cargo.lock>..." >&2; exit 2 ;;
+    --relay-weights-v2) add "## Crate of the version 2 relay weights object" ;;
+    *) echo "usage: check-pq-pins.sh [--envelope-v2] [--signer] [--relay-weights-v2] <Cargo.lock>..." >&2; exit 2 ;;
   esac
   shift
 done
-[[ $# -gt 0 ]] || { echo "usage: check-pq-pins.sh [--envelope-v2] [--signer] <Cargo.lock>..." >&2; exit 2; }
+[[ $# -gt 0 ]] || { echo "usage: check-pq-pins.sh [--envelope-v2] [--signer] [--relay-weights-v2] <Cargo.lock>..." >&2; exit 2; }
 
 # The semver-compatible line of a version: 0.0.z, 0.y, or x.
 line() {

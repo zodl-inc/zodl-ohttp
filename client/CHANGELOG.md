@@ -119,8 +119,42 @@ before).
   crate resolves the reviewed versions.
 - `tests/vectors/hpke-pq-mlkem1024-p384.json`: the known-answer vectors the hybrid suite is tested
   against.
+- Feature `unstable-relay-weights-v2` (off by default, not covered by semantic versioning; it
+  enables `unstable-anti-rollback`): version 2 relay weights objects, signed with Ed25519 and
+  ML-DSA-87 (`ml-dsa` `=0.1.2`, pinned), with a per-relay exclusion mark (`docs/relay-weights.md`,
+  "Version 2"). `OhttpConfig::with_relay_weights_pq_key(generation, hex)` (after
+  `with_relay_weights_key`) / `relay_weights_pq_key` (`RelayWeightsPqKey`);
+  `load_relay_weights_v2` (`RelayWeightsStorage`, `FileRelayWeightsStorage` (one writer, mode
+  0600), `VolatileRelayWeightsStorage`, `RelayWeightsV2Loaded`), `reset_relay_weights_v2`;
+  `take_relay_weights_v2` / `_for` / `_from_envelope` (the envelope field `relay_weights_v2`),
+  `seed_relay_weights_v2` / `_for` (an object shipped with the application),
+  `RelayWeightsV2Refused`; `excluded_relays` / `_at`, `relay_permitted`, `relay_policy_epoch`,
+  `signed_config_sources` (`SignedConfigSource`), `source_permitted`; `RelayWeightsV2Event`,
+  `set_relay_weights_v2_observer`, `relay_weights_v2_counters`; `relay_set_v2` (`None` for a
+  list it cannot encode), `Error::NoRelay` and the format's constants. With a post-quantum key
+  configured a version 1 block is never taken; an exclusion is in force only while a valid object
+  carries it; objects from an envelope must be valid now; the rollback floor is stored and an
+  older object is refused across restarts; storage failures and unusable records are reported and
+  ignored, never a lockout. Nothing serves the field yet: the gateway side and a version 2
+  envelope that commits to the object come later.
+- `RelayWeights::excluded` and `RelayWeights::key_generation` (all `false` and 0 for a version 1
+  block).
+- An excluded relay gets no new request: the choice (`choose_relay`, `choose_relay_where`, the
+  networks' choices and `Client`) never draws it, never hands a request over to it and never takes
+  it as the last resort; `Client` checks the policy again right before each connection (a choice
+  made earlier, a retry, a move, each envelope source; best effort, not atomic) and fetches no
+  envelope through it. A key fetch returns the keys from the first source that gives them, the
+  first source drawn at random among the relays above 0. With
+  every relay that is not excluded held out, one of them is still used (a hold is advice, as
+  before); with every one paused or unusable to the caller, the request fails, never going to an
+  excluded relay. A relay of weight 0 that is not excluded is unchanged: never drawn, still taken
+  over to. Only a version 2 object excludes, so without the feature nothing changes.
 
 ### Changed
+
+- `choose_relay_where` / `choose_relay_for_where` give `None` when every eligible relay is paused
+  by a `Retry-After` (they returned a paused relay for the caller to fail on): with a criterion a
+  pause is final, a hold stays advice. `choose_relay` and `Client` are unchanged.
 
 - `Client` seals to the hybrid configuration when the key document offers one, and refuses a
   message above `MAX_REQUEST_CONTENT_BYTES` before encoding it (an outer 413, as before for a

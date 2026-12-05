@@ -18,7 +18,8 @@
 # Negative fixtures for check-pq-pins.sh: the repository's own lock file passes, and each
 # changed copy of it fails: a second release on a pinned line, a wrong checksum, another release
 # of a line the table pins (sha2 0.10.8 beside 0.11.3), a pinned crate missing; the version 2
-# envelope's table is checked only with --envelope-v2.
+# envelope's table is checked only with --envelope-v2, the relay weights object's only with
+# --relay-weights-v2.
 #
 #   check-pq-pins-test.sh
 set -euo pipefail
@@ -69,5 +70,11 @@ expect fail "the version 2 envelope's crate missing" "$dir/no-slh-dsa.lock" --en
 expect pass "the gateway's lock file with the signer's crate" "$lock" --signer
 grep -v '^name = "fips205"$' "$lock" > "$dir/no-fips205.lock"
 expect fail "the signer's crate missing" "$dir/no-fips205.lock" --signer
+
+client_lock="$root/client/Cargo.lock"
+expect pass "the client's lock file with the version 2 relay weights object's crate" "$client_lock" --relay-weights-v2
+grep -v '^name = "ml-dsa"$' "$client_lock" > "$dir/no-ml-dsa.lock"
+expect pass "a lock file without the version 2 relay weights object (a wallet build)" "$dir/no-ml-dsa.lock"
+expect fail "the version 2 relay weights object's crate missing" "$dir/no-ml-dsa.lock" --relay-weights-v2
 
 echo "check-pq-pins-test: all fixtures behave"
