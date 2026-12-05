@@ -70,6 +70,49 @@ pub(crate) fn https_backend_client() -> &'static BackendClient {
     CLIENT.get_or_init(|| backend_pool_builder().build(HttpsConnector::new()))
 }
 
+type PqBackendClient = Client<crate::pq_tls::PqHttpsConnector, Full<Bytes>>;
+
+/// The client for the `BACKENDS_REQUIRE_PQ` aliases: the pool settings of
+/// [`https_backend_client`], a connector that offers only the hybrid groups
+/// ([`crate::pq_tls::PqHttpsConnector`]). `None` when the TLS library has none (the
+/// configuration then refuses `BACKENDS_REQUIRE_PQ`; a request is never sent classically).
+pub(crate) fn pq_backend_client() -> Option<&'static PqBackendClient> {
+    static CLIENT: OnceLock<Option<PqBackendClient>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            // The tests' local servers are trusted besides the system roots.
+            #[cfg(test)]
+            let connector =
+                crate::pq_tls::PqHttpsConnector::with_roots(&crate::pq_tls::tests::test_roots());
+            #[cfg(not(test))]
+            let connector = crate::pq_tls::PqHttpsConnector::new();
+            connector
+                .ok()
+                .map(|connector| backend_pool_builder().build(connector))
+        })
+        .as_ref()
+}
+
+/// Send `request` to a static `https://` backend: through [`pq_backend_client`] when its alias
+/// requires a post-quantum key exchange (`require_pq`), else through [`https_backend_client`].
+async fn send_https_backend(
+    require_pq: bool,
+    request: Request<Full<Bytes>>,
+) -> Result<hyper::Response<hyper::body::Incoming>> {
+    if require_pq {
+        let client = pq_backend_client()
+            .ok_or_else(|| anyhow!("no post-quantum TLS client in this build (require_pq)"))?;
+        return client
+            .request(request)
+            .await
+            .map_err(|e| anyhow!("HTTPS request failed (require_pq): {:?}", e));
+    }
+    https_backend_client()
+        .request(request)
+        .await
+        .map_err(|e| anyhow!("HTTPS request failed: {:?}", e))
+}
+
 type DynamicBackendClient = Client<HttpsConnector<HttpConnector<PublicResolver>>, Full<Bytes>>;
 
 /// The client for dynamic hosts (`DYNAMIC_HOST_SOURCES`): HTTPS only, and its connector gets
@@ -902,11 +945,31 @@ fn is_gateway_host(authority: &str, gateway_hosts: &[String]) -> bool {
     gateway_hosts.contains(&normalized)
 }
 
+/// The client an upstream is reached with, decided once, where its target is resolved
+/// ([`resolve_backend_in`]), and carried with it: the forward paths take it from there and
+/// never decide again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpstreamClient {
+    /// The gateway's lightwalletd, or a `BACKENDS` alias with an `http://` upstream: h2c.
+    Plain,
+    /// A `BACKENDS` alias with an `https://` upstream: [`https_backend_client`].
+    Https,
+    /// A `BACKENDS` alias with `require_pq` (`BACKENDS_REQUIRE_PQ`): the hybrid-only client,
+    /// and nothing else.
+    RequirePq,
+    /// A dynamic host: the client whose resolver hands out public addresses only.
+    Dynamic,
+}
+
 /// Where an inner request goes, decided from its RFC 9292 `:authority` alone.
 pub enum BackendTarget {
-    /// Fully resolved upstream URI plus the metrics label.
+    /// Fully resolved upstream URI plus the metrics label and the client to reach it with.
     /// label is the actual authority (e.g., "api1.example.com") for per-alias semaphores.
-    Upstream { uri: String, label: String },
+    Upstream {
+        uri: String,
+        label: String,
+        client: UpstreamClient,
+    },
     /// Unknown authority: answered with inner 403 and never served from the response cache.
     Rejected,
     /// Malformed authority: answered with a generic inner 403 (the reason is logged).
@@ -1071,14 +1134,20 @@ pub fn resolve_backend_in(
 
     // Step 4: Check backends map (case-insensitive)
     if let Some(base_url) = config.backends.get(&authority_lower) {
-        let full_base_url = if base_url.starts_with("http") {
+        let full_base_url = if base_url
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http"))
+        {
             base_url.clone()
         } else {
             format!("http://{}", base_url)
         };
 
         // Extract the expected host from the base_url (the mapped target, not the original authority)
-        let expected_host = if base_url.starts_with("http") {
+        let expected_host = if base_url
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http"))
+        {
             // Parse to extract host
             match base_url.parse::<hyper::Uri>() {
                 Ok(u) => u
@@ -1098,10 +1167,31 @@ pub fn resolve_backend_in(
                     mapped_to = %uri,
                     "Mapped backend"
                 );
+                // The client, from the same lookup that found the alias. `require_pq` takes the
+                // parsed scheme (the configuration admitted only https for it); anything else is
+                // refused, never sent another way.
+                let https = uri
+                    .parse::<hyper::Uri>()
+                    .is_ok_and(|u| u.scheme_str() == Some("https"));
+                let client = if config.backends_require_pq.contains(&authority_lower) {
+                    if !https {
+                        warn!(
+                            authority = %inner_request.authority,
+                            "require_pq alias whose upstream is not https"
+                        );
+                        return BackendTarget::Rejected;
+                    }
+                    UpstreamClient::RequirePq
+                } else if https {
+                    UpstreamClient::Https
+                } else {
+                    UpstreamClient::Plain
+                };
                 // Use actual authority as label for per-alias semaphores
                 return BackendTarget::Upstream {
                     uri,
                     label: authority_lower.clone(),
+                    client,
                 };
             }
             Err(e) => {
@@ -1132,6 +1222,7 @@ pub fn resolve_backend_in(
             Ok(uri) => BackendTarget::Upstream {
                 uri,
                 label: host.label.clone(),
+                client: UpstreamClient::Dynamic,
             },
             Err(e) => {
                 warn!(
@@ -1170,6 +1261,7 @@ pub fn resolve_backend_in(
                 return BackendTarget::Upstream {
                     uri,
                     label: "lwd".to_string(),
+                    client: UpstreamClient::Plain,
                 };
             }
             Err(e) => {
@@ -1260,8 +1352,8 @@ async fn forward_to_backend_internal(
     };
     // The dynamic host entry of this request: target, routes, limits and labels all come from it.
     let dynamic = route.dynamic().cloned();
-    let (lwd_uri, backend_type) = match resolve_backend_in(config, inner_request, route) {
-        BackendTarget::Upstream { uri, label } => (uri, label),
+    let (lwd_uri, backend_type, client) = match resolve_backend_in(config, inner_request, route) {
+        BackendTarget::Upstream { uri, label, client } => (uri, label, client),
         BackendTarget::Rejected => {
             // Unknown authority: reject with 403 per ZIP draft
             warn!(
@@ -1558,17 +1650,21 @@ async fn forward_to_backend_internal(
     let idle = Duration::from_secs(config.long_poll_idle_secs);
 
     // Use a TLS-capable client for https:// backends and an h2c client for http:// upstreams.
-    let http_response = if dynamic.is_some() {
+    // The client was decided with the target (`UpstreamClient`); a `require_pq` alias has only
+    // the hybrid-only one.
+    let http_response = if client == UpstreamClient::Dynamic {
         // Dynamic hosts: the client whose resolver hands out public addresses only.
         timeout(overall, dynamic_backend_client().request(http_request))
             .await
             .map_err(|_| anyhow!("Backend did not respond within {:?}", overall))?
             .map_err(|e| anyhow!("HTTPS request failed: {:?}", e))?
-    } else if lwd_uri.starts_with("https://") {
-        timeout(overall, https_backend_client().request(http_request))
-            .await
-            .map_err(|_| anyhow!("Backend did not respond within {:?}", overall))?
-            .map_err(|e| anyhow!("HTTPS request failed: {:?}", e))?
+    } else if matches!(client, UpstreamClient::Https | UpstreamClient::RequirePq) {
+        timeout(
+            overall,
+            send_https_backend(client == UpstreamClient::RequirePq, http_request),
+        )
+        .await
+        .map_err(|_| anyhow!("Backend did not respond within {:?}", overall))??
     } else {
         let call = crate::lwd_endpoints::CallOpts {
             network: &config.network,
@@ -1848,8 +1944,9 @@ pub async fn forward_to_backend_stream_in(
     // Authority and path validation
     // The dynamic host entry of this request: target, routes, limits and labels all come from it.
     let dynamic = route.dynamic().cloned();
-    let (backend_uri, backend_type) = match resolve_backend_in(config, inner_request, route) {
-        BackendTarget::Upstream { uri, label } => (uri, label),
+    let (backend_uri, backend_type, client) = match resolve_backend_in(config, inner_request, route)
+    {
+        BackendTarget::Upstream { uri, label, client } => (uri, label, client),
         BackendTarget::Rejected => {
             warn!(
                 request_id = ?request_id,
@@ -2178,17 +2275,21 @@ pub async fn forward_to_backend_stream_in(
     // (a) Normal SSE backends (Flexa) send headers immediately and stream events.
     // (b) The overall timeout bounds the worst case.
     // (c) A backend that takes >25s to send headers is effectively unavailable.
-    let http_response = if dynamic.is_some() {
+    // The client was decided with the target (`UpstreamClient`); a `require_pq` alias has only
+    // the hybrid-only one.
+    let http_response = if client == UpstreamClient::Dynamic {
         // Dynamic hosts: the client whose resolver hands out public addresses only.
         timeout(overall, dynamic_backend_client().request(http_request))
             .await
             .map_err(|_| anyhow!("Backend did not respond within {:?}", overall))?
             .map_err(|e| anyhow!("HTTPS request failed: {:?}", e))?
-    } else if backend_uri.starts_with("https://") {
-        timeout(overall, https_backend_client().request(http_request))
-            .await
-            .map_err(|_| anyhow!("Backend did not respond within {:?}", overall))?
-            .map_err(|e| anyhow!("HTTPS request failed: {:?}", e))?
+    } else if matches!(client, UpstreamClient::Https | UpstreamClient::RequirePq) {
+        timeout(
+            overall,
+            send_https_backend(client == UpstreamClient::RequirePq, http_request),
+        )
+        .await
+        .map_err(|_| anyhow!("Backend did not respond within {:?}", overall))??
     } else {
         let call = crate::lwd_endpoints::CallOpts {
             network: &config.network,
@@ -2591,6 +2692,7 @@ mod tests {
             backend_headers: std::collections::HashMap::new(),
             backends_policy: std::collections::HashMap::new(),
             backends_policy_default_allow: true,
+            backends_require_pq: Default::default(),
             max_inflight_lwd: 128,
             max_inflight_lwd_heavy: 32,
             lwd_heavy_block_range: 100,
@@ -2695,7 +2797,7 @@ mod tests {
         let t = resolve_backend(&cfg, &req("ohttp-gateway-testnet.example"));
         assert!(t.is_lwd());
         match t {
-            BackendTarget::Upstream { uri, label } => {
+            BackendTarget::Upstream { uri, label, .. } => {
                 assert_eq!(label, "lwd");
                 assert_eq!(
                     uri,
@@ -2731,7 +2833,7 @@ mod tests {
     fn test_resolve_backend_mapped_not_cacheable() {
         let cfg = test_config(&["ohttp-gateway-testnet.example"]);
         match resolve_backend(&cfg, &req("api1.example.com")) {
-            BackendTarget::Upstream { uri, label } => {
+            BackendTarget::Upstream { uri, label, .. } => {
                 // label is the actual authority for per-alias semaphores
                 assert_eq!(label, "api1.example.com");
                 assert!(uri.starts_with("https://prices-upstream.example/"));
@@ -2905,7 +3007,7 @@ mod tests {
         // Valid mapped backend (lowercase)
         let result = resolve_backend(&cfg, &req("api1.example.com"));
         match result {
-            BackendTarget::Upstream { uri, label } => {
+            BackendTarget::Upstream { uri, label, .. } => {
                 // label is the actual authority for per-alias semaphores
                 assert_eq!(label, "api1.example.com");
                 assert!(uri.starts_with("https://prices-upstream.example/"));
@@ -3033,6 +3135,7 @@ mod policy_enforcement_tests {
             backend_headers: HashMap::new(),
             backends_policy,
             backends_policy_default_allow: false,
+            backends_require_pq: Default::default(),
             max_inflight_lwd: 128,
             max_inflight_lwd_heavy: 32,
             lwd_heavy_block_range: 100,
@@ -3270,6 +3373,7 @@ mod policy_tests {
             backend_headers: std::collections::HashMap::new(),
             backends_policy,
             backends_policy_default_allow: false,
+            backends_require_pq: Default::default(),
             max_inflight_lwd: 128,
             max_inflight_lwd_heavy: 32,
             lwd_heavy_block_range: 100,
@@ -3410,6 +3514,7 @@ mod method_wildcard_tests {
             backend_headers: HashMap::new(),
             backends_policy,
             backends_policy_default_allow: false,
+            backends_require_pq: Default::default(),
             max_inflight_lwd: 128,
             max_inflight_lwd_heavy: 32,
             lwd_heavy_block_range: 100,
@@ -3489,6 +3594,7 @@ mod path_semantics_tests {
             backend_headers: HashMap::new(),
             backends_policy,
             backends_policy_default_allow: false,
+            backends_require_pq: Default::default(),
             max_inflight_lwd: 128,
             max_inflight_lwd_heavy: 32,
             lwd_heavy_block_range: 100,
@@ -3572,6 +3678,7 @@ mod path_semantics_tests {
             backend_headers: HashMap::new(),
             backends_policy,
             backends_policy_default_allow: false,
+            backends_require_pq: Default::default(),
             max_inflight_lwd: 128,
             max_inflight_lwd_heavy: 32,
             lwd_heavy_block_range: 100,
@@ -3663,6 +3770,7 @@ mod path_semantics_tests {
             backend_headers: HashMap::new(),
             backends_policy,
             backends_policy_default_allow: false,
+            backends_require_pq: Default::default(),
             max_inflight_lwd: 128,
             max_inflight_lwd_heavy: 32,
             lwd_heavy_block_range: 100,
@@ -3884,6 +3992,7 @@ mod stream_tests {
             backend_headers: std::collections::HashMap::new(),
             backends_policy: std::collections::HashMap::new(),
             backends_policy_default_allow: true,
+            backends_require_pq: Default::default(),
             max_inflight_lwd: 128,
             max_inflight_lwd_heavy: 32,
             lwd_heavy_block_range: 100,
@@ -4115,6 +4224,7 @@ mod stream_tests {
             backend_headers,
             backends_policy: std::collections::HashMap::new(),
             backends_policy_default_allow: true,
+            backends_require_pq: Default::default(),
             max_inflight_lwd: 128,
             max_inflight_lwd_heavy: 32,
             lwd_heavy_block_range: 100,
@@ -5436,6 +5546,112 @@ mod stream_tests {
                 .collect();
             assert_eq!(lists, vec![&expected], "{host}");
         }
+    }
+
+    /// A `require_pq` alias whose upstream is `url`, through the collected and the streamed
+    /// forward: (status, body) of the collected answer or its error, and the streamed status or
+    /// its error.
+    async fn require_pq_forwards(
+        url: &str,
+    ) -> (Result<(u16, Vec<u8>), String>, Result<u16, String>) {
+        let state = make_test_state(url, 1024 * 1024);
+        let mut config = state.config.clone();
+        config.backends_require_pq = ["test.example.com".to_string()].into();
+        let state = Arc::try_unwrap(state).ok().unwrap();
+        let state = Arc::new(AppState { config, ..state });
+        let request = InnerRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            authority: "test.example.com".to_string(),
+            headers: vec![],
+            body: vec![],
+        };
+        // The client is decided with the target.
+        match resolve_backend(&state.config, &request) {
+            BackendTarget::Upstream { client, .. } => {
+                assert_eq!(client, UpstreamClient::RequirePq, "{url}")
+            }
+            BackendTarget::Rejected => {}
+            _ => panic!("{url}"),
+        }
+        let collected = forward_to_backend(&state, &request)
+            .await
+            .map(|r| (r.status, r.body))
+            .map_err(|e| format!("{e:#}"));
+        let streamed = forward_to_backend_stream(&state, &request, uuid::Uuid::new_v4(), None)
+            .await
+            .map(|(status, _, _)| status)
+            .map_err(|e| format!("{e:#}"));
+        (collected, streamed)
+    }
+
+    #[tokio::test]
+    async fn a_require_pq_alias_never_falls_back_to_a_classical_or_unverified_upstream() {
+        use crate::pq_tls::tests::{
+            hybrid_tests_run, spawn_server, spawn_server_as, Identity, Server,
+        };
+        // A plain HTTP upstream is refused before anything is sent, on both paths (the
+        // configuration refuses it too; this is the forwarder's own guard).
+        let (collected, streamed) = require_pq_forwards("http://127.0.0.1:9").await;
+        assert_eq!(collected.unwrap().0, 403);
+        assert_eq!(streamed.unwrap(), 403);
+        if !hybrid_tests_run() {
+            return;
+        }
+        // A verified hybrid upstream is reached on both paths, the scheme in any case.
+        let addr = spawn_server(Server::Hybrid);
+        for url in [format!("https://{addr}"), format!("HTTPS://{addr}")] {
+            let (collected, streamed) = require_pq_forwards(&url).await;
+            assert_eq!(collected.unwrap(), (200, b"ok".to_vec()), "{url}");
+            assert_eq!(streamed.unwrap(), 200, "{url}");
+        }
+        // Classical only, TLS 1.2 only, untrusted, or another name: never connected to.
+        for (kind, id) in [
+            (Server::ClassicOnly, Identity::Trusted),
+            (Server::Tls12Only, Identity::Trusted),
+            (Server::Hybrid, Identity::Untrusted),
+            (Server::Hybrid, Identity::OtherName),
+        ] {
+            let addr = spawn_server_as(kind, id);
+            let (collected, streamed) = require_pq_forwards(&format!("https://{addr}")).await;
+            let collected = collected.unwrap_err();
+            assert!(
+                collected.contains("require_pq"),
+                "{kind:?} {id:?}: {collected}"
+            );
+            assert!(streamed.is_err(), "{kind:?} {id:?}");
+        }
+    }
+
+    /// Every use of the default HTTPS client: the selector of the forward paths (which a
+    /// `require_pq` alias never reaches with `UpstreamClient::Https`) and the coinbase provider
+    /// (whose kind the configuration refuses `require_pq` for). Any other caller must be
+    /// added here, deliberately.
+    #[test]
+    fn no_other_code_reaches_the_default_https_client() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut callers = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if name.ends_with("_tests.rs") {
+                    continue;
+                }
+                let n = text.matches(concat!("https_backend_client", "()")).count();
+                if n > 0 {
+                    callers.push((name, n));
+                }
+            }
+        }
+        callers.sort();
+        // proxy.rs: its definition, `send_https_backend`, and its own test of the pool (twice).
+        assert_eq!(
+            callers,
+            vec![("coinbase.rs".to_string(), 1), ("proxy.rs".to_string(), 4)],
+            "a new caller of the default HTTPS client must be checked against require_pq"
+        );
     }
 }
 

@@ -76,8 +76,8 @@ with a warning for one release) holds the policy in the grammar the gateway has 
   `cache` (`THIRD_PARTY_CACHE_ROUTES`, `METHOD /path@TTL`; each must be within `routes`),
   `rate_limit` (`THIRD_PARTY_RATE_LIMITS`), `query_rules` (`THIRD_PARTY_QUERY_RULES`),
   `read_routes` (`REPLAY_READ_ROUTES`), `one_sided_write_routes`
-  (`REPLAY_ONE_SIDED_WRITE_ROUTES`). Two integrations with one alias, or an alias that is a
-  gateway host, are errors;
+  (`REPLAY_ONE_SIDED_WRITE_ROUTES`), `require_pq` (`BACKENDS_REQUIRE_PQ`, see "Routing and
+  backends"). Two integrations with one alias, or an alias that is a gateway host, are errors;
 - `[integrations.<label>]` with `kind = "coinbase"` (cargo feature `coinbase`, on by default):
   the Coinbase Onramp provider, see "Coinbase integration" below. It takes `alias`, `upstream`,
   `auth`, `enabled`, `rate_limit`, `status_rate_limit` (all required), `redirect_url` and
@@ -580,6 +580,7 @@ gateway itself):
 | `[integrations.<label>]` `alias`, `upstream` (`BACKENDS`) | unset | Third-party aliases, `alias=https://base-url,...`. An inner request whose `:authority` equals an alias (case-insensitive) is sent to that base URL. `lwd` is reserved. `http://` is accepted for tests. |
 | `headers` of an integration or `[hosts."<authority>"]` (`BACKEND_HEADERS`) | unset | Headers set on requests to an alias, `alias=Header-Name:value,...` (e.g. an API key). Of the client's inner headers only `content-type`, `grpc-timeout`, `grpc-encoding` and `grpc-accept-encoding` are forwarded and, for `FLEXA_ALIAS` only, the headers listed under `FLEXA_PUBLISHABLE_KEY` and `Authorization`; client cookies never reach a backend. |
 | `routes` of an integration or `[hosts."<authority>"]` (`BACKENDS_POLICY`) | unset | Allowed operations per authority, `alias=METHOD /path,METHOD /prefix/*;alias2=...` (`*` method = any; `/*` suffix = prefix match on a segment boundary). A request to an alias without an entry is refused with inner 403 unless `BACKENDS_POLICY_DEFAULT=allow`. An entry for a `GATEWAY_HOSTS` host restricts the lightwalletd routes too. An entry for any other authority is never applied (warned). |
+| `require_pq` of an integration (`BACKENDS_REQUIRE_PQ`) | `false` | Post-quantum key exchange towards the integration's upstream. Every `https://` upstream is connected to with OpenSSL's default groups: the hybrid X25519MLKEM768 is offered first and the server chooses, so a server without a hybrid group (or one that prefers a classical group) agrees on a classical one. `true` (the variable: comma-separated aliases) offers **only** the hybrid groups X25519MLKEM768 and SecP384r1MLKEM1024 over TLS 1.3, with the roots and the certificate and host name verification of every backend connection (the same root files, found by the same version of the same crate, `openssl-probe`, as the default client's TLS library): a server without one of them is not connected to, and the request fails as for any upstream that cannot be connected to (the error names `require_pq`). The client is decided once, where the alias is resolved to its upstream, and carried with the request: every forward path takes it from there, so such an alias's request is refused rather than sent any other way (a non-https upstream is refused there too), and the connector checks after the handshake that a hybrid group was agreed. Startup error for an alias that is not in `BACKENDS`, an upstream whose scheme is not `https` (in any case), kind `coinbase`, and a build whose TLS library has no hybrid group (OpenSSL older than 3.5); the client is built at startup. **Rollback:** a release without the setting refuses `require_pq` in a file (unknown key) but silently ignores `BACKENDS_REQUIRE_PQ` in the environment form, which then fails open (classical connections accepted): remove the alias from it, or do not roll back, where that matters. For an upstream known to support the hybrid groups where a classical connection must never happen; no integration needs it today. |
 | `backends_policy_default` (`BACKENDS_POLICY_DEFAULT`) | deny | `allow`: aliases without a `BACKENDS_POLICY` entry accept every operation. Insecure. |
 | `query_rules` of an integration (`THIRD_PARTY_QUERY_RULES`) | unset | Allowed query strings per exact route of a `BACKENDS` alias, `alias=METHOD /path?name=VALUE&name2=VALUE2,METHOD /path?;alias2=...` (e.g. `prices.example=GET /v1/quotes?symbol=ZEC&convert={in:USD|EUR}`). VALUE is a literal (exact, case-sensitive), `{in:A|B|C}` (exactly one of 1 to 256 distinct alternatives, each 1 to 64 characters of `[A-Za-z0-9._~-]`), `{upper:MIN-MAX}` (MIN to MAX ASCII uppercase letters, MAX at most 32) or `{from:name}` (exactly one value of the current list of `THIRD_PARTY_QUERY_VALUE_SOURCES` source `name`, which must read the same alias); prefer `{in:...}` or `{from:...}` over `{upper:...}` for upstreams the gateway sends a credential to. `/path?` = no query string (an empty one too). A request with the rule's alias, method and exact path must carry exactly the rule's parameters, in the rule's order, each once, no other, every value matching byte for byte on the raw (percent-encoded) query, so a value with `%` or `+` matches only a byte-identical literal; `,` and `;` cannot appear in a literal (write the percent-encoded form, which then must be sent byte for byte). The query is never rewritten: the string checked is the cache key and the upstream request. With several rules for one route any one suffices; one request reads each source list once. Otherwise inner 403 `policy denied` (log reason `query not allowed`, counted in `ohttp_policy_denied_total`), before `THIRD_PARTY_CACHE_ROUTES` and `THIRD_PARTY_RATE_LIMITS`: a refused request reads no cache entry and spends no upstream call. This bounds, but does not remove, cache misses: the admitted value set bounds the distinct cache keys of a route (`/path?` and `/path` are two keys), answers that are not a 200 (or never arrive) are not cached, and `THIRD_PARTY_RATE_LIMITS` still bounds the upstream calls those cost. Startup error for any other pattern, a `{from:}` naming no source or a source of another alias, a prefix path, a path the request side would refuse, an alias not in `BACKENDS` (gateway hosts and dynamic hosts get no query rules), a route its `BACKENDS_POLICY` entry does not allow, any `BACKENDS_POLICY` entry of the alias that contains `?`, and a `BACKENDS_POLICY` entry of the alias that admits a rule's path as a `*`-method or `/*` prefix entry or with another method that has no rule (those would reach the path with any query). Routes without a rule are not affected. |
 | `[value_sources.<name>]` (`THIRD_PARTY_QUERY_VALUE_SOURCES`) | unset | Allowed-value lists for `{from:name}`, read from the upstream: `name=alias GET /path#/json/pointer@REFRESH_SECS[@fallback=A|B|C];name2=...` (e.g. `fiat=prices.example GET /v1/fiat/map#/data/*/symbol@21600@fallback=USD|EUR`; `name` is `[a-z0-9_-]{1,32}`; no `@` or `;` in the path or pointer). Only rules of the same alias may use a source. Each process fetches each source itself: first after a random 0 to 5 s after startup (in the background, never delaying it), then every `REFRESH_SECS` (300 to 604800); after a failure again in 60 s, doubling up to `REFRESH_SECS`; every wait +-10 %. Processes keep their own lists, so they can differ for up to `REFRESH_SECS`. The fetch is a `GET` sent through the forwarder like any request to the alias (its `BACKENDS` base URL and `BACKEND_HEADERS` credential, the forwarder's permits, counted in the upstream metrics and logged like other forwards; a forwarder at its permit limit answers a non-200, which is a `status` failure and retried), within 10 s, reading at most 256 KiB; it does not use `THIRD_PARTY_CACHE_ROUTES` and does not count against `THIRD_PARTY_RATE_LIMITS` (its upstream cost is one call per source per process per `REFRESH_SECS`, more while failing, at most about one a minute). The pointer is RFC 6901, a segment `*` iterates an array (at most two); each selected item must be a JSON string of 1 to 64 characters of `[A-Za-z0-9._~-]`, others are skipped (`ohttp_query_value_source_skipped_total`); duplicates are merged; more than 2048 values rejects the document (the walk stops there). **Failure semantics:** a refresh that fails (transport error or timeout, a status other than 200, a body over 256 KiB, not JSON, the pointer not found, no valid value, too many values, or fewer valid values than half the list admitted now, rounded up, at least one) changes nothing: the last accepted list stays, so a list never becomes empty. A list smaller than half the admitted one is never accepted by a refresh, however often it is fetched: the admitted list is held until a restart (with a smaller or no fallback) or a configuration change. Alert on `ohttp_query_value_source_refresh_total{result="too_few"}` and on a stale `ohttp_query_value_source_last_success_timestamp_seconds` (0 = never succeeded). Before the first accepted fetch the `fallback` values (same character rule) are admitted; the first accepted list replaces the fallback (it is not merged), and the half rule compares with the fallback then. Without a fallback `{from:name}` admits nothing (inner 403 `policy denied`) until then. A failed refresh logs its result, HTTP status and error, never the body or values; an accepted change logs counts only. Startup error for a malformed entry, a duplicate name, an alias not in `BACKENDS`, a source no `{from:}` uses, a route the alias's `BACKENDS_POLICY` does not allow through an exact `GET` entry (the same checks as for `THIRD_PARTY_QUERY_RULES` routes), and a source request a query rule of its route would refuse. Unset or blank: no source. |
@@ -690,6 +691,63 @@ Rules:
   only after every replica runs with the source.
 - In `proxy` mode (`GATEWAY_MODE=proxy`, no OHTTP) a dynamic host is selected by the request's
   `Host`, exactly like a `BACKENDS` alias, under the same rules as above.
+- **Post-quantum probe.** Every served host is probed for a hybrid (ML-KEM) TLS key exchange,
+  at the addresses its requests could use: one function resolves for both (the public-address
+  rule and `DYNAMIC_HOSTS_DENY_CIDRS` above, IPv4 and IPv6), tried in the resolver's order as a
+  request connection tries them, each attempt (TCP connect and handshake) within its share of
+  what the resolution left of the 5 s; the first address that completes a handshake is the one
+  judged (one that does not connect, whose handshake fails or that stalls past its share is
+  passed over). A probe is one TLS handshake configured exactly as the request connections
+  are (the same library settings, TLS 1.2 or later, OpenSSL's default groups with the hybrid
+  X25519MLKEM768 first, the same roots, no ALPN), so its ClientHello is a request
+  connection's; the certificate is verified for the host as for every backend connection, and
+  nothing is sent after the handshake.
+  - `pq: true`: the handshake agreed on a hybrid group.
+  - `pq: false`: it agreed on a classical group, or on TLS 1.2. A TLS 1.2 result cannot be
+    forced on a server that speaks TLS 1.3: the ClientHello offers TLS 1.3, the Finished
+    messages cover it, and OpenSSL refuses a TLS 1.2 answer that carries the RFC 8446
+    section 4.1.3 downgrade sentinel; so a verified TLS 1.2 handshake comes from a server
+    without TLS 1.3.
+  - unknown: everything else (no address, no connection or no answer within 5 s, a reset, an
+    alert, a certificate that does not verify, a group the gateway does not offer). Nothing
+    unauthenticated decides: an injected alert or a dropped probe gives unknown, never
+    `false`. The last learned value stays for at most 7 days without a probe that learns
+    something; until a value is learned the host is unknown. Hosts unknown for 24 hours or
+    more are counted in `ohttp_dynamic_hosts_pq_unknown_stale` (alert on it above 0: their
+    probes keep failing, which is what an on-path party dropping them would cause).
+
+  When: at startup before serving (waited for at most 5 s; the run is not cancelled then, it
+  goes on in the background),
+  for a host new to its list, for every host of a list that gained or lost a host (but never
+  sooner than 10 minutes after the host's last probe), after an unknown result 10 minutes
+  later, doubling with every further unknown one up to an hour, and otherwise when a result is
+  about an hour old (+-10 %); checked every minute. At most 8 probes at once, 5 s each (the
+  whole probe: resolution, TCP, handshake; resolutions run on at most 8 threads at once, each
+  source on at most its equal share of them, and a timed-out probe's resolution keeps its
+  slots until it returns), 64 per run and 512 per hour per process, each source having its
+  equal share of the hour reserved (first probes included): within a source new hosts first,
+  then renewals, then retries; the sources in turn. A source whose list keeps changing cannot
+  crowd out the others. A probe counts (and its host waits 10 minutes) only once it has really
+  started; one that got no resolver slot in time did not run (`result="not_run"`) and costs
+  nothing; what does not fit waits. A learned value older than 7 days is published as unknown whether or not a probe
+  ran since. A result
+  that arrives after the host's list changed, or after it left or moved to another source, is
+  dropped and the probe the change asked for still runs. Each process probes on its own, so
+  replicas can briefly publish different results (and revisions).
+
+  What it means: `pq: true` says a request connection to the host agreed on a hybrid group
+  when it was probed. The gateway offers the hybrid group first on every connection to every
+  upstream either way, and the server chooses; it may choose differently later, or from
+  another of its addresses. The result orders the published host list (PQ first, below), is
+  exported as `ohttp_dynamic_host_pq` and `ohttp_dynamic_hosts_pq`, and is logged when it
+  changes. It never decides whether a host is served or how it is connected to: a wrong or
+  missing result only changes which server a wallet prefers, never whether it can reach one,
+  and a preference is not a guarantee that the server a wallet ends up using is post-quantum.
+  For a connection that must be post-quantum use `require_pq` (static integrations). A build
+  whose TLS library has no hybrid group (OpenSSL older than 3.5) schedules no probe at all (no
+  resolution, no connection; one line at startup says so), publishes no `pq` and raises no
+  alert (`ohttp_dynamic_hosts_pq_unknown_stale` stays 0). The probe and its TLS settings are
+  those of a Linux build (OpenSSL, as native-tls uses on Linux).
 
 Published server lists are usually not signed: where such a document carries signatures, they
 tend to cover other entries of it, not the server lists and not the document as a whole. So without `signature_url`
@@ -714,18 +772,20 @@ OHTTP only; the path does not exist on the public listener) is answered by the g
 
 ```json
 {"version":1,"revision":"5b0c1d9e7a3f2c44","scope":"all","max_age_secs":300,
- "hosts":[{"host":"vote.example.org","routes":["GET /*","POST /*"]}]}
+ "hosts":[{"host":"vote.example.org","routes":["GET /*","POST /*"],"pq":true}]}
 ```
 
 `host` is what a wallet puts in `:authority`; nothing else about a backend is published (no
 alias target, no injected header, no source). `routes` are the operations forwarded, in
-`BACKENDS_POLICY` syntax. Under `all`, a `BACKENDS` alias is listed with its `BACKENDS_POLICY`
-rules; one without rules only under `BACKENDS_POLICY_DEFAULT=allow`, as `* /*`. `hosts` is
-sorted. `scope` repeats the mode: `all` = every third-party host the gateway carries, `dynamic`
+`BACKENDS_POLICY` syntax. `pq` (hosts of the sources only, when known): the post-quantum
+probe's result (above); unknown and a `BACKENDS` alias (not probed) have no `pq`. Under `all`, a `BACKENDS` alias is listed
+with its `BACKENDS_POLICY` rules; one without rules only under `BACKENDS_POLICY_DEFAULT=allow`,
+as `* /*`. `hosts`: those with `pq: true` first, then those without `pq`, then `pq: false`, each group sorted by name
+(clients must not depend on the order; readers that predate `pq` ignore it). `scope` repeats the mode: `all` = every third-party host the gateway carries, `dynamic`
 = only the hosts of the sources (for a wallet that replaces a compiled list, publish `all`).
 `revision` is derived from `version`, `scope`, `max_age_secs` and `hosts`, so it changes
-exactly when the document does and is the same on replicas with the same configuration and
-the same hosts. The answer carries `cache-control: max-age` and
+exactly when the document does (a `pq` change included) and is the same on replicas with the
+same configuration, the same hosts and the same probe results. The answer carries `cache-control: max-age` and
 `etag: "<revision>"`; a request whose `if-none-match` names the current revision gets a 304
 without a body. The request passes the same checks as any inner request (relay
 authentication, freshness, replay) and counts as a READ; the gateway host's `BACKENDS_POLICY`

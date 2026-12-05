@@ -17,7 +17,7 @@
 //! Tests of the published third-party host list.
 
 use super::*;
-use crate::dynamic_hosts::{DynamicHosts, Reserved};
+use crate::dynamic_hosts::{prober, DynamicHosts, HostTarget, Reserved};
 
 const TARGET: &str = "https://prices-upstream.example.com";
 
@@ -459,4 +459,96 @@ fn a_gateway_without_a_complete_list_says_so() {
     let resp = answer(&fits, &req);
     assert_eq!(resp.status, 200);
     assert!(resp.body.len() <= MAX_HOST_LIST_BYTES && resp.body.len() > 200 * 1024);
+}
+
+#[tokio::test]
+async fn hosts_carry_their_pq_flag_and_pq_hosts_come_first() {
+    use crate::pq_tls::ProbeOutcome;
+    let all = config("list_pq", PublishMode::All);
+    let req = list_request("ohttp-gateway.example");
+    let flags = |resp: &InnerResponse| -> Vec<(String, Option<bool>)> {
+        body(resp)["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| (h["host"].as_str().unwrap().to_string(), h["pq"].as_bool()))
+            .collect()
+    };
+    // Before any probe nothing is known: no `pq` at all (a static alias never has one); the
+    // order by name.
+    let before = answer(&all, &req);
+    assert_eq!(
+        flags(&before),
+        vec![
+            ("prices.example.com".to_string(), None),
+            ("vote-a.example.org".to_string(), None),
+            ("vote-b.example.org".to_string(), None),
+        ]
+    );
+    let text = String::from_utf8(before.body.clone()).unwrap();
+    assert!(!text.contains(r#""pq""#), "{text}");
+
+    // vote-b agrees on a hybrid group, vote-a does not: vote-b first, the rest by name.
+    let probe = |config: &Config| {
+        config
+            .dynamic_hosts
+            .set_prober(prober(|target: HostTarget| async move {
+                if target.authority == "vote-b.example.org" {
+                    ProbeOutcome::Pq
+                } else {
+                    ProbeOutcome::Classic
+                }
+            }))
+    };
+    probe(&all);
+    all.dynamic_hosts.probe_pq_due().await;
+    let after = answer(&all, &req);
+    assert_eq!(
+        flags(&after),
+        vec![
+            ("vote-b.example.org".to_string(), Some(true)),
+            ("prices.example.com".to_string(), None),
+            ("vote-a.example.org".to_string(), Some(false)),
+        ]
+    );
+    // A new result is a new document; the old revision gets it.
+    let old = body(&before)["revision"].as_str().unwrap().to_string();
+    let new = body(&after)["revision"].as_str().unwrap().to_string();
+    assert_ne!(old, new);
+    let mut revalidate = req.clone();
+    revalidate.headers = vec![("if-none-match".to_string(), format!("\"{old}\""))];
+    assert_eq!(answer(&all, &revalidate).status, 200);
+    // A replica with the same hosts and the same results publishes the same revision.
+    let peer = config("list_pq_peer", PublishMode::All);
+    probe(&peer);
+    peer.dynamic_hosts.probe_pq_due().await;
+    assert_eq!(body(&answer(&peer, &req))["revision"], new.as_str());
+    // Several PQ hosts keep their order by name among themselves.
+    let dynamic = config("list_pq_dynamic", PublishMode::Dynamic);
+    dynamic
+        .dynamic_hosts
+        .set_prober(prober(|_target: HostTarget| async { ProbeOutcome::Pq }));
+    dynamic.dynamic_hosts.probe_pq_due().await;
+    assert_eq!(
+        flags(&answer(&dynamic, &req)),
+        vec![
+            ("vote-a.example.org".to_string(), Some(true)),
+            ("vote-b.example.org".to_string(), Some(true)),
+        ]
+    );
+}
+
+#[test]
+fn the_order_is_pq_first_and_stable() {
+    let host = |name: &str, pq: Option<bool>| (name.to_string(), Vec::new(), pq);
+    let mut hosts = vec![
+        host("a", Some(false)),
+        host("b", None),
+        host("c", Some(true)),
+        host("d", Some(false)),
+        host("e", Some(true)),
+    ];
+    order_pq_first(&mut hosts);
+    let names: Vec<&str> = hosts.iter().map(|h| h.0.as_str()).collect();
+    assert_eq!(names, ["c", "e", "b", "a", "d"]);
 }

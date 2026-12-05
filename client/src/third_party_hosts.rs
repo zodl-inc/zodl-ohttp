@@ -40,6 +40,27 @@
 //!
 //! The list says where the gateway forwards. It does not authenticate a host: which servers a
 //! wallet uses still comes from the service's own discovery and its checks.
+//!
+//! **Post-quantum preference.** A gateway may publish `pq` for a host: `true` when its probe of
+//! the host (a handshake configured as its request connections are, the certificate verified)
+//! agreed on a hybrid (ML-KEM) TLS key exchange, `false` when it agreed on a classical one;
+//! absent: unknown. It describes the host when the gateway last probed it, not one particular
+//! connection: the gateway offers the hybrid group first on every connection either way.
+//!
+//! Among the servers a service offers for one purpose, prefer those marked `true`:
+//! [`ThirdPartyHosts::filter_servers_pq_first`] (or [`CarriedServers::pq_first`]) orders them
+//! `true`, then unknown, then `false`, keeping the service's order within each group, and
+//! [`CarriedServers::choose`] takes the first one the caller can use in that order. (To spread
+//! load, shuffle the service's list before filtering: the order within each group is kept.)
+//!
+//! What this does and does not give: hosts marked `true` are preferred while one of them is
+//! usable. The flag never makes a server usable or unusable, and never makes a wallet reach a
+//! host the gateway does not carry. It is not a guarantee that the server chosen is reached with
+//! a post-quantum key exchange: a host the gateway cannot (or no longer can) confirm is unknown
+//! and ranks after the confirmed ones, and when no confirmed host is usable the service's order
+//! decides among the rest, which may put a classical server first. Whoever can make the
+//! gateway's probes of a host fail (or forge a `false`, which the gateway's checks are meant to
+//! prevent) changes that order, not what can be reached.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -126,6 +147,10 @@ pub struct CarriedHost {
     /// in `/*` is a prefix on a segment boundary, any other is exact). For information: the
     /// gateway enforces them (inner `403 policy denied`).
     pub routes: Vec<String>,
+    /// `pq` as the gateway wrote it: `Some(true)` the gateway's probe of the host agreed on a
+    /// hybrid (post-quantum) key exchange, `Some(false)` on a classical one; `None`: no
+    /// (boolean) `pq` in the entry, unknown.
+    pub pq: Option<bool>,
 }
 
 /// A host list as a gateway published it.
@@ -139,7 +164,8 @@ pub struct HostList {
     /// `max_age_secs` as the gateway wrote it. [`ThirdPartyHosts`] uses it clamped to
     /// [`MIN_HOST_LIST_AGE`]..[`MAX_HOST_LIST_AGE`].
     pub max_age_secs: u64,
-    /// The hosts, in the gateway's order (sorted by name).
+    /// The hosts, in the gateway's order (by name; a gateway that publishes `pq` lists the
+    /// hosts with `pq: true` first). Nothing here depends on that order.
     pub hosts: Vec<CarriedHost>,
 }
 
@@ -197,14 +223,17 @@ fn read_entry(entry: &serde_json::Value) -> Option<CarriedHost> {
         .iter()
         .map(|route| route.as_str().map(str::to_owned))
         .collect::<Option<Vec<String>>>()?;
-    Some(CarriedHost { host, routes })
+    // Informational: a `pq` that is not a boolean is read as absent, never a reason to drop
+    // the host.
+    let pq = entry.get("pq").and_then(serde_json::Value::as_bool);
+    Some(CarriedHost { host, routes, pq })
 }
 
 /// Reads the gateway's answer to a host list request. Unknown fields are ignored; a document
 /// of another `version` is [`NoHostList::Version`], whatever else it holds. An entry of
 /// `hosts` that is not an object with a string `host` and a `routes` array of strings, or
 /// whose `host` no request could carry in `:authority`, is left out (such a host is then
-/// simply not carried).
+/// simply not carried). An entry's `pq` is read when it is a boolean, else taken as absent.
 pub fn read_third_party_hosts(response: &Response) -> Result<HostListAnswer, NoHostList> {
     if !matches!(response.status, 200 | 304) {
         return Err(NoHostList::Status(response.status));
@@ -357,6 +386,9 @@ pub struct CarriedServer<'a> {
     /// against the gateway's hosts. Use it as it is; another spelling of the same host (upper
     /// case, an explicit `:443`, a numeric alias) is not what the gateway knows.
     pub authority: String,
+    /// The `pq` of the host in the list held ([`ThirdPartyHosts::pq`]): `None` when unknown (no
+    /// `pq`, a host of the bootstrap list only, no list fetched).
+    pub pq: Option<bool>,
 }
 
 /// What [`ThirdPartyHosts::filter_servers`] kept.
@@ -370,11 +402,46 @@ pub struct CarriedServers<'a> {
     pub dropped: usize,
 }
 
-impl CarriedServers<'_> {
+impl<'a> CarriedServers<'a> {
     /// Whether a server is left to use. When none is, the operation fails: a dropped server
     /// is never reached another way.
     pub fn any(&self) -> bool {
         !self.carried.is_empty()
+    }
+
+    /// The servers marked `pq: true` first, then the unknown ones, then those marked
+    /// `false`; within each group the order is the one they had (the service's).
+    pub fn pq_first(mut self) -> Self {
+        self.carried.sort_by_key(|server| pq_rank(server.pq));
+        self
+    }
+
+    /// The server to use among these: the first, in [`pq_first`](Self::pq_first) order, for
+    /// which `usable` holds (the caller's check: reachable, healthy, at the right height...).
+    /// A server not marked `true` is chosen only when no server marked `true` is usable, and
+    /// one marked `false` only when no unknown one is usable either. `None` when none
+    /// is: the operation fails (a dropped server is never reached another way). `usable` is
+    /// called in that order and not after the first `true`.
+    pub fn choose<F>(&self, mut usable: F) -> Option<&CarriedServer<'a>>
+    where
+        F: FnMut(&CarriedServer<'a>) -> bool,
+    {
+        (0..3)
+            .flat_map(|rank| {
+                self.carried
+                    .iter()
+                    .filter(move |server| pq_rank(server.pq) == rank)
+            })
+            .find(|server| usable(server))
+    }
+}
+
+/// The preference rank of a `pq`: `true` 0, unknown 1, `false` 2.
+fn pq_rank(pq: Option<bool>) -> u8 {
+    match pq {
+        Some(true) => 0,
+        None => 1,
+        Some(false) => 2,
     }
 }
 
@@ -431,6 +498,8 @@ struct Held {
     list: HostList,
     /// The list's hosts as [`host_key`] writes them.
     keys: HashSet<String>,
+    /// Of those, the ones with a (boolean) `pq`, and its value.
+    pq: std::collections::HashMap<String, bool>,
     /// When the list was fetched or last confirmed.
     since: Instant,
     /// `max_age_secs`, clamped.
@@ -586,12 +655,43 @@ impl ThirdPartyHosts {
         for (url, key) in offered {
             match key {
                 Some(authority) if self.carries(&state, &authority) => {
-                    kept.carried.push(CarriedServer { url, authority })
+                    let pq = Self::pq_in(&state, &authority);
+                    kept.carried.push(CarriedServer { url, authority, pq })
                 }
                 _ => kept.dropped += 1,
             }
         }
         kept
+    }
+
+    /// [`filter_servers`](Self::filter_servers), the servers marked `pq: true` first (the
+    /// service's order kept within each group): the order to try them in. Pick one with
+    /// [`CarriedServers::choose`].
+    pub fn filter_servers_pq_first<'a, I>(&self, urls: I) -> CarriedServers<'a>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        self.filter_servers(urls).pq_first()
+    }
+
+    /// The `pq` the list held gives `host` (the `host[:port]` of `:authority`, compared like
+    /// [`is_carried`](Self::is_carried)): `None` (unknown) when no list was fetched, for a host
+    /// the list does not name (one carried by the bootstrap list included), and when the
+    /// gateway published no `pq` for it.
+    pub fn pq(&self, host: &str) -> Option<bool> {
+        host_key(host).and_then(|key| Self::pq_in(&self.state(), &key))
+    }
+
+    /// Whether the list held marks `host` `pq: true` ([`pq`](Self::pq) is `Some(true)`).
+    pub fn is_pq(&self, host: &str) -> bool {
+        self.pq(host) == Some(true)
+    }
+
+    fn pq_in(state: &State, key: &str) -> Option<bool> {
+        state
+            .held
+            .as_ref()
+            .and_then(|held| held.pq.get(key).copied())
     }
 
     /// The list held, if one was fetched.
@@ -749,6 +849,11 @@ impl ThirdPartyHosts {
                     .clamp(MIN_HOST_LIST_AGE, MAX_HOST_LIST_AGE);
                 state.held = Some(Held {
                     keys: list.hosts.iter().map(|h| h.host.clone()).collect(),
+                    pq: list
+                        .hosts
+                        .iter()
+                        .filter_map(|h| h.pq.map(|pq| (h.host.clone(), pq)))
+                        .collect(),
                     list,
                     since: now,
                     lifetime,

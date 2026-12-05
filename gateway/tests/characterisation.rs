@@ -296,7 +296,7 @@ fn verdict(
     let target = proxy::resolve_backend_in(c, &req, &route);
     let is_lwd = target.is_lwd();
     let target_json = match &target {
-        BackendTarget::Upstream { uri, label } => json!({ "upstream": uri, "label": label }),
+        BackendTarget::Upstream { uri, label, .. } => json!({ "upstream": uri, "label": label }),
         BackendTarget::Rejected => json!("rejected"),
         BackendTarget::MalformedAuthority(r) => json!({ "malformed_authority": r }),
         BackendTarget::MalformedPath(r) => json!({ "malformed_path": r }),

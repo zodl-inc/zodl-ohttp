@@ -34,6 +34,31 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   `ohttp_relay_weights_v2_object{state}`, `ohttp_relay_weights_v2_object_not_after_seconds`,
   `ohttp_relay_weights_v2_refresh_failures_total{reason}`, `ohttp_envelope_v2_relay_weights_seq`.
   An envelope with an object for two relays is about 4.8 KB longer.
+- Dynamic third-party hosts are probed for a hybrid (ML-KEM) TLS key exchange: one handshake
+  configured as the request connections are (same ClientHello), the certificate verified as for
+  every backend; `true` when it agrees on a hybrid group, `false` on a classical group or
+  TLS 1.2 (which OpenSSL's downgrade-sentinel check keeps a TLS 1.3 server from being forced
+  into), unknown otherwise (the last learned value stays, at most 7 days). Probes resolve
+  through the requests' own address rule, run at startup (bounded to 5 s), for new hosts, after
+  a list change (not sooner than 10 min after a host's last probe), after an unknown result
+  (10 min, doubling up to 1 h) and hourly; at most 8 at once, 5 s each, 64 per run, 512 per hour,
+  new hosts first and the sources in turn; a result for an older generation of a host's entry
+  is dropped. New metrics `ohttp_dynamic_host_pq{network, source, host}` (at most 256 series),
+  `ohttp_dynamic_hosts_pq{network, source, state}`,
+  `ohttp_dynamic_hosts_pq_unknown_stale{network, source}` (alert above 0) and
+  `ohttp_dynamic_host_pq_probes_total{network, source, result}`; a change is logged. Upstream
+  connections are unchanged (hybrid group offered first, the server chooses).
+- The third-party host list gives each dynamic host with a known result a `pq` boolean (no
+  field when unknown; a `BACKENDS` alias has none) and lists the hosts with `pq: true` first,
+  then those without `pq`, then `pq: false`, each group by name. Additive: readers that predate it ignore the field and do not depend on
+  the order. The revision changes once on upgrade and whenever a result changes.
+- New integration setting `require_pq` (`BACKENDS_REQUIRE_PQ`, default off): the upstream's
+  connections offer only the hybrid groups, so a server without one is never connected to.
+  Same roots and certificate and host name verification as every backend; both forward paths
+  refuse rather than send another way (the client is decided once with the resolved target).
+  Startup error with an upstream whose scheme is not https, kind `coinbase`, or a TLS library without the hybrid groups. No deployment needs
+  a change. Rollback note: an older release refuses `require_pq` in a file but silently
+  ignores `BACKENDS_REQUIRE_PQ`, which then fails open.
 - Upgrade note: secrets are read from secret files only. The gateway refuses to run, in every
   mode but `--help` and `keygen`, when a secret is passed in the environment: `HPKE_KEYS`,
   `HPKE_PRIVATE_KEY`, `HPKE_ACCEPT_ONLY_KEYS`, `CONFIGS_SIGNING_SEED_HEX`, `RELAY_SECRET`,

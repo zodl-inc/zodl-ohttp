@@ -9,6 +9,18 @@ before).
 
 ### Added
 
+- Third-party host list: `CarriedHost::pq` and `CarriedServer::pq` (`Option<bool>`: the
+  gateway's `pq` of the host, `None` when it publishes none or a non-boolean),
+  `ThirdPartyHosts::pq` / `is_pq`, `ThirdPartyHosts::filter_servers_pq_first`,
+  `CarriedServers::pq_first` and `CarriedServers::choose`: among the servers a service offers
+  for one purpose, those marked `true` first, then unknown, then `false` (the service's order
+  kept within each), and the first usable one in that order. A list without `pq` (an older
+  gateway) reads as before: everything unknown, the service's order. `pq` is a preference, not a
+  guarantee: it never makes a server usable or unusable, and when no confirmed server is usable
+  the service's order decides among the rest. Compatibility: `CarriedHost` and `CarriedServer`
+  were already `#[non_exhaustive]` before this release, so code outside the crate could neither
+  build them nor destructure them without `..`; the new fields need no change there. Code that
+  matches them with `..` and code that reads their existing fields is unaffected.
 - The post-quantum hybrid suite: MLKEM1024-P384 (HPKE KEM `0x0051`, ML-KEM-1024 and P-384, the
   construction of draft-ietf-hpke-pq-04 with the combiner of draft-irtf-cfrg-concrete-hybrid-kems-03),
   HKDF-SHA384, AES-256-GCM. `Suite` names both suites; `Suite::PREFERENCE` is the order a client

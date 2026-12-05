@@ -65,6 +65,7 @@ mod ohttp;
 mod ohttp_chunked;
 mod origin;
 mod padding;
+mod pq_tls;
 mod prefetch;
 mod proxy;
 mod query_rules;
@@ -302,6 +303,23 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
     // Without GATEWAY_HOSTS every unknown authority would reach lightwalletd, so refuse to start.
     config::require_gateway_hosts(&config.mode, &config.gateway_hosts)?;
 
+    // BACKENDS_REQUIRE_PQ: the hybrid-only client is built now, so a build that cannot make it
+    // stops here instead of failing the first request.
+    if !config.backends_require_pq.is_empty() {
+        if proxy::pq_backend_client().is_none() {
+            anyhow::bail!(
+                "BACKENDS_REQUIRE_PQ is set but the post-quantum TLS client cannot be built"
+            );
+        }
+        let mut aliases: Vec<&String> = config.backends_require_pq.iter().collect();
+        aliases.sort();
+        info!(
+            aliases = ?aliases,
+            network = %config.network,
+            "Upstreams that require a post-quantum TLS key exchange (BACKENDS_REQUIRE_PQ)"
+        );
+    }
+
     // Dynamic third-party hosts (DYNAMIC_HOST_SOURCES): one refresh per source before serving
     // (its network waits end with the fetch timeout; checking and applying a document comes on
     // top), so a starting process knows the hosts its peers serve. A
@@ -313,7 +331,11 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
             "Dynamic host sources configured (DYNAMIC_HOST_SOURCES)"
         );
         config.dynamic_hosts.refresh_all().await;
+        // Their post-quantum support, bounded (dynamic_hosts::PQ_PROBE_TIMEOUT): what is not
+        // learned by then is probed by the task.
+        config.dynamic_hosts.probe_pq_at_startup().await;
         config.dynamic_hosts.spawn_refresh_tasks();
+        config.dynamic_hosts.spawn_pq_probe_task();
     }
     match config.host_list.mode {
         host_list::PublishMode::Off => {}
@@ -3894,6 +3916,7 @@ mod handler_tests {
             backend_headers: HashMap::new(),
             backends_policy: HashMap::new(),
             backends_policy_default_allow: true,
+            backends_require_pq: Default::default(),
             max_upstream_response_bytes: 64 * 1024 * 1024,
             max_inflight_upstream: 256,
             max_inflight_per_backend: 64,

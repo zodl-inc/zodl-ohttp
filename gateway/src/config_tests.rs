@@ -133,4 +133,54 @@ mod security_tests {
         assert!(hosts.is_empty());
         assert!(require_gateway_hosts("ohttp", &hosts).is_err());
     }
+
+    #[test]
+    fn require_pq_names_https_aliases_and_needs_the_hybrid_groups() {
+        let backends: HashMap<String, String> = [
+            (
+                "prices.example".to_string(),
+                "https://prices-api.example".to_string(),
+            ),
+            (
+                "plain.example".to_string(),
+                "http://plain-api.example".to_string(),
+            ),
+            (
+                "bare.example".to_string(),
+                "bare-api.example:8080".to_string(),
+            ),
+            (
+                "upper.example".to_string(),
+                "HTTPS://upper-api.example".to_string(),
+            ),
+        ]
+        .into();
+        let set = parse_backends_require_pq(" Prices.Example, ", &backends, || true).unwrap();
+        assert_eq!(set, HashSet::from(["prices.example".to_string()]));
+        // The scheme in any case.
+        assert!(parse_backends_require_pq("upper.example", &backends, || true).is_ok());
+        assert!(
+            parse_backends_require_pq("", &backends, || panic!("not asked without aliases"))
+                .unwrap()
+                .is_empty()
+        );
+        for (raw, needle) in [
+            ("nowhere.example", "not a BACKENDS alias"),
+            ("plain.example", "not https://"),
+            ("bare.example", "not https://"),
+        ] {
+            let e = parse_backends_require_pq(raw, &backends, || true)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(needle), "{raw}: {e}");
+        }
+        // Never a silent classical connection: no hybrid group in the library is an error.
+        let e = parse_backends_require_pq("prices.example", &backends, || false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no hybrid key exchange group"), "{e}");
+        // From the environment: unset is the default (empty).
+        let config = with_vars([("GATEWAY_MODE", "ohttp")], Config::from_env).unwrap();
+        assert!(config.backends_require_pq.is_empty());
+    }
 }

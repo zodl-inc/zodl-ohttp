@@ -16,7 +16,7 @@
 
 // Configuration — Environment variables
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// One accepted `X-Relay-Secret` and the relay it belongs to.
 ///
@@ -215,6 +215,11 @@ pub struct Config {
     /// If an alias has no policy and BACKENDS_POLICY_DEFAULT != "allow", all requests are denied.
     pub backends_policy: HashMap<String, Vec<(String, String)>>,
     pub backends_policy_default_allow: bool,
+    /// `BACKENDS_REQUIRE_PQ` (`require_pq` of an integration): the aliases (lowercase) whose
+    /// upstream connections must agree on a hybrid (post-quantum) TLS key exchange
+    /// (`pq_tls::PqHttpsConnector`); a server without one is not connected to.
+    /// Every other upstream offers the hybrid group first and accepts a classical one.
+    pub backends_require_pq: HashSet<String>,
     /// Maximum upstream response size in bytes (default 64 MiB)
     pub max_upstream_response_bytes: usize,
     /// Maximum inflight upstream requests globally (default 256)
@@ -383,6 +388,15 @@ impl Config {
         let backends_policy_default_allow = crate::config_source::var("BACKENDS_POLICY_DEFAULT")
             .map(|v| v.eq_ignore_ascii_case("allow"))
             .unwrap_or(false);
+        // Strict parsing: a malformed entry is an error, never skipped.
+        let backends = zodl_ohttp_integrations::core::policy::parse_backends(
+            &crate::config_source::var("BACKENDS").unwrap_or_default(),
+        )?;
+        let backends_require_pq = parse_backends_require_pq(
+            &crate::config_source::var("BACKENDS_REQUIRE_PQ").unwrap_or_default(),
+            &backends,
+            crate::pq_tls::hybrid_groups_supported,
+        )?;
 
         // Only a configuration file in force has any; mainnet only.
         let coinbase = crate::coinbase::Integrations::from_policy(&network)?;
@@ -454,10 +468,7 @@ impl Config {
             },
             redis_url: crate::config_source::var("REDIS_URL").unwrap_or_default(),
             redis_security_url: crate::config_source::var("REDIS_SECURITY_URL").unwrap_or_default(),
-            // Strict parsing: a malformed entry is an error, never skipped.
-            backends: zodl_ohttp_integrations::core::policy::parse_backends(
-                &crate::config_source::var("BACKENDS").unwrap_or_default(),
-            )?,
+            backends,
             backend_headers: zodl_ohttp_integrations::core::policy::parse_backend_headers(
                 &crate::config_source::var("BACKEND_HEADERS").unwrap_or_default(),
             )?,
@@ -474,6 +485,7 @@ impl Config {
             gateway_hosts,
             backends_policy,
             backends_policy_default_allow,
+            backends_require_pq,
             // Capped below, with the chunk size known (`chunked_stream::max_response_content`).
             max_upstream_response_bytes: crate::config_source::var("MAX_UPSTREAM_RESPONSE_BYTES")
                 .ok()
@@ -594,6 +606,38 @@ impl Config {
             ..config
         })
     }
+}
+
+/// `BACKENDS_REQUIRE_PQ`: comma-separated `BACKENDS` aliases (case-insensitive) whose upstream
+/// must agree on a hybrid TLS key exchange. Each must be an alias with an `https://` upstream,
+/// and the TLS library must have the hybrid groups (`hybrid_supported`, asked only when an alias
+/// is named): otherwise a startup error, never a silent classical connection.
+pub fn parse_backends_require_pq(
+    raw: &str,
+    backends: &HashMap<String, String>,
+    hybrid_supported: impl FnOnce() -> bool,
+) -> anyhow::Result<HashSet<String>> {
+    let mut aliases = HashSet::new();
+    for alias in raw
+        .split(',')
+        .map(|a| a.trim().to_ascii_lowercase())
+        .filter(|a| !a.is_empty())
+    {
+        let Some(upstream) = backends.get(&alias) else {
+            anyhow::bail!("Invalid BACKENDS_REQUIRE_PQ: '{alias}' is not a BACKENDS alias");
+        };
+        if !zodl_ohttp_integrations::core::config::is_https_upstream(upstream) {
+            anyhow::bail!("Invalid BACKENDS_REQUIRE_PQ: the upstream of '{alias}' is not https://");
+        }
+        aliases.insert(alias);
+    }
+    if !aliases.is_empty() && !hybrid_supported() {
+        anyhow::bail!(
+            "BACKENDS_REQUIRE_PQ is set but the TLS library of this build has no hybrid key exchange group ({})",
+            crate::pq_tls::HYBRID_GROUPS
+        );
+    }
+    Ok(aliases)
 }
 
 /// `ALLOW_UNAUTHENTICATED_RELAY`, `LOG_OUTER_HEADER_NAMES`: `1` or `true` (any case, not
@@ -784,6 +828,7 @@ pub(crate) fn test_config() -> Config {
         backend_headers: HashMap::new(),
         backends_policy: HashMap::new(),
         backends_policy_default_allow: false,
+        backends_require_pq: Default::default(),
         max_inflight_lwd: 128,
         max_inflight_lwd_heavy: 32,
         lwd_heavy_block_range: 100,

@@ -335,7 +335,7 @@ pub fn inner_request(plaintext: &[u8]) {
     let config = config();
 
     let target = proxy::resolve_backend(config, &request);
-    if let BackendTarget::Upstream { uri, label } = &target {
+    if let BackendTarget::Upstream { uri, label, .. } = &target {
         let uri: http::Uri = uri.parse().expect("a resolved upstream URI parses");
         let expected = if label == "lwd" {
             LWD_ADDR.to_string()

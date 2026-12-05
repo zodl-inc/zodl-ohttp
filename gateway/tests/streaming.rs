@@ -60,6 +60,7 @@ fn gateway_config() -> Config {
         backend_headers: HashMap::new(),
         backends_policy: HashMap::new(),
         backends_policy_default_allow: false,
+        backends_require_pq: Default::default(),
         max_inflight_lwd: 128,
         max_inflight_lwd_heavy: 32,
         lwd_heavy_block_range: 100,

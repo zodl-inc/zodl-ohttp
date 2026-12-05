@@ -1310,7 +1310,7 @@ fn routed_config(source: &str, urls: &[&str]) -> crate::config::Config {
 
 fn upstream(target: BackendTarget) -> Option<(String, String)> {
     match target {
-        BackendTarget::Upstream { uri, label } => Some((uri, label)),
+        BackendTarget::Upstream { uri, label, .. } => Some((uri, label)),
         _ => None,
     }
 }
@@ -1522,7 +1522,7 @@ fn the_served_set_is_swapped_whole_under_load() {
                     // A host in one of them is served or unknown, never anything else.
                     for host in ["a.example.org", "c.example.org"] {
                         match proxy::resolve_backend(&config, &get(host, "/shielded-vote/x")) {
-                            BackendTarget::Upstream { uri, label } => {
+                            BackendTarget::Upstream { uri, label, .. } => {
                                 assert_eq!(uri, format!("https://{host}/shielded-vote/x"));
                                 assert_eq!(label, "dynamic:swap");
                             }

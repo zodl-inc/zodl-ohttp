@@ -1273,6 +1273,7 @@ mod tests {
             backend_headers: std::collections::HashMap::new(),
             backends_policy: std::collections::HashMap::new(),
             backends_policy_default_allow: false,
+            backends_require_pq: Default::default(),
             max_upstream_response_bytes: 64 * 1024 * 1024,
             max_inflight_upstream: 256,
             max_inflight_per_backend: 64,

@@ -26,6 +26,16 @@ hyper = { version = "1.5", features = ["full"] }
 # are already enabled through axum/tonic, listed here so the lock does not change.
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 hyper-tls = "0.6"
+# The post-quantum probe of dynamic hosts and the connector of `require_pq` integrations
+# (`pq_tls.rs`): OpenSSL's own API for the key exchange groups, which native-tls does not expose.
+# The same OpenSSL as hyper-tls's (already in the lock through native-tls).
+openssl = "0.10"
+tokio-openssl = "0.6"
+# The negotiated group of a probe's handshake (`SSL_get_negotiated_group`, a control the
+# openssl crate does not wrap) and the roots as native-tls finds them (all in the lock already).
+openssl-sys = "0.9"
+foreign-types = "0.3"
+openssl-probe = "0.2"
 http-body-util = "0.1"
 
 # OHTTP / HPKE: the classic suite (`x25519`, `aes`) and the hybrid MLKEM1024-P384, HKDF-SHA384,

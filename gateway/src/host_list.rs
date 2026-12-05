@@ -29,18 +29,27 @@
 //!   "revision": "5b0c1d9e7a3f2c44",
 //!   "scope": "all",
 //!   "max_age_secs": 300,
-//!   "hosts": [ { "host": "vote.example.org", "routes": ["GET /*", "POST /*"] } ] }
+//!   "hosts": [ { "host": "vote.example.org", "routes": ["GET /*", "POST /*"], "pq": true } ] }
 //! ```
 //!
 //! - `host` is what a wallet puts in `:authority`. Nothing else about a backend is published:
 //!   no alias target, no injected header, no source URL.
 //! - `routes` are the operations the gateway forwards, in the `BACKENDS_POLICY` grammar.
+//! - `pq` (hosts of the dynamic sources only, when known; `dynamic_hosts.rs`): `true` the
+//!   gateway's last probe of the host (a request-like handshake, the certificate verified)
+//!   agreed on a hybrid (ML-KEM) TLS key exchange; `false` it agreed on a classical group or
+//!   TLS 1.2. Absent: unknown (not probed yet, nothing authenticated learned, a
+//!   `BACKENDS` alias). The gateway offers the hybrid group first on every connection either
+//!   way; `pq` is a preference hint, not a property of a particular connection. Readers that
+//!   do not know the field ignore it.
 //! - `scope` says what the list covers: `all` = every third-party host the gateway carries;
 //!   `dynamic` = only the hosts of the dynamic sources (the `BACKENDS` aliases are not listed).
-//! - `hosts` is sorted; `revision` is derived from `version`, `scope`, `max_age_secs` and `hosts`, so it
-//!   changes exactly when the document does and replicas with the same configuration and the
-//!   same hosts publish the same value. It is also the `etag`; a request whose `if-none-match`
-//!   names it gets a 304 without a body.
+//! - `hosts`: the hosts with `pq: true` first, then those without `pq`, then `pq: false`, each
+//!   group sorted by name.
+//!   `revision` is derived from `version`, `scope`, `max_age_secs` and `hosts`, so it
+//!   changes exactly when the document does and replicas with the same configuration, the
+//!   same hosts and the same probe results publish the same value. It is also the `etag`; a
+//!   request whose `if-none-match` names it gets a 304 without a body.
 //!
 //! Modes: `off` (default; the path is an ordinary lightwalletd path), `dynamic` (hosts of
 //! `DYNAMIC_HOST_SOURCES` only), `all` (the `BACKENDS` aliases too: one with a `BACKENDS_POLICY`
@@ -153,21 +162,25 @@ pub fn is_request(config: &Config, inner_request: &InnerRequest) -> bool {
     !host.is_empty() && config.gateway_hosts.iter().any(|h| h == host)
 }
 
-/// The hosts published now, sorted by name, each with its routes as `METHOD /pattern`.
-fn published_hosts(config: &Config) -> Vec<(String, Vec<String>)> {
+/// One published host: name, routes as `METHOD /pattern`, and `pq` (a dynamic host's known
+/// probe result; `None`: not published).
+type PublishedHost = (String, Vec<String>, Option<bool>);
+
+/// The hosts published now: those with `pq: true` first, each group sorted by name.
+fn published_hosts(config: &Config) -> Vec<PublishedHost> {
     let format_rules = |rules: &[(String, String)]| -> Vec<String> {
         rules
             .iter()
             .map(|(method, pattern)| format!("{} {pattern}", method.to_ascii_uppercase()))
             .collect()
     };
-    let mut hosts: Vec<(String, Vec<String>)> = Vec::new();
+    let mut hosts: Vec<PublishedHost> = Vec::new();
     if config.host_list.mode == PublishMode::All {
         for alias in config.backends.keys() {
             match config.backends_policy.get(alias) {
-                Some(rules) => hosts.push((alias.clone(), format_rules(rules))),
+                Some(rules) => hosts.push((alias.clone(), format_rules(rules), None)),
                 None if config.backends_policy_default_allow => {
-                    hosts.push((alias.clone(), vec!["* /*".to_string()]))
+                    hosts.push((alias.clone(), vec!["* /*".to_string()], None))
                 }
                 // No rule admits anything: the gateway refuses every request to it.
                 None => {}
@@ -175,16 +188,27 @@ fn published_hosts(config: &Config) -> Vec<(String, Vec<String>)> {
         }
     }
     if config.host_list.mode != PublishMode::Off {
-        for (authority, rules) in config.dynamic_hosts.served() {
+        for (authority, rules, pq) in config.dynamic_hosts.served_with_pq() {
             // Static wins at routing; the same here should a snapshot ever hold such a name.
             if !config.backends.contains_key(&authority) {
-                hosts.push((authority, format_rules(&rules)));
+                hosts.push((authority, format_rules(&rules), pq));
             }
         }
     }
-    hosts.sort();
+    hosts.sort_by(|a, b| a.0.cmp(&b.0));
     hosts.dedup_by(|a, b| a.0 == b.0);
+    order_pq_first(&mut hosts);
     hosts
+}
+
+/// The hosts with `pq: true` first, then those without a known `pq` (unknown, `BACKENDS`
+/// aliases), then `pq: false`; the order within each group stays as it is (stable).
+fn order_pq_first(hosts: &mut [PublishedHost]) {
+    hosts.sort_by_key(|h| match h.2 {
+        Some(true) => 0,
+        None => 1,
+        Some(false) => 2,
+    });
 }
 
 /// `scope` of the document: what the list covers.
@@ -197,12 +221,15 @@ fn scope(mode: PublishMode) -> &'static str {
 }
 
 /// The document and its revision: the first 16 hex characters of the SHA-256 over everything
-/// else in the document (`version`, `scope`, `max_age_secs` and the sorted `hosts`), so the
+/// else in the document (`version`, `scope`, `max_age_secs` and the ordered `hosts`), so the
 /// revision, which is also the `etag`, names exactly one document body.
 fn document(config: &Config) -> (Vec<u8>, String) {
     let hosts: Vec<serde_json::Value> = published_hosts(config)
         .into_iter()
-        .map(|(host, routes)| serde_json::json!({ "host": host, "routes": routes }))
+        .map(|(host, routes, pq)| match pq {
+            Some(pq) => serde_json::json!({ "host": host, "routes": routes, "pq": pq }),
+            None => serde_json::json!({ "host": host, "routes": routes }),
+        })
         .collect();
     let scope = scope(config.host_list.mode);
     let content = serde_json::json!([
