@@ -3871,7 +3871,17 @@ mod tests {
         assert!(b.is_leader());
         assert_eq!(seen(), before);
         assert_eq!(b.tip(), None);
-        // A new block is confirmed again.
+        // A new block is confirmed again. The value is the wall clock in milliseconds, which
+        // the paused test clock does not move: wait until it is past the one stored, so that a
+        // fast run cannot write the same millisecond again.
+        let stored: u64 = before
+            .as_deref()
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(|v| v.parse().ok())
+            .expect("a confirmation time stored at the cold start");
+        while unix_ms_now() <= stored {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         chain.set_tip(9001);
         assert!(matches!(b.tick().await, Outcome::Advanced { .. }));
         assert_ne!(seen(), before);
