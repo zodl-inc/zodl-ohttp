@@ -433,18 +433,15 @@ impl Client {
             },
             builder,
         )?;
-        // Which relays each source goes through: every relay whose envelope URL it is.
-        client.key_source_relays = vec![vec![0]];
-        for (i, relay) in config.relays().iter().enumerate().skip(1) {
-            let other = signed_config_url(relay.url(), url_rule)?;
-            if other == client.keys.url() {
-                client.key_source_relays[0].push(i);
-            } else if let Some(at) = client.other_key_urls.iter().position(|u| *u == other) {
-                client.key_source_relays[at + 1].push(i);
-            } else {
-                client.other_key_urls.push(other);
-                client.key_source_relays.push(vec![i]);
-            }
+        // Which relays each source goes through: every relay whose envelope URL it is (the
+        // grouping, and the check of it, of the configuration). The first source is relay 0's.
+        let mut sources = config.envelope_sources(url_rule)?.into_iter();
+        if let Some((_, relays)) = sources.next() {
+            client.key_source_relays = vec![relays];
+        }
+        for (url, relays) in sources {
+            client.other_key_urls.push(url);
+            client.key_source_relays.push(relays);
         }
         if config.relays().len() > 1 {
             client.relays = Relays::Configured(Box::new(config.clone()));
@@ -2403,6 +2400,96 @@ mod tests {
             seen.keys().all(|path| !path.starts_with(prefix)),
             "the excluded relay {prefix} got a request: {seen:?}"
         );
+    }
+
+    /// With relay weights version 2, a relay list whose relays all give one envelope URL under
+    /// the URL rule is refused (excluding any would leave no source); one where only some share
+    /// a URL is taken, and an exclusion of a shared relay leaves the other sources.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[test]
+    fn relays_that_all_share_one_envelope_url_are_refused_with_relay_weights_version_2() {
+        let (_, signer) = signed_envelope();
+        let config = |relays: &str, pq: bool| {
+            let config = crate::OhttpConfig::new(crate::OhttpConfigParams {
+                gateway_host: "ohttp-gateway-testnet.example",
+                relay_url: relays,
+                keys_dns_name: "testnet.ohttp-keys.example",
+                signing_pubkey: &hex::encode(signer.as_bytes()),
+            })
+            .unwrap()
+            .with_relay_weights_key(&crate::config::tests::key_hex(ED))
+            .unwrap();
+            if pq {
+                config
+                    .with_relay_weights_pq_key(1, &crate::weights_v2::tests::ml_pub_hex(ML))
+                    .unwrap()
+            } else {
+                config
+            }
+        };
+        let client = |config: crate::OhttpConfig, rule| {
+            let networks = OhttpNetworks::new(None, Some(config)).unwrap();
+            Client::for_network_with(
+                &networks,
+                Network::Testnet,
+                rule,
+                tls::builder(),
+                DEFAULT_LIST_CONNECT_TIMEOUT,
+            )
+        };
+        let all_shared = "https://relay-a.example/one,https://relay-a.example/two";
+        // Under the host-root rule both relays give https://relay-a.example/ohttp-configs/signed.
+        let Err(Error::Setup { what, rule }) =
+            client(config(all_shared, true), SignedConfigUrlRule::RelayHostRoot)
+        else {
+            panic!("one envelope URL for every relay was taken");
+        };
+        assert_eq!(
+            (what, rule),
+            ("relay list", crate::config::SHARED_ENVELOPE_URL_RULE)
+        );
+        assert!(matches!(
+            config(all_shared, true).signed_config_sources(SignedConfigUrlRule::RelayHostRoot),
+            Err(Error::Setup { .. })
+        ));
+        // Distinct URLs under the suffix rule, or no post-quantum key: taken.
+        assert!(client(
+            config(all_shared, true),
+            SignedConfigUrlRule::ReplaceRelaySuffix
+        )
+        .is_ok());
+        assert!(client(
+            config(all_shared, false),
+            SignedConfigUrlRule::RelayHostRoot
+        )
+        .is_ok());
+        // Two relays sharing a URL beside a third with its own: taken. Excluding a shared one
+        // leaves the third relay's source (the shared one is skipped, never fetched).
+        let some_shared = format!("{all_shared},https://relay-b.example/relay");
+        let with_pq = config(&some_shared, true);
+        let client = client(with_pq.clone(), SignedConfigUrlRule::RelayHostRoot).unwrap();
+        assert_eq!(client.key_sources().len(), 2);
+        let sources = with_pq
+            .signed_config_sources(SignedConfigUrlRule::RelayHostRoot)
+            .unwrap();
+        assert_eq!(sources.len(), 2);
+        with_pq
+            .take_relay_weights_v2(
+                Network::Testnet,
+                &object(&with_pq, 0, &[0, 50, 50], &[1, 0, 0]),
+            )
+            .unwrap();
+        let sources = with_pq
+            .signed_config_sources(SignedConfigUrlRule::RelayHostRoot)
+            .unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0].url,
+            "https://relay-b.example/ohttp-configs/signed"
+        );
+        let left = client.key_sources();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0, "https://relay-b.example/ohttp-configs/signed");
     }
 
     /// A request that cannot reach the relay drawn moves to the relay of weight 0 (a soft
