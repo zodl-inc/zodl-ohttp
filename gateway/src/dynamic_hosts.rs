@@ -1062,6 +1062,33 @@ struct PqEntry {
 }
 
 impl PqEntry {
+    /// Since when nothing has been learned about the host, if so at `now`: the first probe
+    /// since the last learned result that learned nothing or could not run (or the entry's
+    /// creation), or else, once the learned value has expired, its expiry.
+    fn nothing_learned_since(&self, now: Instant) -> Option<Instant> {
+        let expired = self.expired_at(now);
+        match (self.unknown_since, expired) {
+            (Some(since), Some(expiry)) => Some(since.min(expiry)),
+            (since, expiry) => since.or(expiry),
+        }
+    }
+
+    /// When the learned value expired, if it has at `now`.
+    fn expired_at(&self, now: Instant) -> Option<Instant> {
+        self.learned_at
+            .map(|at| at + PQ_RESULT_MAX_AGE)
+            .filter(|_| self.result_at(now).is_none())
+    }
+
+    /// A probe at `now` learned nothing (or could not run): `unknown_since` becomes the earliest
+    /// of what it was, the learned value's expiry (if it has expired) and `now`. It never moves
+    /// forward, so the unknown-for-a-day count keeps counting a host from when nothing was
+    /// learned any more.
+    fn note_nothing_learned(&mut self, now: Instant) {
+        let start = self.expired_at(now).map_or(now, |expiry| expiry.min(now));
+        self.unknown_since = Some(self.unknown_since.map_or(start, |since| since.min(start)));
+    }
+
     /// The result as published at `now`: the last learned value while it is younger than
     /// [`PQ_RESULT_MAX_AGE`], else unknown.
     fn result_at(&self, now: Instant) -> Option<bool> {
@@ -1359,6 +1386,15 @@ impl DynamicHosts {
             return 0;
         }
         let _run = self.inner.probe_run.lock().await;
+        let started = self.run_due_probes().await;
+        // Every run, whatever ran: the metrics follow the clock (expiry, unknown for a day)
+        // also while no probe can run or record anything.
+        self.refresh_pq_metrics();
+        started
+    }
+
+    /// The probes of one run (see [`probe_pq_due`](Self::probe_pq_due)).
+    async fn run_due_probes(&self) -> usize {
         let tickets = self.take_due_probes();
         if tickets.is_empty() {
             return 0;
@@ -1536,6 +1572,7 @@ impl DynamicHosts {
                 }
             }
         }
+        let now = self.pq_now();
         if let Some(entry) = pq
             .entries
             .get_mut(&ticket.host.authority)
@@ -1543,6 +1580,9 @@ impl DynamicHosts {
         {
             entry.last_probe = started.last_probe;
             entry.due_at = started.due_at;
+            // Nothing was learned: probes that cannot run count toward the unknown alert as
+            // probes that learn nothing do (no budget, no backoff).
+            entry.note_nothing_learned(now);
         }
         drop(pq);
         crate::health::record_dynamic_host_pq_probe(
@@ -1647,11 +1687,12 @@ impl DynamicHosts {
                 entry.due_at = now + jittered(PQ_PROBE_TTL);
             }
             ProbeOutcome::Unknown | ProbeOutcome::Unsupported | ProbeOutcome::NotRun => {
+                // Before an expired value is cleared: its expiry may be the earlier start.
+                entry.note_nothing_learned(now);
                 if entry.result_at(now).is_none() {
                     entry.pq = None;
                     entry.learned_at = None;
                 }
-                entry.unknown_since.get_or_insert(now);
                 entry.unknown_streak = entry.unknown_streak.saturating_add(1);
                 let doublings = entry.unknown_streak.saturating_sub(1).min(8);
                 let retry = PQ_PROBE_MIN_INTERVAL
@@ -1688,6 +1729,26 @@ impl DynamicHosts {
         }
     }
 
+    /// Bring every time-dependent probe metric up to `now`: each exported host's
+    /// `ohttp_dynamic_host_pq` (a value past [`PQ_RESULT_MAX_AGE`] reads -1) and the counts per
+    /// source, the unknown-for-a-day count included.
+    fn refresh_pq_metrics(&self) {
+        let network = &self.inner.settings.network;
+        let now = self.pq_now();
+        let pq = self.inner.pq.lock();
+        for (authority, entry) in &pq.entries {
+            if entry.exported {
+                crate::health::record_dynamic_host_pq(
+                    network,
+                    &entry.source,
+                    authority,
+                    entry.result_at(now),
+                );
+            }
+        }
+        Self::record_pq_counts(network, &pq, now);
+    }
+
     /// `ohttp_dynamic_hosts_pq{network, source, state}` and
     /// `ohttp_dynamic_hosts_pq_unknown_stale{network, source}` from the entries (a value older
     /// than [`PQ_RESULT_MAX_AGE`] counts as unknown).
@@ -1702,7 +1763,7 @@ impl DynamicHosts {
             let counts = counts.entry(entry.source.as_str()).or_default();
             counts[slot] += 1;
             if entry
-                .unknown_since
+                .nothing_learned_since(now)
                 .is_some_and(|since| now.saturating_duration_since(since) >= PQ_UNKNOWN_ALERT_AFTER)
             {
                 counts[3] += 1;

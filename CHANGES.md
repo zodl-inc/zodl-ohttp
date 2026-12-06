@@ -34,6 +34,11 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   `ohttp_relay_weights_v2_object{state}`, `ohttp_relay_weights_v2_object_not_after_seconds`,
   `ohttp_relay_weights_v2_refresh_failures_total{reason}`, `ohttp_envelope_v2_relay_weights_seq`.
   An envelope with an object for two relays is about 4.8 KB longer.
+- The post-quantum probe metrics (`ohttp_dynamic_host_pq`, `ohttp_dynamic_hosts_pq`,
+  `ohttp_dynamic_hosts_pq_unknown_stale`) are brought up to date on every run of the probe
+  task, whether or not a probe ran: a value past its 7 days reads unknown (-1) and a host about
+  which nothing has been learned for 24 h is counted, also while probes cannot run (no resolver
+  slot) and so record nothing.
 - Dynamic third-party hosts are probed for a hybrid (ML-KEM) TLS key exchange: one handshake
   configured as the request connections are (same ClientHello), the certificate verified as for
   every backend; `true` when it agrees on a hybrid group, `false` on a classical group or

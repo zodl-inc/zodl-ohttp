@@ -712,9 +712,12 @@ Rules:
     alert, a certificate that does not verify, a group the gateway does not offer). Nothing
     unauthenticated decides: an injected alert or a dropped probe gives unknown, never
     `false`. The last learned value stays for at most 7 days without a probe that learns
-    something; until a value is learned the host is unknown. Hosts unknown for 24 hours or
-    more are counted in `ohttp_dynamic_hosts_pq_unknown_stale` (alert on it above 0: their
-    probes keep failing, which is what an on-path party dropping them would cause).
+    something; until a value is learned the host is unknown. Hosts about which nothing has
+    been learned for 24 hours or more (their probes learn nothing or cannot run, or their
+    value has expired) are counted in `ohttp_dynamic_hosts_pq_unknown_stale` (alert on it
+    above 0: their probes keep failing, which is what an on-path party dropping them would
+    cause). The probe metrics are brought up to date on every run of the probe task (every
+    minute), whether or not a probe ran, so expiry and this count follow the clock.
 
   When: at startup before serving (waited for at most 5 s; the run is not cancelled then, it
   goes on in the background),
