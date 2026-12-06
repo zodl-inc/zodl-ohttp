@@ -66,6 +66,18 @@ before).
   named generation is there once and their SHA-256 matches). The version 1 DNS record must not be
   used by a client that reads version 2. Limits: 96 KiB per envelope, 16 KiB of key
   configurations; a relay weights object is refused under policy version 1.
+- Version 2 envelope, policy version 2 (`ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS`): the
+  envelope's `weights` field carries a version 2 relay weights object (at least one byte; policy
+  version 1 still carries none, and any other policy version is refused), covered by the
+  envelope's signatures. `AcceptedEnvelopeV2::policy_version` and `relay_weights_object` hand it
+  out unread; `OhttpConfig::take_relay_weights_v2_from_envelope_v2` (and `_for`) takes it
+  through the relay weights state exactly as `take_relay_weights_v2` does (both of its own
+  signatures, network, relay list, validity now, rollback floor). An object refused there never
+  refuses the envelope. `Client::with_envelope_v2` keeps a configuration with the post-quantum
+  relay weights key and takes the object of every version 2 envelope it accepts (relays and the
+  DNS parts); a source supplies the weights only with an object valid now, else the next sources
+  are asked for it as for version 1 envelopes. Under the unstable features: a build of this crate
+  from before policy version 2 refuses envelopes that carry an object.
 - The anti-rollback state keeps a time floor (the largest accepted `not_before`, blob format 2):
   a timed candidate (`EnvelopeCandidate::at_time`) is refused when the clock reads more than
   `TIME_SKEW_SECS` before it (`RollbackError::ClockBehind`); an older validity start at an equal

@@ -25,6 +25,10 @@
 //! of at most [`MAX_BLOCK_BYTES`] bytes is not served (logged, counted). A read that fails or
 //! takes longer than [`READ_TIMEOUT`] keeps what was read before. Replace the file by renaming
 //! a new one over it, so that no read sees half of it.
+//!
+//! The same reader serves the version 2 object of the version 2 envelope
+//! ([`crate::relay_weights_v2`], `configs_v2_relay_weights_file`): the file is read the same
+//! way, only what it must hold and the metrics differ ([`Kind`]).
 
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -41,37 +45,110 @@ pub const REREAD_INTERVAL: Duration = Duration::from_secs(10);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// The most bytes of a block that are served (what clients read, too).
 pub const MAX_BLOCK_BYTES: usize = 4096;
-/// The most bytes of the file that are read: a block and some whitespace around it.
-const MAX_FILE_BYTES: u64 = 2 * MAX_BLOCK_BYTES as u64;
 
-/// What the file holds, as last read.
+/// What the file holds, as last read: for the version 1 block (`B` = the JSON text) or the
+/// version 2 object ([`crate::relay_weights_v2::ObjectV2`]).
 #[derive(Clone, Debug)]
-pub enum BlockFile {
+pub enum BlockFile<B = Box<RawValue>> {
     /// No file.
     Absent,
     /// A block to serve.
-    Block(Box<RawValue>),
+    Block(B),
     /// A file that is no block (not served).
     Invalid(&'static str),
 }
 
-impl PartialEq for BlockFile {
+impl<B: Kind> PartialEq for BlockFile<B> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (BlockFile::Absent, BlockFile::Absent) => true,
-            (BlockFile::Block(a), BlockFile::Block(b)) => a.get() == b.get(),
+            (BlockFile::Block(a), BlockFile::Block(b)) => a.same(b),
             (BlockFile::Invalid(a), BlockFile::Invalid(b)) => a == b,
             _ => false,
         }
     }
 }
 
+/// What a block file holds and how it is reported: the version 1 block (`Box<RawValue>`) or
+/// the version 2 object.
+pub trait Kind: Clone + Send + Sync + 'static {
+    /// The most bytes of the file that are read.
+    const MAX_FILE_BYTES: u64;
+    /// Why a file over [`Kind::MAX_FILE_BYTES`] is not served.
+    const TOO_LARGE: &'static str;
+    /// The file's bytes as a block of `network`.
+    fn parse(bytes: &[u8], network: &str) -> BlockFile<Self>;
+    /// Whether two blocks are the same bytes.
+    fn same(&self, other: &Self) -> bool;
+    /// The refresh failure series of `network` at 0.
+    fn init_metrics(network: &str);
+    /// A refresh of `network`'s file that kept the previous state, for `reason`.
+    fn refresh_failed(network: &str, reason: &'static str);
+    /// Logs and records a change of what `network`'s file holds.
+    fn report(network: &str, read: &BlockFile<Self>);
+    /// Records (without a log line) that `network`'s file could not be read at the first read.
+    fn record_unreadable(network: &str);
+}
+
+impl Kind for Box<RawValue> {
+    /// A block and some whitespace around it.
+    const MAX_FILE_BYTES: u64 = 2 * MAX_BLOCK_BYTES as u64;
+    const TOO_LARGE: &'static str = "larger than 4096 bytes";
+
+    fn parse(bytes: &[u8], _network: &str) -> BlockFile<Self> {
+        parse_block(bytes)
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+
+    fn init_metrics(network: &str) {
+        crate::health::init_relay_weights_refresh_failures(network);
+    }
+
+    fn refresh_failed(network: &str, reason: &'static str) {
+        crate::health::record_relay_weights_refresh_failure(network, reason);
+    }
+
+    /// The block itself is public, but it is not logged: its id is what the log and the
+    /// clients show.
+    fn report(network: &str, read: &BlockFile<Self>) {
+        match read {
+            BlockFile::Absent => {
+                info!(network, "relay weights: no block file, none served");
+                crate::health::record_relay_weights(network, "absent");
+                crate::health::record_relay_weights_not_after(network, 0);
+            }
+            BlockFile::Block(block) => {
+                info!(
+                    network,
+                    bytes = block.get().len(),
+                    "relay weights: serving the block file"
+                );
+                crate::health::record_relay_weights(network, "served");
+                crate::health::record_relay_weights_not_after(network, not_after_of(block));
+            }
+            BlockFile::Invalid(why) => {
+                warn!(network, why, "relay weights: the block file is not served");
+                crate::health::record_relay_weights(network, "invalid");
+                crate::health::record_relay_weights_not_after(network, 0);
+            }
+        }
+    }
+
+    fn record_unreadable(network: &str) {
+        crate::health::record_relay_weights(network, "invalid");
+        crate::health::record_relay_weights_not_after(network, 0);
+    }
+}
+
 /// The block file and what was last read from it.
-pub struct RelayWeightsFile {
+pub struct RelayWeightsFile<B: Kind = Box<RawValue>> {
     path: PathBuf,
     network: String,
     /// `None` until the first read.
-    last: Mutex<Option<BlockFile>>,
+    last: Mutex<Option<BlockFile<B>>>,
     /// One read at a time.
     reading: tokio::sync::Mutex<()>,
     /// A blocking read still running (one that outlived [`READ_TIMEOUT`]): no other is started
@@ -80,14 +157,22 @@ pub struct RelayWeightsFile {
     /// Whether the last refresh failed (logged once per run of failures, counted every time).
     failing: std::sync::atomic::AtomicBool,
     /// How the file is read ([`read_block`]; another in tests).
-    reader: fn(&std::path::Path) -> Option<BlockFile>,
+    reader: fn(&std::path::Path, &str) -> Option<BlockFile<B>>,
 }
 
 impl RelayWeightsFile {
     /// The block file at `path`, for the logs and metrics of `network`. Nothing is read yet.
     pub fn new(path: impl Into<PathBuf>, network: impl Into<String>) -> Self {
+        Self::of_kind(path, network)
+    }
+}
+
+impl<B: Kind> RelayWeightsFile<B> {
+    /// The file at `path` holding a block of kind `B`, for the logs and metrics of `network`.
+    /// Nothing is read yet.
+    pub fn of_kind(path: impl Into<PathBuf>, network: impl Into<String>) -> Self {
         let network = network.into();
-        crate::health::init_relay_weights_refresh_failures(&network);
+        B::init_metrics(&network);
         RelayWeightsFile {
             path: path.into(),
             network,
@@ -95,7 +180,7 @@ impl RelayWeightsFile {
             reading: tokio::sync::Mutex::new(()),
             in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             failing: std::sync::atomic::AtomicBool::new(false),
-            reader: read_block,
+            reader: read_block::<B>,
         }
     }
 
@@ -119,7 +204,7 @@ impl RelayWeightsFile {
     }
 
     /// The block to serve now, if any: the file as last read. Never reads the file.
-    pub fn current(&self) -> Option<Box<RawValue>> {
+    pub fn current(&self) -> Option<B> {
         match &*self.last.lock() {
             Some(BlockFile::Block(block)) => Some(block.clone()),
             _ => None,
@@ -139,6 +224,7 @@ impl RelayWeightsFile {
             return;
         }
         let path = self.path.clone();
+        let network = self.network.clone();
         let reader = self.reader;
         // Released when the read ends, however it ends (a panic, or a task dropped unstarted).
         let release = scopeguard::guard(self.in_flight.clone(), |flag| {
@@ -148,7 +234,7 @@ impl RelayWeightsFile {
             READ_TIMEOUT,
             tokio::task::spawn_blocking(move || {
                 let _release = release;
-                reader(&path)
+                reader(&path, &network)
             }),
         )
         .await;
@@ -162,8 +248,7 @@ impl RelayWeightsFile {
                 });
                 if self.last.lock().is_none() {
                     *self.last.lock() = Some(BlockFile::Invalid("unreadable"));
-                    crate::health::record_relay_weights(&self.network, "invalid");
-                    crate::health::record_relay_weights_not_after(&self.network, 0);
+                    B::record_unreadable(&self.network);
                 }
                 return;
             }
@@ -176,7 +261,7 @@ impl RelayWeightsFile {
         }
         let changed = self.last.lock().as_ref() != Some(&read);
         if changed {
-            self.report(&read);
+            B::report(&self.network, &read);
             *self.last.lock() = Some(read);
         }
     }
@@ -184,39 +269,12 @@ impl RelayWeightsFile {
     /// Counts a refresh that kept the previous state (`reason`: `unreadable`, `timeout` or
     /// `stalled`), and logs the first of a run of them.
     fn failed(&self, reason: &'static str) {
-        crate::health::record_relay_weights_refresh_failure(&self.network, reason);
+        B::refresh_failed(&self.network, reason);
         if !self.failing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             warn!(
                 network = self.network.as_str(),
                 reason, "relay weights: the block file could not be read; the last state is kept"
             );
-        }
-    }
-
-    /// Logs and records a change of what the file holds (the block itself is public, but it
-    /// is not logged: its id is what the log and the clients show).
-    fn report(&self, read: &BlockFile) {
-        let network = self.network.as_str();
-        match read {
-            BlockFile::Absent => {
-                info!(network, "relay weights: no block file, none served");
-                crate::health::record_relay_weights(network, "absent");
-                crate::health::record_relay_weights_not_after(network, 0);
-            }
-            BlockFile::Block(block) => {
-                info!(
-                    network,
-                    bytes = block.get().len(),
-                    "relay weights: serving the block file"
-                );
-                crate::health::record_relay_weights(network, "served");
-                crate::health::record_relay_weights_not_after(network, not_after_of(block));
-            }
-            BlockFile::Invalid(why) => {
-                warn!(network, why, "relay weights: the block file is not served");
-                crate::health::record_relay_weights(network, "invalid");
-                crate::health::record_relay_weights_not_after(network, 0);
-            }
         }
     }
 }
@@ -231,9 +289,10 @@ fn not_after_of(block: &RawValue) -> u64 {
     serde_json::from_str::<NotAfter>(block.get()).map_or(0, |b| b.not_after)
 }
 
-/// What the file at `path` holds; `None` when it cannot be read (an I/O error other than "not
-/// found"). Only a regular file is read, and at most [`MAX_FILE_BYTES`] of it.
-fn read_block(path: &std::path::Path) -> Option<BlockFile> {
+/// What the file at `path` holds for `network`; `None` when it cannot be read (an I/O error
+/// other than "not found"). Only a regular file is read, and at most [`Kind::MAX_FILE_BYTES`]
+/// of it.
+fn read_block<B: Kind>(path: &std::path::Path, network: &str) -> Option<BlockFile<B>> {
     // Checked before opening: opening a FIFO would block.
     match std::fs::metadata(path) {
         Ok(meta) if !meta.is_file() => return Some(BlockFile::Invalid("not a regular file")),
@@ -261,16 +320,16 @@ fn read_block(path: &std::path::Path) -> Option<BlockFile> {
     }
     let mut bytes = Vec::new();
     if file
-        .take(MAX_FILE_BYTES + 1)
+        .take(B::MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .is_err()
     {
         return None;
     }
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Some(BlockFile::Invalid("larger than 4096 bytes"));
+    if bytes.len() as u64 > B::MAX_FILE_BYTES {
+        return Some(BlockFile::Invalid(B::TOO_LARGE));
     }
-    Some(parse_block(&bytes))
+    Some(B::parse(&bytes, network))
 }
 
 /// `bytes` as a block to serve: one JSON object, at most [`MAX_BLOCK_BYTES`] bytes once leading
@@ -391,7 +450,7 @@ mod tests {
 
     /// A reader that serves the block, then blocks for well over the timeout once, then serves
     /// the block again.
-    fn stalling_reader(_: &std::path::Path) -> Option<BlockFile> {
+    fn stalling_reader(_: &std::path::Path, _: &str) -> Option<BlockFile> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         if CALLS.fetch_add(1, Ordering::SeqCst) == 1 {

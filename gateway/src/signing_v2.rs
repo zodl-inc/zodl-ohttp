@@ -21,17 +21,28 @@
 //! configured; the version 1 envelope (`/ohttp-configs/signed`) is not changed by it in any way.
 //!
 //! Layout and signatures: the client's `envelope_v2` module (`magic` `ZOHTTPE2`, version 2, the
-//! network, the signing, minimum signing and key-set generations, the policy version 1, the
-//! signed post-quantum floor, the validity, the key configurations, an empty relay weights
-//! object, then `alg || key_id || signature` for Ed25519 over `"zodl-ohttp-envelope-v2" || 0x00
-//! || T` and for SLH-DSA-SHA2-256s, FIPS 205 pure `slh_sign` of `T` under the context
+//! network, the signing, minimum signing and key-set generations, the policy version, the
+//! signed post-quantum floor, the validity, the key configurations, the relay weights object,
+//! then `alg || key_id || signature` for Ed25519 over `"zodl-ohttp-envelope-v2" || 0x00 || T`
+//! and for SLH-DSA-SHA2-256s, FIPS 205 pure `slh_sign` of `T` under the context
 //! `"zodl-ohttp-envelope-v2"`, deterministic).
+//!
+//! Relay weights: with `configs_v2_relay_weights_file` ([`RELAY_WEIGHTS_FILE_SETTING`]) the
+//! version 2 relay weights object that file holds ([`crate::relay_weights_v2`]) goes into the
+//! envelope of every slot signed while it is read and its validity overlaps the slot's, under
+//! policy version 2 ([`POLICY_VERSION_RELAY_WEIGHTS`]); the envelope's signatures then commit
+//! to it as well as to the object's own two. Without one, the envelope is policy version 1 with
+//! an empty object, byte for byte what it was before this setting existed. A new object goes
+//! into the next slot signed (a slot is never signed twice), so within about 75 minutes (a
+//! restarted gateway signs the current slot with the object it reads then).
 //!
 //! Issuance: per [`crate::signing::ISSUANCE_SLOT_SECS`] slot, the same validity window as the
 //! version 1 envelope ([`crate::signing::issuance_window`]). Both signatures are deterministic,
-//! so every origin with the same keys, settings and key configuration issues byte-identical
-//! envelopes for a slot. A process never issues a slot twice. Every envelope is verified (both
-//! signatures) before it can be served; one that does not verify is discarded and counted. A
+//! so every origin with the same keys, settings and key configuration, and the same relay
+//! weights object read when it signs (or none), issues byte-identical envelopes for a slot
+//! (while a new object reaches the origins one after the other they may differ for a slot). A
+//! process never issues a slot twice. Every envelope is verified (both signatures) before it
+//! can be served; one that does not verify is discarded and counted. A
 //! signature takes up to about 1.5 s of CPU, so it is never made on the request path: the
 //! current slot's envelope is signed before the gateway serves; a supervised task then checks
 //! every minute that the current slot has its envelope (issuing it if not) and signs the next
@@ -54,6 +65,7 @@ use slh_dsa::Sha2_256s;
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
+use crate::relay_weights_v2::ObjectV2;
 use crate::signing::{issuance_window, ISSUANCE_SLOT_SECS};
 
 /// The path of the version 2 envelope.
@@ -66,8 +78,10 @@ pub const MAGIC: &[u8; 8] = b"ZOHTTPE2";
 pub const VERSION: u8 = 2;
 /// The Ed25519 domain separator and the SLH-DSA context string.
 pub const CONTEXT: &[u8] = b"zodl-ohttp-envelope-v2";
-/// The policy version the envelope declares.
+/// The policy version of an envelope that carries no relay weights object (its length 0).
 pub const POLICY_VERSION: u16 = 1;
+/// The policy version of an envelope that carries a version 2 relay weights object.
+pub const POLICY_VERSION_RELAY_WEIGHTS: u16 = 2;
 /// The most bytes of key configurations the envelope carries (what clients accept).
 pub const MAX_CONFIGS_BYTES: usize = 16 * 1024;
 /// The most bytes of an issued envelope (clients accept up to 96 KiB).
@@ -106,6 +120,8 @@ pub const PQ_FLOOR_SETTING: &str = "CONFIGS_V2_PQ_FLOOR";
 /// The issuance record: a file holding the generations and the configurations digest last
 /// issued, against which a restart is checked (optional).
 pub const STATE_FILE_SETTING: &str = "CONFIGS_V2_STATE_FILE";
+/// The version 2 relay weights object file the envelope carries (optional).
+pub const RELAY_WEIGHTS_FILE_SETTING: &str = "CONFIGS_V2_RELAY_WEIGHTS_FILE";
 
 /// The settings of the version 2 envelope. Its `Debug` output shows no key.
 pub struct Settings {
@@ -115,6 +131,7 @@ pub struct Settings {
     min_signing_generation: u64,
     pq_floor: u8,
     state_file: Option<PathBuf>,
+    relay_weights_file: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Settings {
@@ -125,6 +142,7 @@ impl std::fmt::Debug for Settings {
             .field("min_signing_generation", &self.min_signing_generation)
             .field("pq_floor", &self.pq_floor)
             .field("state_file", &self.state_file)
+            .field("relay_weights_file", &self.relay_weights_file)
             .finish_non_exhaustive()
     }
 }
@@ -167,6 +185,7 @@ impl Settings {
             min_signing_generation,
             pq_floor: floor_level(pq_floor)?,
             state_file: state_file.map(Path::to_path_buf),
+            relay_weights_file: None,
         })
     }
 
@@ -182,6 +201,7 @@ impl Settings {
         ));
         let floor = set(crate::config_source::var("CONFIGS_V2_PQ_FLOOR"));
         let state_file = set(crate::config_source::var("CONFIGS_V2_STATE_FILE"));
+        let relay_weights_file = set(crate::config_source::var("CONFIGS_V2_RELAY_WEIGHTS_FILE"));
         let Some(keys) = keys else {
             for (name, set) in [
                 (PUBLIC_KEYS_SETTING, public_keys.is_some()),
@@ -189,6 +209,7 @@ impl Settings {
                 (MIN_SIGNING_GENERATION_SETTING, min.is_some()),
                 (PQ_FLOOR_SETTING, floor.is_some()),
                 (STATE_FILE_SETTING, state_file.is_some()),
+                (RELAY_WEIGHTS_FILE_SETTING, relay_weights_file.is_some()),
             ] {
                 if set {
                     bail!(
@@ -247,7 +268,13 @@ impl Settings {
             min_signing_generation,
             pq_floor,
             state_file: state_file.map(PathBuf::from),
+            relay_weights_file: relay_weights_file.map(PathBuf::from),
         }))
+    }
+
+    /// The version 2 relay weights object file, if one is configured.
+    pub fn relay_weights_file(&self) -> Option<&Path> {
+        self.relay_weights_file.as_deref()
     }
 
     /// Refuse the key pair when any of its 32-byte blocks (the Ed25519 seed, `SK.seed`,
@@ -645,6 +672,8 @@ struct Issued {
     not_before: u64,
     not_after: u64,
     bytes: Bytes,
+    /// The `seq` of the relay weights object it carries (0: none).
+    relay_weights_seq: u64,
 }
 
 /// The signer and the issued envelopes of the version 2 envelope.
@@ -665,6 +694,9 @@ pub struct EnvelopeV2Signer {
     configs: Vec<u8>,
     configs_sha256: [u8; 32],
     state_file: Option<PathBuf>,
+    /// The version 2 relay weights object file ([`RELAY_WEIGHTS_FILE_SETTING`]), read in the
+    /// background; what it holds when a slot is signed goes into that slot's envelope.
+    relay_weights: Option<Arc<crate::relay_weights::RelayWeightsFile<ObjectV2>>>,
     /// The issuance lock of this process (one issuance at a time, so a slot is signed once),
     /// holding whether the issuance record is known durable already (written or found equal,
     /// and its directory synced, before an envelope of this process was published).
@@ -873,6 +905,7 @@ impl EnvelopeV2Signer {
             configs,
             configs_sha256,
             state_file: settings.state_file.clone(),
+            relay_weights: None,
             issuing: Mutex::new(false),
             issued: RwLock::new(VecDeque::new()),
             #[cfg(test)]
@@ -983,10 +1016,42 @@ impl EnvelopeV2Signer {
         ]
     }
 
-    /// The transcript of the envelope valid from `not_before` to `not_after`.
-    pub fn transcript(&self, not_before: u64, not_after: u64) -> Vec<u8> {
+    /// This signer putting the version 2 relay weights object of `file` (started, see
+    /// [`crate::relay_weights::RelayWeightsFile::start`]) into the envelope of every slot it
+    /// signs while the file holds one whose validity overlaps the slot's.
+    pub fn with_relay_weights(
+        mut self,
+        file: Arc<crate::relay_weights::RelayWeightsFile<ObjectV2>>,
+    ) -> Self {
+        self.relay_weights = Some(file);
+        self
+    }
+
+    /// The relay weights object for the envelope valid from `not_before` to `not_after`: the
+    /// one the file holds now, if its validity overlaps the envelope's (one that does not is
+    /// left out, with a warning).
+    fn relay_weights_for(&self, not_before: u64, not_after: u64) -> Option<ObjectV2> {
+        let object = self.relay_weights.as_ref()?.current()?;
+        if object.overlaps(not_before, not_after) {
+            return Some(object);
+        }
+        warn!(
+            network = %self.network,
+            seq = object.seq(),
+            object_not_before = object.not_before(),
+            object_not_after = object.not_after(),
+            envelope_not_before = not_before,
+            envelope_not_after = not_after,
+            "Version 2 envelope: the relay weights object is not valid in this envelope's window; left out (policy version 1)"
+        );
+        None
+    }
+
+    /// The transcript of the envelope valid from `not_before` to `not_after` carrying the relay
+    /// weights object `weights` (empty: none, policy version 1; else policy version 2).
+    pub fn transcript(&self, not_before: u64, not_after: u64, weights: &[u8]) -> Vec<u8> {
         let network = self.network.as_bytes();
-        let mut t = Vec::with_capacity(70 + network.len() + self.configs.len());
+        let mut t = Vec::with_capacity(70 + network.len() + self.configs.len() + weights.len());
         t.extend_from_slice(MAGIC);
         t.push(VERSION);
         // Checked at construction: 1 to 16 bytes.
@@ -995,23 +1060,42 @@ impl EnvelopeV2Signer {
         t.extend_from_slice(&self.generation.to_be_bytes());
         t.extend_from_slice(&self.min_signing_generation.to_be_bytes());
         t.extend_from_slice(&self.keyset_generation.to_be_bytes());
-        t.extend_from_slice(&POLICY_VERSION.to_be_bytes());
+        let policy_version = if weights.is_empty() {
+            POLICY_VERSION
+        } else {
+            POLICY_VERSION_RELAY_WEIGHTS
+        };
+        t.extend_from_slice(&policy_version.to_be_bytes());
         t.push(self.pq_floor);
         t.extend_from_slice(&not_before.to_be_bytes());
         t.extend_from_slice(&not_after.to_be_bytes());
         t.extend_from_slice(&(self.configs.len() as u32).to_be_bytes());
         t.extend_from_slice(&self.configs);
-        // No relay weights object in this version.
-        t.extend_from_slice(&0u32.to_be_bytes());
+        // At most a version 2 object (`relay_weights_v2::MAX_OBJECT_BYTES`).
+        t.extend_from_slice(&(weights.len() as u32).to_be_bytes());
+        t.extend_from_slice(weights);
         t
     }
 
-    /// The envelope of the issuance slot of `now`, signed (deterministic). Not checked: see
-    /// [`Self::issue_at`], which checks it whole before publishing; for benchmarks and tests.
+    /// The envelope of the issuance slot of `now`, signed (deterministic), with the relay
+    /// weights object the file holds now. Not checked: see [`Self::issue_at`], which checks it
+    /// whole before publishing; for benchmarks and tests.
     #[doc(hidden)]
     pub fn sign_at(&self, now: u64) -> Result<Vec<u8>> {
         let (not_before, not_after) = issuance_window(now);
-        let t = self.transcript(not_before, not_after);
+        let object = self.relay_weights_for(not_before, not_after);
+        self.sign_at_with(now, object.as_ref().map_or(&[][..], ObjectV2::bytes))
+    }
+
+    /// The envelope of the issuance slot of `now` carrying the relay weights object `weights`
+    /// (as it is; empty: none), signed. Not checked; for benchmarks, fuzzing and tests.
+    #[doc(hidden)]
+    pub fn sign_at_with(&self, now: u64, weights: &[u8]) -> Result<Vec<u8>> {
+        let (not_before, not_after) = issuance_window(now);
+        if weights.len() > crate::relay_weights_v2::MAX_OBJECT_BYTES {
+            bail!("the relay weights object is longer than a version 2 object");
+        }
+        let t = self.transcript(not_before, not_after, weights);
         let ed_sig = self.ed25519.sign(&ed25519_message(&t));
         // Deterministic (FIPS 205 §9.2: `opt_rand = PK.seed`): a random source that fails, so
         // that a signature that would draw from it fails instead of being hedged.
@@ -1042,12 +1126,19 @@ impl EnvelopeV2Signer {
         Ok(out)
     }
 
-    /// `envelope`, the one of the window `not_before`..`not_after`, checked whole as a client
-    /// checks it: its exact length, the transcript byte for byte (every field, and no relay
-    /// weights object), the two `alg` ids in their order, both key ids, then both signatures
-    /// (Ed25519 `verify_strict`; SLH-DSA with the context, by `slh-dsa`, the clients' verifier).
-    fn verify(&self, envelope: &[u8], not_before: u64, not_after: u64) -> Result<()> {
-        let t = self.transcript(not_before, not_after);
+    /// `envelope`, the one of the window `not_before`..`not_after` carrying `weights`, checked
+    /// whole as a client checks it: its exact length, the transcript byte for byte (every
+    /// field, the policy version and the relay weights object included), the two `alg` ids in
+    /// their order, both key ids, then both signatures (Ed25519 `verify_strict`; SLH-DSA with
+    /// the context, by `slh-dsa`, the clients' verifier).
+    fn verify(
+        &self,
+        envelope: &[u8],
+        not_before: u64,
+        not_after: u64,
+        weights: &[u8],
+    ) -> Result<()> {
+        let t = self.transcript(not_before, not_after, weights);
         let sigs = (1 + 32 + 64) + (1 + 32 + SLH_DSA_SIGNATURE_BYTES);
         if envelope.len() != t.len() + sigs {
             bail!(
@@ -1153,12 +1244,15 @@ impl EnvelopeV2Signer {
             None => None,
         };
         let started = Instant::now();
-        let envelope = self.sign_at(at).inspect_err(|e| {
+        let (not_before, not_after) = issuance_window(at);
+        // Read once: the envelope is signed and checked with the same object.
+        let object = self.relay_weights_for(not_before, not_after);
+        let weights = object.as_ref().map_or(&[][..], ObjectV2::bytes);
+        let envelope = self.sign_at_with(at, weights).inspect_err(|e| {
             crate::health::inc_envelope_v2_issue_failure(&self.network, "sign");
             error!(network = %self.network, error = %e, "Version 2 envelope: signing failed");
         })?;
-        let (not_before, not_after) = issuance_window(at);
-        if let Err(e) = self.verify(&envelope, not_before, not_after) {
+        if let Err(e) = self.verify(&envelope, not_before, not_after, weights) {
             crate::health::inc_envelope_v2_issue_failure(&self.network, "verify");
             error!(
                 network = %self.network,
@@ -1200,6 +1294,7 @@ impl EnvelopeV2Signer {
                 not_before,
                 not_after,
                 bytes: bytes.clone(),
+                relay_weights_seq: object.as_ref().map_or(0, ObjectV2::seq),
             });
             let current = now - now % ISSUANCE_SLOT_SECS;
             while issued.len() > 3 {
@@ -1233,6 +1328,8 @@ impl EnvelopeV2Signer {
             not_after,
             bytes = bytes.len(),
             transcript_sha256 = %hex::encode(Sha256::digest(&bytes[..transcript_len])),
+            relay_weights_seq = object.as_ref().map_or(0, ObjectV2::seq),
+            relay_weights_id = %object.as_ref().map_or_else(String::new, ObjectV2::id_hex),
             sign_ms = started.elapsed().as_millis() as u64,
             "Version 2 key-configuration envelope issued"
         );
@@ -1241,7 +1338,7 @@ impl EnvelopeV2Signer {
 
     /// The issued envelope to serve at `now`: the one of the slot of `now`, else the newest
     /// issued one valid at `now` (while the slot's is still being signed).
-    fn served_at(&self, now: u64) -> Option<(u64, Bytes)> {
+    fn served_at(&self, now: u64) -> Option<(u64, Bytes, u64)> {
         let slot_start = now - now % ISSUANCE_SLOT_SECS;
         let issued = self.issued.read();
         issued
@@ -1253,12 +1350,12 @@ impl EnvelopeV2Signer {
                     .rev()
                     .find(|i| i.not_before <= now && now < i.not_after)
             })
-            .map(|i| (i.slot_start, i.bytes.clone()))
+            .map(|i| (i.slot_start, i.bytes.clone(), i.relay_weights_seq))
     }
 
     /// The envelope to serve at `now` ([`Self::served_at`]). Never signs.
     pub fn current_at(&self, now: u64) -> Option<Bytes> {
-        self.served_at(now).map(|(_, bytes)| bytes)
+        self.served_at(now).map(|(_, bytes, _)| bytes)
     }
 
     /// [`Self::current_at`] now.
@@ -1270,7 +1367,7 @@ impl EnvelopeV2Signer {
     /// when none is served.
     pub fn served_age_at(&self, now: u64) -> Option<u64> {
         self.served_at(now)
-            .map(|(slot_start, _)| now.saturating_sub(slot_start))
+            .map(|(slot_start, _, _)| now.saturating_sub(slot_start))
     }
 
     /// Whether the slot of `now` has its envelope.
@@ -1305,6 +1402,10 @@ impl EnvelopeV2Signer {
         crate::health::set_envelope_v2_current_slot_issued(
             &self.network,
             self.current_slot_issued_at(now),
+        );
+        crate::health::set_envelope_v2_relay_weights_seq(
+            &self.network,
+            self.served_at(now).map_or(0, |(_, _, seq)| seq),
         );
         result
     }
@@ -1583,6 +1684,7 @@ pub(crate) mod tests {
             min_signing_generation: 2,
             pq_floor: 1,
             state_file: None,
+            relay_weights_file: None,
         }
     }
 
@@ -1910,6 +2012,131 @@ pub(crate) mod tests {
         assert_eq!(digest, PINNED_ENVELOPE_SHA256);
     }
 
+    /// The envelope of [`PINNED_ENVELOPE_SHA256`] carrying the client library's first
+    /// published relay weights object (`[50, 50]`, valid from 1,699,999,700 to 1,702,591,700).
+    const PINNED_ENVELOPE_WITH_WEIGHTS_SHA256: &str =
+        "29b5fe6f4b2f3dbee352b4da5498d822ca441d57783df1c1ef98f2bb0162810d";
+
+    /// A started relay weights object file at `path` holding `object` (or nothing).
+    async fn weights_file(
+        path: &Path,
+        object: Option<&[u8]>,
+    ) -> Arc<crate::relay_weights::RelayWeightsFile<ObjectV2>> {
+        match object {
+            Some(object) => std::fs::write(path, object).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        crate::relay_weights::RelayWeightsFile::<ObjectV2>::of_kind(path, "testnet")
+            .start()
+            .await
+    }
+
+    #[tokio::test]
+    async fn an_envelope_carries_the_relay_weights_object_under_policy_version_2() {
+        let dir = temp_dir("weights-layout");
+        let objects = crate::relay_weights_v2::tests::vector_objects();
+        let configs: Vec<u8> = (0..43).collect();
+        let now = 1_700_000_000;
+        let (nb, na) = issuance_window(now);
+        let without = test_signer(configs.clone()).sign_at(now).unwrap();
+        let file = weights_file(&dir.join("w.bin"), Some(&objects[0])).await;
+        let signer = test_signer(configs.clone()).with_relay_weights(file.clone());
+        let body = signer.sign_at(now).unwrap();
+        // The same envelope as without the object, but policy version 2 and the object in its
+        // field: exactly the object's bytes longer.
+        assert_eq!(body.len(), without.len() + objects[0].len());
+        let t_len = 60 + 4 + 43 + 4 + objects[0].len();
+        let t = &body[..t_len];
+        let mut expected = without[..60 + 4 + 43].to_vec();
+        expected[17 + 24..17 + 26].copy_from_slice(&POLICY_VERSION_RELAY_WEIGHTS.to_be_bytes());
+        expected.extend_from_slice(&(objects[0].len() as u32).to_be_bytes());
+        expected.extend_from_slice(&objects[0]);
+        assert_eq!(t, expected.as_slice());
+        assert_eq!(&without[17 + 24..17 + 26], &POLICY_VERSION.to_be_bytes());
+        // Both envelope signatures cover the object, and the whole envelope checks out.
+        signer.verify(&body, nb, na, &objects[0]).unwrap();
+        assert!(signer.verify(&body, nb, na, &[]).is_err());
+        assert!(signer.verify(&body, nb, na, &objects[1]).is_err());
+        let digest = hex::encode(Sha256::digest(&body));
+        eprintln!("pinned envelope with relay weights sha256 {digest}");
+        assert_eq!(digest, PINNED_ENVELOPE_WITH_WEIGHTS_SHA256);
+        // About 5 KB more; with the longest object it would still be well under the limit.
+        assert!(body.len() - without.len() <= crate::relay_weights_v2::MAX_OBJECT_BYTES);
+        assert!(without.len() + crate::relay_weights_v2::MAX_OBJECT_BYTES < MAX_ENVELOPE_BYTES);
+        // An object none of whose validity is in the slot's window is left out: policy 1,
+        // byte for byte the envelope without the setting.
+        let later = 1_702_591_700 + 24 * 3600;
+        let alone = test_signer(configs.clone()).sign_at(later).unwrap();
+        assert_eq!(signer.sign_at(later).unwrap(), alone);
+        // No file, or an empty one: policy 1 too.
+        let empty = dir.join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        for file in [weights_file(&dir.join("none.bin"), None).await, {
+            let f = crate::relay_weights::RelayWeightsFile::<ObjectV2>::of_kind(&empty, "testnet");
+            f.start().await
+        }] {
+            let signer = test_signer(configs.clone()).with_relay_weights(file);
+            assert_eq!(signer.sign_at(now).unwrap(), without);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_new_object_goes_into_the_next_slot_signed_and_never_re_signs_a_slot() {
+        let dir = temp_dir("weights-slots");
+        let path = dir.join("w.bin");
+        let objects = crate::relay_weights_v2::tests::vector_objects();
+        let file = weights_file(&path, Some(&objects[0])).await;
+        let signer = test_signer((0..43).collect()).with_relay_weights(file.clone());
+        let slot = 1_700_000_000 - 1_700_000_000 % ISSUANCE_SLOT_SECS;
+        let first = signer.issue_at(slot + 5).unwrap();
+        signer.tick(slot + 6).unwrap();
+        // What the gauge ohttp_envelope_v2_relay_weights_seq is set to (the gauge itself is
+        // shared with the other tests of this network).
+        assert_eq!(signer.served_at(slot + 6).unwrap().2, 1_700_000_000);
+        let carried = |e: &[u8], o: &[u8]| e.windows(o.len()).any(|w| w == o);
+        assert!(carried(&first, &objects[0]));
+        // Another object in the file: the slot already issued stays as it was.
+        std::fs::write(&path, &objects[1]).unwrap();
+        file.refresh().await;
+        assert_eq!(signer.issue_at(slot + 10).unwrap(), first);
+        assert_eq!(signer.current_at(slot + 10).unwrap(), first);
+        // The next slot (pre-signed or not) carries the new one.
+        let next = signer.issue_at(slot + ISSUANCE_SLOT_SECS).unwrap();
+        assert!(carried(&next, &objects[1]) && !carried(&next, &objects[0]));
+        // A file that no longer holds an object stops it from being carried from the next slot
+        // signed on.
+        std::fs::write(&path, [objects[1].as_slice(), b"x"].concat()).unwrap();
+        file.refresh().await;
+        let third = signer.issue_at(slot + 2 * ISSUANCE_SLOT_SECS).unwrap();
+        assert!(!carried(&third, &objects[1]));
+        assert_eq!(&third[17 + 24..17 + 26], &POLICY_VERSION.to_be_bytes());
+        signer.tick(slot + 2 * ISSUANCE_SLOT_SECS + 1).unwrap();
+        assert_eq!(
+            signer
+                .served_at(slot + 2 * ISSUANCE_SLOT_SECS + 1)
+                .unwrap()
+                .2,
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_object_of_another_network_is_never_carried() {
+        let dir = temp_dir("weights-network");
+        let path = dir.join("w.bin");
+        let objects = crate::relay_weights_v2::tests::vector_objects();
+        std::fs::write(&path, &objects[0]).unwrap();
+        let file = crate::relay_weights::RelayWeightsFile::<ObjectV2>::of_kind(&path, "mainnet")
+            .start()
+            .await;
+        assert!(file.current().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_envelope_that_does_not_check_out_is_never_served() {
         let signer = test_signer((0..43).collect());
@@ -1963,7 +2190,7 @@ pub(crate) mod tests {
         // The next attempt signs again and serves a checked envelope.
         let issued = signer.issue_at(slot + 2).unwrap();
         let (nb, na) = issuance_window(slot);
-        signer.verify(&issued, nb, na).unwrap();
+        signer.verify(&issued, nb, na, &[]).unwrap();
         assert_eq!(issued.as_ref(), good.as_slice());
         assert_eq!(signer.current_at(slot + 3).unwrap(), issued);
     }
@@ -2089,7 +2316,7 @@ pub(crate) mod tests {
             let signer =
                 EnvelopeV2Signer::new(good, &settings(derived_public_keys()), vec![0; 43], true)
                     .unwrap();
-            let t = signer.transcript(0, 1);
+            let t = signer.transcript(0, 1, &[]);
             assert_eq!(usize::from(t[9]), good.len());
             assert_eq!(&t[10..10 + good.len()], good.as_bytes());
         }

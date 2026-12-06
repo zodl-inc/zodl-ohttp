@@ -70,6 +70,7 @@ mod proxy;
 mod query_rules;
 mod query_value_sources;
 mod relay_weights;
+mod relay_weights_v2;
 mod replication;
 mod request_id;
 mod rpc_cache;
@@ -722,12 +723,24 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
     // then keeps the current and the next slot issued.
     let signing_v2 = match (&hpke_state, v2_settings) {
         (Some(ks), Some(settings)) => {
-            let signer = Arc::new(signing_v2::EnvelopeV2Signer::new(
+            let mut signer = signing_v2::EnvelopeV2Signer::new(
                 &config.network,
                 &settings,
                 ks.public_config_all(),
                 signing_v2::advertises_hybrid(ks),
-            )?);
+            )?;
+            // Read before the first slot is signed, so that it carries the object already.
+            if let Some(path) = settings.relay_weights_file() {
+                info!(
+                    "Version 2 relay weights object carried in the version 2 envelope from the object file (configs_v2_relay_weights_file)"
+                );
+                let file = relay_weights::RelayWeightsFile::<relay_weights_v2::ObjectV2>::of_kind(
+                    path,
+                    config.network.clone(),
+                );
+                signer = signer.with_relay_weights(file.start().await);
+            }
+            let signer = Arc::new(signer);
             drop(settings);
             signer.issue_current().await?;
             tokio::spawn(signer.clone().run());

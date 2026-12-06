@@ -429,3 +429,155 @@ fn the_dns_parts_carry_the_gateway_envelope() {
         text.len()
     );
 }
+
+/// The gateway carries the client library's published relay weights object (`[100, 0]`, the
+/// second relay excluded) in its version 2 envelope from its object file; the client accepts
+/// the envelope from the DNS parts and from the relay path alike and takes the object from it
+/// through the relay weights state; without an object file the envelope is the policy 1 one,
+/// exactly the object's bytes shorter. Prints the sizes.
+#[cfg(feature = "unstable-relay-weights-v2")]
+#[tokio::test]
+async fn the_gateway_envelope_carries_the_relay_weights_object_the_client_takes() {
+    use zodl_ohttp_client::{
+        OhttpConfig, OhttpConfigParams, RelayWeightsV2Refused, ENVELOPE_V2_POLICY_VERSION,
+        ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS,
+    };
+    use zodl_ohttp_gateway::relay_weights::RelayWeightsFile;
+    use zodl_ohttp_gateway::relay_weights_v2::ObjectV2;
+
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../docs/relay-weights-v2-test-vector.json"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let object = hex::decode(v["blocks"][1]["block_hex"].as_str().unwrap()).unwrap();
+    let relays: Vec<&str> = v["relay_urls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u.as_str().unwrap())
+        .collect();
+    // The envelope (version 1) signing key must differ from the relay weights key.
+    let v1_key = ed25519_dalek::SigningKey::from_bytes(&[0x61; 32]).verifying_key();
+    let config = OhttpConfig::new(OhttpConfigParams {
+        gateway_host: "ohttp-gateway-testnet.example",
+        relay_url: &relays.join(","),
+        keys_dns_name: "testnet.ohttp-keys.example",
+        signing_pubkey: &hex::encode(v1_key.to_bytes()),
+    })
+    .unwrap()
+    .with_relay_weights_key(v["ed25519"]["public_key_hex"].as_str().unwrap())
+    .unwrap()
+    .with_relay_weights_pq_key(1, v["mldsa87"]["public_key_hex"].as_str().unwrap())
+    .unwrap();
+    // Within the object's validity (1,699,999,700 to 1,702,591,700).
+    let at = 1_700_000_000;
+    let dir = state_file("weights").parent().unwrap().to_path_buf();
+    let file_path = dir.join("relay-weights-v2.bin");
+    std::fs::write(&file_path, &object).unwrap();
+    let file = RelayWeightsFile::<ObjectV2>::of_kind(&file_path, "testnet")
+        .start()
+        .await;
+    let plain = signer(1, 1).sign_at(at).unwrap();
+    let body = signer(1, 1)
+        .with_relay_weights(file.clone())
+        .issue_at(at)
+        .unwrap();
+    assert_eq!(body.len(), plain.len() + object.len());
+
+    // Through the DNS parts: assembled from a manifest and its parts, byte for byte the
+    // envelope, accepted by a fresh verifier, and its object taken: the exclusion is in force.
+    let text = base64::engine::general_purpose::STANDARD.encode(&body);
+    let chunks: Vec<&str> = text
+        .as_bytes()
+        .chunks(ENVELOPE_V2_DNS_MAX_PART_CHARS)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    let n = chunks.len();
+    let g = hex::encode(Sha256::digest(text.as_bytes()));
+    let name = "testnet.ohttp-keys.example";
+    let answer = |record: &str, value: &str| {
+        let data: Vec<String> = value
+            .as_bytes()
+            .chunks(255)
+            .map(|c| format!("\"{}\"", std::str::from_utf8(c).unwrap()))
+            .collect();
+        serde_json::json!({"Status": 0, "Answer": [{"name": record, "type": 16, "data": data.join(" ")}]})
+            .to_string()
+            .into_bytes()
+    };
+    let manifest = EnvelopeV2Manifest::from_doh_json(
+        &answer(
+            &envelope_v2_manifest_name(name),
+            &format!("v=2;g={g};n={n};l={}", text.len()),
+        ),
+        name,
+    )
+    .unwrap();
+    let bodies: Vec<Vec<u8>> = manifest
+        .part_names()
+        .iter()
+        .enumerate()
+        .map(|(i, record)| answer(record, &format!("{i}/{n}:{}", chunks[i])))
+        .collect();
+    let refs: Vec<&[u8]> = bodies.iter().map(Vec::as_slice).collect();
+    let assembled = manifest.assemble_from_doh_json(&refs).unwrap();
+    assert_eq!(assembled, body.as_ref());
+    let from_dns = verifier(&dir.join("state-dns"), 1)
+        .accept(&assembled, at)
+        .unwrap();
+    assert_eq!(
+        from_dns.policy_version(),
+        ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS
+    );
+    assert_eq!(from_dns.relay_weights_object(), Some(object.as_slice()));
+    assert_eq!(config.excluded_relays_at(at), vec![false, false]);
+    config
+        .take_relay_weights_v2_from_envelope_v2_for(Network::Testnet, &from_dns, at)
+        .unwrap();
+    assert_eq!(config.excluded_relays_at(at), vec![false, true]);
+
+    // From the relay path: the same object, held already (taken again: no change).
+    let accepted = verifier(&dir.join("state"), 1).accept(&body, at).unwrap();
+    assert_eq!(accepted.relay_weights_object(), Some(object.as_slice()));
+    config
+        .take_relay_weights_v2_from_envelope_v2_for(Network::Testnet, &accepted, at)
+        .unwrap();
+    assert_eq!(config.excluded_relays_at(at), vec![false, true]);
+
+    // The envelope without an object (no file): policy 1, and nothing to take.
+    let plain_accepted = verifier(&dir.join("state-plain"), 1)
+        .accept(&plain, at)
+        .unwrap();
+    assert_eq!(plain_accepted.policy_version(), ENVELOPE_V2_POLICY_VERSION);
+    assert_eq!(
+        config.take_relay_weights_v2_from_envelope_v2_for(Network::Testnet, &plain_accepted, at),
+        Err(RelayWeightsV2Refused::Absent)
+    );
+    let plain_parts = base64::engine::general_purpose::STANDARD
+        .encode(&plain)
+        .len()
+        .div_ceil(ENVELOPE_V2_DNS_MAX_PART_CHARS);
+    assert!(n <= 24);
+    // The gateway's bound on the object is the client's, within the envelope's; an envelope
+    // with the longest object (16 relays, a 16-byte network name) still fits the DNS parts.
+    assert_eq!(
+        zodl_ohttp_gateway::relay_weights_v2::MAX_OBJECT_BYTES,
+        zodl_ohttp_client::MAX_RELAY_WEIGHTS_V2_BYTES
+    );
+    const {
+        assert!(
+            zodl_ohttp_client::MAX_RELAY_WEIGHTS_V2_BYTES
+                <= zodl_ohttp_client::MAX_ENVELOPE_V2_WEIGHTS_BYTES
+        )
+    };
+    let longest = plain.len() + 16 - 7 + zodl_ohttp_client::MAX_RELAY_WEIGHTS_V2_BYTES;
+    assert!((longest.div_ceil(3) * 4).div_ceil(ENVELOPE_V2_DNS_MAX_PART_CHARS) <= 24);
+    println!(
+        "v2 envelope: {} bytes with the relay weights object ({} without), in DNS {} characters, 1 manifest + {n} parts ({plain_parts} without)",
+        body.len(),
+        plain.len(),
+        text.len()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

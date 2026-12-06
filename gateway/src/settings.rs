@@ -251,6 +251,7 @@ pub const SETTINGS: &[Setting] = &[
     deployment("ORIGIN_ID", Str),
     deployment("RELAY_WEIGHTS_FILE", Str),
     deployment("CONFIGS_V2_STATE_FILE", Str),
+    deployment("CONFIGS_V2_RELAY_WEIGHTS_FILE", Str),
     deployment("LWD_ADDR", Str),
     deployment("LWD_ENDPOINTS", Str),
     deployment("LWD_CONNECTION_POOL", Bool(Flag::OneTrueOn)),

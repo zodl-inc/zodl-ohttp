@@ -498,9 +498,15 @@ impl Client {
     /// client's network, persisted before an envelope is used). A version 1 envelope, or anything
     /// else that is no valid version 2 envelope, is then a failed source: the client never falls
     /// back to version 1. Its floor becomes the higher of its own and the state's compiled one;
-    /// the relay weights block of version 1 envelopes is no longer read (the configured shares
-    /// apply). At most [`crate::ENVELOPE_V2_VERIFICATIONS_PER_WINDOW`] SLH-DSA verifications run
-    /// per [`crate::ENVELOPE_V2_VERIFICATION_WINDOW`] (only envelopes that passed every cheaper
+    /// the relay weights block of version 1 envelopes is no longer read. With a post-quantum
+    /// relay weights key (feature `unstable-relay-weights-v2`), the version 2 relay weights
+    /// object a policy version 2 envelope carries is taken as by
+    /// `OhttpConfig::take_relay_weights_v2_from_envelope_v2`, from every source the
+    /// envelope comes from (DNS included), once the envelope is accepted and its configurations
+    /// chosen; a source counts as supplying the object only with one valid now (taken, or the
+    /// one held). Without that key the configured shares apply. At most
+    /// [`crate::ENVELOPE_V2_VERIFICATIONS_PER_WINDOW`] SLH-DSA verifications run per
+    /// [`crate::ENVELOPE_V2_VERIFICATION_WINDOW`] (only envelopes that passed every cheaper
     /// check count, the anti-rollback verdict included), the bytes of the last accepted envelope
     /// are not verified again (only their time and the state), and an envelope refused for good
     /// is not checked again; outcomes that may change (time, storage, budget) are never
@@ -540,7 +546,19 @@ impl Client {
             verifier,
         });
         self.other_key_urls = others;
-        self.weights_config = None;
+        // Only a configuration that reads version 2 objects takes anything from a version 2
+        // envelope (it carries no version 1 block).
+        #[cfg(feature = "unstable-relay-weights-v2")]
+        {
+            self.weights_config = self
+                .weights_config
+                .take()
+                .filter(|config| config.relay_weights_pq_key().is_some());
+        }
+        #[cfg(not(feature = "unstable-relay-weights-v2"))]
+        {
+            self.weights_config = None;
+        }
         let cache = self.config.get_mut().unwrap_or_else(|e| e.into_inner());
         cache.kept = None;
         cache.generation += 1;
@@ -565,7 +583,7 @@ impl Client {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .generation;
-        let fetched = self.fetched_v2(&source.verifier, envelope)?;
+        let (fetched, _) = self.fetched_v2(&source.verifier, envelope)?;
         self.config
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -573,21 +591,37 @@ impl Client {
         Ok(())
     }
 
-    /// The configuration of the version 2 envelope `body`, once `verifier` accepted it.
+    /// The configuration of the version 2 envelope `body`, once `verifier` accepted it, and
+    /// whether it supplied the relay weights: with a post-quantum relay weights key, a version
+    /// 2 object valid now that was taken (or is the one held); without one, always. The object
+    /// is taken only once the configuration was chosen, and its outcome never fails the source.
     #[cfg(feature = "unstable-anti-rollback")]
     fn fetched_v2(
         &self,
         verifier: &crate::EnvelopeV2Verifier,
         body: &[u8],
-    ) -> Result<Fetched, Error> {
-        let accepted = verifier.accept(body, unix_now())?;
-        Ok(Fetched {
+    ) -> Result<(Fetched, bool), Error> {
+        let now = unix_now();
+        let accepted = verifier.accept(body, now)?;
+        let fetched = Fetched {
             config: SuiteKeyConfig::select(
                 accepted.configs(),
                 self.pq_floor.max(accepted.floor()),
             )?,
             not_after: Some(accepted.not_after()),
-        })
+        };
+        #[cfg(feature = "unstable-relay-weights-v2")]
+        if let Some(config) = self
+            .weights_config
+            .as_ref()
+            .filter(|config| config.relay_weights_pq_key().is_some())
+        {
+            let supplied = config
+                .take_relay_weights_v2_from_envelope_v2_for(verifier.network(), &accepted, now)
+                .is_ok();
+            return Ok((fetched, supplied));
+        }
+        Ok((fetched, true))
     }
 
     /// A client without the checks of [`Client::new`]: `http://` URLs and the unsigned source
@@ -1224,11 +1258,8 @@ impl Client {
                     supplied,
                 ))
             }
-            // Policy version 1 of the version 2 envelope carries no relay weights object.
             #[cfg(feature = "unstable-anti-rollback")]
-            KeyConfigSource::SignedV2(source) => self
-                .fetched_v2(&source.verifier, &body)
-                .map(|fetched| (fetched, true)),
+            KeyConfigSource::SignedV2(source) => self.fetched_v2(&source.verifier, &body),
         }
     }
 }
@@ -3451,19 +3482,203 @@ mod tests {
 
     #[cfg(feature = "unstable-anti-rollback")]
     fn v2_envelope(signer: &crate::envelope_v2::tests::TestSigner, kg: u64) -> Vec<u8> {
+        v2_envelope_with(signer, kg, &[])
+    }
+
+    /// A version 2 envelope carrying the relay weights object `weights` (policy version 2), or
+    /// none when it is empty (policy version 1).
+    #[cfg(feature = "unstable-anti-rollback")]
+    fn v2_envelope_with(
+        signer: &crate::envelope_v2::tests::TestSigner,
+        kg: u64,
+        weights: &[u8],
+    ) -> Vec<u8> {
         let doc = crate::envelope_v2::tests::hybrid_doc_with(1, 2);
         signer.sign(&crate::EnvelopeV2Fields {
             network: "testnet",
             signing_generation: signer.generation,
             min_signing_generation: 0,
             keyset_generation: kg,
-            policy_version: crate::ENVELOPE_V2_POLICY_VERSION,
+            policy_version: if weights.is_empty() {
+                crate::ENVELOPE_V2_POLICY_VERSION
+            } else {
+                crate::ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS
+            },
             pq_floor: 1,
             not_before: unix_now() - 300,
             not_after: unix_now() + 21_300,
             configs: &doc,
-            weights: &[],
+            weights,
         })
+    }
+
+    /// A client of the version 2 envelope that cannot read version 2 relay weights objects (no
+    /// such key) still takes the configuration of an envelope that carries one.
+    #[cfg(feature = "unstable-anti-rollback")]
+    #[tokio::test]
+    async fn a_v2_client_without_the_weights_key_reads_an_envelope_with_an_object() {
+        let signer = crate::envelope_v2::tests::TestSigner::new(7, 1);
+        let keys = crate::envelope_v2::tests::keys_of(&[&signer]);
+        let rollback = v2_rollback(Network::Testnet);
+        let body = v2_envelope_with(&signer, 3, b"an object nobody here checks");
+        let (client, seen, _) = v2_client(body, keys, rollback.clone()).await;
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        let Err(Error::Refused { status: 503 }) =
+            client.send(&request, Duration::from_secs(20)).await
+        else {
+            panic!("the request was not sent");
+        };
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/ohttp-configs/signed/v2".to_string(), "/relay".to_string()]
+        );
+        assert_eq!(rollback.state().unwrap().position(), Some((1, 3)));
+    }
+
+    /// A client of the version 2 envelope with both relay weights keys takes the object the
+    /// envelope carries (policy version 2): its exclusion is in force for the request it sends.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn a_v2_client_takes_the_relay_weights_object_its_envelope_carries() {
+        type Slot = std::sync::Arc<Mutex<Option<Vec<u8>>>>;
+        let carried: Slot = std::sync::Arc::new(Mutex::new(None));
+        let served = carried.clone();
+        let (client, base, seen, config) = relays_v2("{base}/a,{base}/b", true, move |path| {
+            Some(match path {
+                "/a/ohttp-configs/signed/v2" | "/b/ohttp-configs/signed/v2" => tls::response(
+                    "200 OK",
+                    &[("content-type", "application/octet-stream")],
+                    &served.lock().unwrap().clone().unwrap(),
+                ),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        let signer = crate::envelope_v2::tests::TestSigner::new(7, 1);
+        let keys = crate::envelope_v2::tests::keys_of(&[&signer]);
+        let client = client
+            .with_envelope_v2(keys, v2_rollback(Network::Testnet))
+            .unwrap();
+        let object = object(&config, 0, &[100, 0], &[0, 1]);
+        let envelope = v2_envelope_with(&signer, 3, &object);
+        *carried.lock().unwrap() = Some(envelope.clone());
+        assert_eq!(config.excluded_relays(), vec![false, false]);
+        // From the DNS source first: the keys and the object, no relay fetched.
+        client.accept_envelope_v2_from_dns(&envelope).unwrap();
+        assert_eq!(config.excluded_relays(), vec![false, true]);
+        assert!(!config.relay_permitted(&format!("{base}/b")));
+        assert!(seen.lock().unwrap().is_empty());
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        let Err(Error::Refused { status: 413 }) =
+            client.send(&request, Duration::from_secs(10)).await
+        else {
+            panic!("the request did not reach the relay left");
+        };
+        let snapshot = seen.lock().unwrap().clone();
+        assert_eq!(snapshot.get("/a"), Some(&1), "{snapshot:?}");
+        assert_eq!(snapshot.get("/b"), None, "{snapshot:?}");
+        assert_eq!(snapshot.len(), 1, "{snapshot:?}");
+    }
+
+    /// The same envelope through a relay: one source gives the keys and a valid object, which is
+    /// taken before the request is sent, and no other source is asked.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn a_v2_client_fetching_an_envelope_with_a_valid_object_asks_one_source() {
+        type Slot = std::sync::Arc<Mutex<Option<Vec<u8>>>>;
+        let carried: Slot = std::sync::Arc::new(Mutex::new(None));
+        let served = carried.clone();
+        let (client, base, seen, config) = relays_v2("{base}/a,{base}/b", true, move |path| {
+            Some(match path {
+                "/a/ohttp-configs/signed/v2" | "/b/ohttp-configs/signed/v2" => tls::response(
+                    "200 OK",
+                    &[("content-type", "application/octet-stream")],
+                    &served.lock().unwrap().clone().unwrap(),
+                ),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        let signer = crate::envelope_v2::tests::TestSigner::new(7, 1);
+        let keys = crate::envelope_v2::tests::keys_of(&[&signer]);
+        let client = client
+            .with_envelope_v2(keys, v2_rollback(Network::Testnet))
+            .unwrap();
+        let object = object(&config, 0, &[100, 0], &[0, 1]);
+        *carried.lock().unwrap() = Some(v2_envelope_with(&signer, 3, &object));
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        let Err(Error::Refused { status: 413 }) =
+            client.send(&request, Duration::from_secs(10)).await
+        else {
+            panic!("the request did not reach the relay left");
+        };
+        assert_eq!(config.excluded_relays(), vec![false, true]);
+        assert!(!config.relay_permitted(&format!("{base}/b")));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.get("/a"), Some(&1), "{seen:?}");
+        assert_eq!(seen.get("/b"), None, "{seen:?}");
+        let fetched: usize = seen
+            .iter()
+            .filter(|(path, _)| path.ends_with("/ohttp-configs/signed/v2"))
+            .map(|(_, n)| n)
+            .sum();
+        assert_eq!(fetched, 1, "{seen:?}");
+    }
+
+    /// A version 2 envelope that carries no object, or an expired one (that excluded a relay),
+    /// supplies no weights: the keys stand, nothing is excluded, and the other source is asked
+    /// for the object (it is due, none being held).
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn a_v2_envelope_without_a_valid_object_supplies_no_weights() {
+        type Slot = std::sync::Arc<Mutex<Option<(Vec<u8>, Vec<u8>)>>>;
+        let carried: Slot = std::sync::Arc::new(Mutex::new(None));
+        let served = carried.clone();
+        let (client, _, seen, config) = relays_v2("{base}/a,{base}/b", true, move |path| {
+            let (a, b) = served.lock().unwrap().clone().unwrap();
+            Some(match path {
+                "/a/ohttp-configs/signed/v2" => tls::response(
+                    "200 OK",
+                    &[("content-type", "application/octet-stream")],
+                    &a,
+                ),
+                "/b/ohttp-configs/signed/v2" => tls::response(
+                    "200 OK",
+                    &[("content-type", "application/octet-stream")],
+                    &b,
+                ),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        let signer = crate::envelope_v2::tests::TestSigner::new(7, 1);
+        let keys = crate::envelope_v2::tests::keys_of(&[&signer]);
+        let rollback = v2_rollback(Network::Testnet);
+        let client = client.with_envelope_v2(keys, rollback.clone()).unwrap();
+        // Signed 40 days ago, valid 7 days: expired; it excluded relay b.
+        let mut old = crate::weights_v2::tests::Object::new(
+            &config,
+            unix_now() - 40 * 86_400,
+            &[100, 0],
+            &[0, 1],
+        );
+        old.not_after = old.not_before + 7 * 86_400;
+        *carried.lock().unwrap() = Some((
+            v2_envelope_with(&signer, 3, &old.signed(ED, ML)),
+            v2_envelope(&signer, 3),
+        ));
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        // The keys stood: the request was sealed and reached a relay (which refused it).
+        let Err(Error::Refused { status: 413 }) =
+            client.send(&request, Duration::from_secs(10)).await
+        else {
+            panic!("the request was not sent");
+        };
+        assert_eq!(rollback.state().unwrap().position(), Some((1, 3)));
+        assert_eq!(config.excluded_relays(), vec![false, false]);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.get("/a/ohttp-configs/signed/v2"), Some(&1), "{seen:?}");
+        assert_eq!(seen.get("/b/ohttp-configs/signed/v2"), Some(&1), "{seen:?}");
     }
 
     /// The version 2 envelope is fetched from its own path, accepted by the anti-rollback state
