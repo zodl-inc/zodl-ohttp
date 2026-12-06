@@ -355,7 +355,13 @@ fn main() {
     two.extend_from_slice(&no_panics);
     let mut one = vec![0, no_panics.len() as u8];
     one.extend_from_slice(&no_panics);
-    write(dir, "client_key_config", &[document.clone(), one, two]);
+    // With the hybrid key too (the classic entries first, as the gateway lists them).
+    let hybrid_document = ohttp_fuzz::hybrid_key_state().public_config_all();
+    write(
+        dir,
+        "client_key_config",
+        &[document.clone(), one, two, hybrid_document],
+    );
 
     let vector_configs: Vec<u8> = (0u8..=42).collect();
     let gateway = SigningState::new(&"22".repeat(32), "testnet".into()).expect("signing seed");

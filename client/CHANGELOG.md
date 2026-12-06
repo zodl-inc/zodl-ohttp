@@ -176,6 +176,25 @@ before).
 
 ### Changed
 
+- A hybrid (MLKEM1024-P384) key is no longer sealed to when it is selected under
+  `KeySelection::LIBRARY` (`validate_key`, also behind `SuiteKeyConfig::select` and the version 2
+  envelope's acceptance): one sealing's cost less on every key document taken. Selection still
+  checks it by its encoding under every preset (the FIPS 203 modulus check of the ML-KEM half,
+  the P-384 point uncompressed, on the curve and not the identity), which is its complete
+  validation: the encapsulation cannot fail for a key that passes it. Its first encapsulation is
+  the first sealing's (the first context a pool prepares, or the first inline sealing). Every
+  hybrid sealing parses the key through the same checks before anything is drawn or sealed. With
+  the operating system's random source failing, selecting a document of a hybrid key alone under
+  `KeySelection::LIBRARY` now succeeds (it was refused with `Error::KeyConfig`); the failure is the
+  first sealing's `Error::Seal`.
+- **Behaviour change for callers that match on the error class:** sealing to a restored hybrid
+  configuration (`SuiteKeyConfig::from_bytes`) whose key those checks refuse now fails with the
+  `Error::KeyConfig` selection gives ("the gateway's key is not usable for its suite"), on every
+  sealing, inline and prepared; it was `Error::Seal`. From `prepare_chunked_request_for` an
+  `Error::KeyConfig` only ever means such a key: drop the configuration. A failed random source
+  is still `Error::Seal`. `Client` drops a configuration a sealing refuses this way, so the next
+  request fetches it again. The classic suite is unchanged: its key is still sealed to at
+  selection under `validate_key`, and a refused restored classic key is still `Error::Seal`.
 - **Breaking for configurations with the post-quantum relay weights key (feature
   `unstable-relay-weights-v2`):** `Client::for_network` and `OhttpConfig::signed_config_sources`
   refuse (`Error::Setup`, "relay list") a list of two relays or more that all give one and the
