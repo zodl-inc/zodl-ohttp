@@ -292,8 +292,8 @@ impl KeyCache {
         config
     }
 
-    /// Drops the kept configuration after the gateway refused `sealed_to`, only if it is still
-    /// the one kept (another request may have installed a newer one meanwhile).
+    /// Drops the kept configuration after the gateway or a sealing refused `sealed_to`, only if
+    /// it is still the one kept (another request may have installed a newer one meanwhile).
     fn drop_refused(&mut self, sealed_to: &SuiteKeyConfig) {
         if self.kept.as_ref().is_some_and(|f| f.config == *sealed_to) {
             self.kept = None;
@@ -887,7 +887,20 @@ impl Client {
                 encoded = (config.suite(), encode_for(request, config.suite())?);
             }
             // Sealed afresh on every attempt: the gateway answers a repeated nonce with 409.
-            let (sealed, opener) = encapsulate_chunked_request_for(&config, &encoded.1)?;
+            let (sealed, opener) = match encapsulate_chunked_request_for(&config, &encoded.1) {
+                Ok(sealed) => sealed,
+                // A key the sealing refused (selection never seals to a hybrid key; its checks
+                // make this unreachable for a selected one, kept as a defence): the configuration
+                // is dropped so that the next request fetches it afresh. Nothing was sealed.
+                Err(e @ Error::KeyConfig(_)) => {
+                    self.config
+                        .lock()
+                        .expect("never poisoned")
+                        .drop_refused(&config);
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
             pin.pin(config.suite())?;
             // Refused here as the relay would refuse it, before anything is uploaded.
             if check_size(sealed.len(), Some(GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES)).is_err() {
@@ -3790,6 +3803,41 @@ mod tests {
         );
         assert_eq!(rollback.state().unwrap().position(), Some((1, 3)));
         assert!(!format!("{:?}", client.keys).contains("localhost"));
+    }
+
+    /// A hybrid key is encapsulated to for the first time at the first sealing, not at the
+    /// envelope's acceptance: a key that sealing refuses fails the request with the error a
+    /// refused document gives, nothing is posted, and the configuration is dropped (the next
+    /// request fetches the envelope again and is refused the same way).
+    #[cfg(feature = "unstable-anti-rollback")]
+    #[tokio::test]
+    async fn a_hybrid_key_refused_at_its_first_sealing_is_never_sent_to() {
+        let doc = crate::envelope_v2::tests::hybrid_doc_with(1, 2);
+        let hybrid = SuiteKeyConfig::select(&doc, PqFloor::Pq1).unwrap();
+        // Thread-local: the default `#[tokio::test]` runtime seals on this thread.
+        let _guard = crate::chunked::tests::refuse_at_sealing(hybrid.public_key());
+        let signer = crate::envelope_v2::tests::TestSigner::new(7, 1);
+        let keys = crate::envelope_v2::tests::keys_of(&[&signer]);
+        let (client, seen, _) =
+            v2_client(v2_envelope(&signer, 3), keys, v2_rollback(Network::Testnet)).await;
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        for fetches in 1..=2 {
+            let Err(Error::KeyConfig(what)) = client.send(&request, Duration::from_secs(20)).await
+            else {
+                panic!("a request was sent to a key its sealing refused");
+            };
+            assert_eq!(what, "the gateway's key is not usable for its suite");
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec!["/ohttp-configs/signed/v2".to_string(); fetches],
+                "nothing posted, the configuration fetched again"
+            );
+        }
+        let cache = client.config.lock().unwrap();
+        assert!(
+            cache.kept.is_none(),
+            "the refused configuration is not kept"
+        );
     }
 
     /// A version 1 envelope (or any other answer) on the version 2 path is a failed source,

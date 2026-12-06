@@ -19,7 +19,10 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use zodl_ohttp_client::{KeyConfig, KeySelection, PqFloor, SuiteKeyConfig};
+use ohttp_fuzz::FixedRng;
+use zodl_ohttp_client::{
+    prepare_chunked_request_for_with_rng, KeyConfig, KeySelection, PqFloor, Suite, SuiteKeyConfig,
+};
 
 fuzz_target!(|data: &[u8]| {
     let library = KeyConfig::select_with(data, &KeySelection::LIBRARY);
@@ -49,6 +52,16 @@ fuzz_target!(|data: &[u8]| {
                 SuiteKeyConfig::from_bytes(&config.to_bytes()).as_ref(),
                 Some(config)
             );
+            // Selection checks a hybrid key by its encoding only: every key it admits must be
+            // one the first sealing accepts (the encapsulation is left to it). A fixed source,
+            // so that only the key can fail the preparation.
+            if config.suite() == Suite::MlKem1024P384HkdfSha384Aes256Gcm {
+                assert!(prepare_chunked_request_for_with_rng(
+                    config,
+                    &mut FixedRng(0x9e37_79b9_7f4a_7c15)
+                )
+                .is_ok());
+            }
         }
         if let Ok(config) = &pq {
             assert!(PqFloor::Pq1.admits(config.suite()));

@@ -76,7 +76,14 @@ pub struct KeySelection {
     /// How a configuration's lengths are checked.
     pub entry_layout: EntryLayout,
     /// Whether to seal to the chosen key at selection time, failing the document if HPKE
-    /// refuses the key, rather than failing every later request.
+    /// refuses the key, rather than failing every later request. Classic suite only: a hybrid
+    /// key is never sealed to at selection. Its validation there is its encoding, under every
+    /// preset (the FIPS 203 modulus check of its ML-KEM half, its P-384 point uncompressed, on
+    /// the curve and not the identity), which is complete: the encapsulation cannot fail for a
+    /// key that passes it. Every sealing parses the key again, so a configuration that was never
+    /// selected (one restored with [`SuiteKeyConfig::from_bytes`]) whose key fails these checks
+    /// is refused at its first sealing with the error selection gives, and nothing is sealed to
+    /// it.
     pub validate_key: bool,
     /// The most configurations looked at (skipped ones included) before the document is
     /// refused. Every preset uses 4096.
@@ -263,6 +270,23 @@ impl HybridKeyConfig {
     pub fn public_key(&self) -> &[u8; HYBRID_PUBLIC_KEY_BYTES] {
         &self.public_key
     }
+
+    /// The public key as HPKE takes it, through the checks of the crate's key parser (the
+    /// FIPS 203 modulus check of the ML-KEM encapsulation key, then the P-384 point
+    /// uncompressed, on the curve and not the identity): the one parse of a hybrid key, at
+    /// selection and at every sealing, so both refuse a key with the same [`Error::KeyConfig`].
+    pub(crate) fn hpke_public_key(
+        &self,
+    ) -> Result<<hpke::kem::MlKem1024P384 as hpke::Kem>::PublicKey, Error> {
+        use hpke::Deserializable;
+        <hpke::kem::MlKem1024P384 as hpke::Kem>::PublicKey::from_bytes(&self.public_key[..])
+            .map_err(|_| unusable_key())
+    }
+}
+
+/// The error of a key HPKE refuses for its suite, at selection or at a sealing.
+pub(crate) fn unusable_key() -> Error {
+    Error::KeyConfig("the gateway's key is not usable for its suite".into())
 }
 
 /// A gateway key configuration of any suite this crate speaks, as
@@ -313,7 +337,11 @@ impl SuiteKeyConfig {
     /// uncompressed point on the curve (not the identity); an X25519 key must not be one HPKE
     /// refuses (the all-zero key). Any invalid entry refuses the whole document: the client never
     /// falls back to another configuration or suite because one was invalid. With
-    /// [`KeySelection::validate_key`] the chosen key is also sealed to once.
+    /// [`KeySelection::validate_key`] a chosen classic key (of a document without a hybrid
+    /// entry) is also sealed to once; a hybrid key is not: its encoding checks are its whole
+    /// validation (the encapsulation, the cost of a sealing, cannot fail after them), and its
+    /// first encapsulation is the first sealing's, which a pool of prepared contexts does off
+    /// the request path.
     pub fn select_with(
         document: &[u8],
         selection: &KeySelection,
@@ -342,13 +370,9 @@ impl SuiteKeyConfig {
         if !floor.admits(chosen.suite()) {
             return Err(below_floor());
         }
-        if selection.validate_key
-            && crate::chunked::encapsulate_chunked_request_for(&chosen, &[]).is_err()
-        {
-            return Err(Error::KeyConfig(
-                "the gateway's key is not usable for its suite".into(),
-            ));
-        }
+        // A document with a hybrid entry always yields its hybrid key (an entry of the hybrid
+        // KEM that does not offer exactly its pair refuses the document), checked by `scan`:
+        // nothing is sealed to it here (`KeySelection::validate_key`).
         Ok(chosen)
     }
 
@@ -384,17 +408,11 @@ impl SuiteKeyConfig {
     /// ML-KEM encapsulation key, then the P-384 point uncompressed, on the curve and not the
     /// identity) and by one sealing for X25519 (which HPKE refuses for a low-order key).
     fn validate(&self) -> Result<(), Error> {
-        let invalid = || Error::KeyConfig("the gateway's key is not usable for its suite".into());
         match self {
             SuiteKeyConfig::X25519(c) => crate::chunked::encapsulate_chunked_request(c, &[])
                 .map(|_| ())
-                .map_err(|_| invalid()),
-            SuiteKeyConfig::MlKem1024P384(c) => {
-                use hpke::Deserializable;
-                <hpke::kem::MlKem1024P384 as hpke::Kem>::PublicKey::from_bytes(&c.public_key[..])
-                    .map(|_| ())
-                    .map_err(|_| invalid())
-            }
+                .map_err(|_| unusable_key()),
+            SuiteKeyConfig::MlKem1024P384(c) => c.hpke_public_key().map(|_| ()),
         }
     }
 
@@ -719,7 +737,7 @@ pub(crate) mod tests {
         prefixed
     }
 
-    const PRESETS: [KeySelection; 4] = [
+    pub(crate) const PRESETS: [KeySelection; 4] = [
         KeySelection::LIBRARY,
         KeySelection::ANDROID,
         KeySelection::IOS,
@@ -729,7 +747,7 @@ pub(crate) mod tests {
     /// Every way a hybrid public key can be invalid, each made from a valid key: the identity
     /// (SEC1 tag 0), the point (0, 0), a compressed tag, an off-curve point, and ML-KEM halves
     /// with a coefficient at or above q = 3329 (the first and the last of the 1024).
-    fn invalid_hybrid_keys() -> Vec<(&'static str, Vec<u8>)> {
+    pub(crate) fn invalid_hybrid_keys() -> Vec<(&'static str, Vec<u8>)> {
         let valid = hybrid_public_key(1);
         let point = 1568;
         let with = |name, f: &dyn Fn(&mut Vec<u8>)| {

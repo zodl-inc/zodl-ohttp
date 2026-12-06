@@ -225,6 +225,12 @@ pub(crate) fn check_suite(suite: Suite, floor: PqFloor, pin: &SuitePin) -> Resul
 /// first successful sealing of a request pins its suite (a sealing that fails pins nothing).
 /// This is the inline sealing of a pool of [`PreparedChunkedRequest`]s when the pool is empty.
 ///
+/// A hybrid key the crate's key parser refuses (a restored configuration that selection never
+/// checked) is a third [`Error::KeyConfig`], with the message selection gives ("the gateway's
+/// key is not usable for its suite"), and refuses the configuration: drop it. To tell it from a
+/// floor or pin refusal by the error class alone, check [`PqFloor::admits`] and the pin first,
+/// or prepare with [`prepare_chunked_request_for`], whose only [`Error::KeyConfig`] it is.
+///
 /// `request` should be encoded for the configuration's suite
 /// ([`crate::encode_request_for_suite`]); [`encapsulate_request_checked`] does both.
 pub fn encapsulate_chunked_request_checked(
@@ -287,6 +293,10 @@ pub fn encapsulate_request_checked(
 ///   attempts;
 /// - discard every context it holds when the key configuration changes, its suite, key id or
 ///   public key;
+/// - treat an [`Error::KeyConfig`] from preparing as the refusal of the configuration (from
+///   preparing it only ever means a key HPKE refuses: a restored configuration that selection
+///   never checked, see [`crate::KeySelection::validate_key`]): drop the configuration, prepare
+///   nothing more for it and seal nothing to it, as if selection had refused its document;
 /// - keep a context only for a short time ([`PreparedChunkedRequest::age`]), and never persist
 ///   one or send it anywhere: a context is the secret of the request it will seal (it is
 ///   zeroized when dropped);
@@ -325,7 +335,7 @@ pub fn prepare_chunked_request_for_with_rng<R: CryptoRng + RngCore>(
             sender: Sender::MlKem1024P384(prepare_sender(
                 Suite::MlKem1024P384HkdfSha384Aes256Gcm,
                 c.key_id(),
-                &c.public_key()[..],
+                &sealing_key(c)?,
                 rng,
             )?),
             prepared_at: std::time::Instant::now(),
@@ -333,17 +343,34 @@ pub fn prepare_chunked_request_for_with_rng<R: CryptoRng + RngCore>(
     }
 }
 
+/// The hybrid key of `config` for a sealing, through the parser selection uses
+/// ([`crate::KeySelection::validate_key`]): a key it refuses (only possible for a configuration
+/// that was never selected, one restored with [`SuiteKeyConfig::from_bytes`]) fails the sealing
+/// with the [`Error::KeyConfig`] selection gives, before anything is drawn or sealed, inline or
+/// in a pool.
+fn sealing_key(
+    config: &crate::HybridKeyConfig,
+) -> Result<<MlKem1024P384 as hpke::Kem>::PublicKey, Error> {
+    #[cfg(test)]
+    if tests::refused_at_sealing(&config.public_key()[..]) {
+        return Err(crate::encapsulation::unusable_key());
+    }
+    config.hpke_public_key()
+}
+
 /// [`prepare_chunked_request_for_with_rng`] for a classic configuration.
 fn prepare_classic<R: CryptoRng + RngCore>(
     config: &KeyConfig,
     rng: &mut R,
 ) -> Result<PreparedChunkedRequest, Error> {
+    let public_key = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(config.public_key())
+        .map_err(|e| Error::Seal(e.to_string()))?;
     Ok(PreparedChunkedRequest {
         public_key_digest: public_key_digest(config.public_key()),
         sender: Sender::X25519(prepare_sender(
             Suite::X25519HkdfSha256Aes128Gcm,
             config.key_id(),
-            config.public_key(),
+            &public_key,
             rng,
         )?),
         prepared_at: std::time::Instant::now(),
@@ -456,7 +483,7 @@ struct SenderContext<A: hpke::aead::Aead, Kdf: hpke::kdf::Kdf, K: hpke::Kem> {
 fn prepare_sender<A, Kdf, K, R>(
     suite: Suite,
     key_id: u8,
-    public_key: &[u8],
+    public_key: &K::PublicKey,
     rng: &mut R,
 ) -> Result<Box<SenderContext<A, Kdf, K>>, Error>
 where
@@ -479,8 +506,7 @@ where
     info.push(0);
     info.extend_from_slice(&header);
 
-    let public_key = K::PublicKey::from_bytes(public_key).map_err(seal_error)?;
-    let (enc, context) = setup_sender_bounded::<A, Kdf, K, R>(&public_key, &info, rng)?;
+    let (enc, context) = setup_sender_bounded::<A, Kdf, K, R>(public_key, &info, rng)?;
     // Boxed at once: from here the context is moved by its pointer only (`Sender`).
     let mut prepared = Box::new(SenderContext {
         suite,
@@ -1470,13 +1496,45 @@ impl RngCore for OsEntropy {
 impl CryptoRng for OsEntropy {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     std::thread_local! {
         /// Makes the operating system's random source fail on this thread (tests of a failed
         /// draw).
         pub(super) static OS_ENTROPY_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Hybrid public keys every sealing on this thread refuses as HPKE refuses an unusable
+        /// key, though selection accepts them (no valid encoding is refused by the
+        /// encapsulation itself, so the refusal of a selected key is only reachable this way).
+        static REFUSED_AT_SEALING: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Whether [`refuse_at_sealing`] named `public_key` on this thread.
+    pub(super) fn refused_at_sealing(public_key: &[u8]) -> bool {
+        REFUSED_AT_SEALING.with(|r| r.borrow().iter().any(|k| k == public_key))
+    }
+
+    /// Makes every sealing on this thread refuse the hybrid `public_key` until the guard is
+    /// dropped. Thread-local: a test must seal on its own thread (`#[tokio::test]` runs its
+    /// future on a current-thread runtime).
+    #[must_use]
+    pub(crate) fn refuse_at_sealing(public_key: &[u8]) -> RefusedAtSealing {
+        REFUSED_AT_SEALING.with(|r| r.borrow_mut().push(public_key.to_vec()));
+        RefusedAtSealing(public_key.to_vec())
+    }
+
+    /// The guard of [`refuse_at_sealing`].
+    pub(crate) struct RefusedAtSealing(Vec<u8>);
+
+    impl Drop for RefusedAtSealing {
+        fn drop(&mut self) {
+            REFUSED_AT_SEALING.with(|r| {
+                let mut keys = r.borrow_mut();
+                if let Some(i) = keys.iter().position(|k| *k == self.0) {
+                    keys.remove(i);
+                }
+            });
+        }
     }
 
     /// Build an indeterminate-length response: framing 3, status, headers, body in `chunks`,
@@ -2174,13 +2232,14 @@ mod tests {
         let floor = PqFloor::None;
         let mut pin = SuitePin::new();
 
-        // A restored hybrid configuration whose ML-KEM key fails the modulus check.
+        // A restored hybrid configuration whose ML-KEM key fails the modulus check: refused
+        // as selection refuses it.
         let mut bytes = hybrid.to_bytes();
         bytes[3..].fill(0xff);
         let unusable = SuiteKeyConfig::from_bytes(&bytes).unwrap();
         assert!(matches!(
             encapsulate_chunked_request_checked(&unusable, floor, &mut pin, b"req"),
-            Err(Error::Seal(_))
+            Err(Error::KeyConfig(_))
         ));
         assert!(matches!(
             encapsulate_chunked_request_checked_with_rng(
@@ -2190,6 +2249,18 @@ mod tests {
                 b"req",
                 &mut SeededRng::new(5)
             ),
+            Err(Error::KeyConfig(_))
+        ));
+        // A restored classic configuration HPKE refuses (the all-zero key): as before.
+        let mut bytes = classic.to_bytes();
+        bytes[1..].fill(0);
+        let unusable = SuiteKeyConfig::from_bytes(&bytes).unwrap();
+        assert!(matches!(
+            encapsulate_chunked_request_checked(&unusable, floor, &mut pin, b"req"),
+            Err(Error::Seal(_))
+        ));
+        assert!(matches!(
+            prepare_chunked_request_for(&unusable),
             Err(Error::Seal(_))
         ));
         assert_eq!(pin.suite(), None, "an unusable key pins nothing");
@@ -2304,6 +2375,176 @@ mod tests {
             Err(Error::KeyConfig(_))
         ));
         assert_eq!(pin.suite(), Some(Suite::X25519HkdfSha256Aes128Gcm));
+    }
+
+    /// A source that must never be drawn from.
+    struct UntouchedRng;
+
+    impl RngCore for UntouchedRng {
+        fn next_u32(&mut self) -> u32 {
+            panic!("drawn from for a key that is refused")
+        }
+        fn next_u64(&mut self) -> u64 {
+            panic!("drawn from for a key that is refused")
+        }
+        fn fill_bytes(&mut self, _: &mut [u8]) {
+            panic!("drawn from for a key that is refused")
+        }
+    }
+
+    impl CryptoRng for UntouchedRng {}
+
+    /// Selection checks a hybrid key by its encoding only, under every preset, and leaves its
+    /// encapsulation to the first sealing: a key that sealing refuses is selected, then refused
+    /// by every sealing (each inline path and the pool's), before anything is drawn, with the
+    /// error selection gives an unusable key, nothing sealed and nothing pinned. Another key
+    /// seals as before, and a classic key is still sealed to at selection.
+    #[test]
+    fn a_hybrid_key_is_refused_at_its_first_sealing_with_the_selection_error() {
+        use hpke::Kem as _;
+        let (_, refused) = MlKem1024P384::derive_keypair(&[0x61; 32]);
+        let refused = refused.to_bytes().to_vec();
+        let guard = refuse_at_sealing(&refused);
+        let doc = document(4, 0x0051, &refused, 2, 2);
+        let request = crate::Request::new("GET", "backend.test", "/x");
+        // What selection answers for a key whose encoding is refused.
+        let mut invalid = refused.clone();
+        invalid[1568..].fill(0);
+        let selection_error =
+            SuiteKeyConfig::select(&document(4, 0x0051, &invalid, 2, 2), PqFloor::None)
+                .unwrap_err()
+                .to_string();
+        for selection in crate::encapsulation::tests::PRESETS {
+            for floor in [PqFloor::None, PqFloor::Pq1] {
+                let config = SuiteKeyConfig::select_with(&doc, &selection, floor).unwrap();
+                assert_eq!(config.suite(), Suite::MlKem1024P384HkdfSha384Aes256Gcm);
+                let mut pin = SuitePin::new();
+                let errors = [
+                    prepare_chunked_request_for(&config).err(),
+                    prepare_chunked_request_for_with_rng(&config, &mut UntouchedRng).err(),
+                    encapsulate_chunked_request_for(&config, b"req").err(),
+                    encapsulate_chunked_request_for_with_rng(&config, b"req", &mut UntouchedRng)
+                        .err(),
+                    encapsulate_chunked_request_checked(&config, floor, &mut pin, b"req").err(),
+                    encapsulate_chunked_request_checked_with_rng(
+                        &config,
+                        floor,
+                        &mut pin,
+                        b"req",
+                        &mut UntouchedRng,
+                    )
+                    .err(),
+                    encapsulate_request_checked(&config, floor, &mut pin, &request).err(),
+                ];
+                for (i, error) in errors.into_iter().enumerate() {
+                    let error = error.unwrap_or_else(|| panic!("sealing {i} sealed"));
+                    assert!(
+                        matches!(error, Error::KeyConfig(_)),
+                        "sealing {i}: {error:?}"
+                    );
+                    assert_eq!(error.to_string(), selection_error, "sealing {i}");
+                }
+                assert_eq!(pin.suite(), None, "a refused key pins nothing");
+                // Restored from its byte form, the same.
+                let restored = SuiteKeyConfig::from_bytes(&config.to_bytes()).unwrap();
+                assert!(matches!(
+                    prepare_chunked_request_for(&restored),
+                    Err(Error::KeyConfig(_))
+                ));
+            }
+        }
+        drop(guard);
+        let config = SuiteKeyConfig::select(&doc, PqFloor::Pq1).unwrap();
+        prepare_chunked_request_for(&config).unwrap();
+        // Another hybrid key on the same thread is selected and seals, inline and pooled.
+        let [_, hybrid] = configs(5, 0x62);
+        let mut pin = SuitePin::new();
+        encapsulate_chunked_request_checked(&hybrid, PqFloor::Pq1, &mut pin, b"req").unwrap();
+        prepare_chunked_request_for(&hybrid)
+            .unwrap()
+            .seal_for(&hybrid, PqFloor::Pq1, &mut pin, b"req")
+            .unwrap();
+        // The classic suite is unchanged: an all-zero key is refused at selection under the
+        // library's rules (sealed to there), and sealing to a restored one is a `Seal` error.
+        let zero = document(4, 0x0020, &[0; 32], 1, 1);
+        assert!(matches!(
+            SuiteKeyConfig::select(&zero, PqFloor::None),
+            Err(Error::KeyConfig(_))
+        ));
+        assert!(
+            SuiteKeyConfig::select_with(&zero, &crate::KeySelection::ANDROID, PqFloor::None)
+                .is_ok()
+        );
+    }
+
+    /// Selection never seals to a hybrid key: with the operating system's random source
+    /// failing (every sealing then fails), a document of a hybrid key alone is still selected
+    /// under every preset, the library's (`validate_key`) included.
+    #[test]
+    fn selection_does_not_seal_to_a_hybrid_key() {
+        use hpke::Kem as _;
+        let (_, key) = MlKem1024P384::derive_keypair(&[0x63; 32]);
+        let doc = document(6, 0x0051, &key.to_bytes(), 2, 2);
+        let config = SuiteKeyConfig::select(&doc, PqFloor::Pq1).unwrap();
+        OS_ENTROPY_FAILS.with(|f| f.set(true));
+        let selected: Vec<_> = crate::encapsulation::tests::PRESETS
+            .iter()
+            .map(|selection| SuiteKeyConfig::select_with(&doc, selection, PqFloor::Pq1))
+            .collect();
+        let sealed = encapsulate_chunked_request_for(&config, b"req");
+        OS_ENTROPY_FAILS.with(|f| f.set(false));
+        for (selection, chosen) in crate::encapsulation::tests::PRESETS.iter().zip(selected) {
+            assert_eq!(
+                chosen.as_ref().ok(),
+                Some(&config),
+                "{selection:?}: {chosen:?}"
+            );
+        }
+        assert!(matches!(sealed, Err(Error::Seal(_))), "the source did fail");
+    }
+
+    /// Every invalid hybrid key that selection refuses, restored with `from_bytes` (never
+    /// selected), is refused by every sealing, inline and pooled, with selection's error, before
+    /// anything is drawn, and pins nothing.
+    #[test]
+    fn a_restored_invalid_hybrid_key_is_refused_by_every_sealing() {
+        let request = crate::Request::new("GET", "backend.test", "/x");
+        for (name, key) in crate::encapsulation::tests::invalid_hybrid_keys() {
+            let selection_error =
+                SuiteKeyConfig::select(&document(4, 0x0051, &key, 2, 2), PqFloor::None)
+                    .unwrap_err()
+                    .to_string();
+            let mut bytes = 0x0051u16.to_be_bytes().to_vec();
+            bytes.push(4);
+            bytes.extend_from_slice(&key);
+            let config = SuiteKeyConfig::from_bytes(&bytes).unwrap();
+            let mut pin = SuitePin::new();
+            let errors = [
+                prepare_chunked_request_for(&config).err(),
+                prepare_chunked_request_for_with_rng(&config, &mut UntouchedRng).err(),
+                encapsulate_chunked_request_for(&config, b"req").err(),
+                encapsulate_chunked_request_for_with_rng(&config, b"req", &mut UntouchedRng).err(),
+                encapsulate_chunked_request_checked(&config, PqFloor::Pq1, &mut pin, b"req").err(),
+                encapsulate_chunked_request_checked_with_rng(
+                    &config,
+                    PqFloor::Pq1,
+                    &mut pin,
+                    b"req",
+                    &mut UntouchedRng,
+                )
+                .err(),
+                encapsulate_request_checked(&config, PqFloor::Pq1, &mut pin, &request).err(),
+            ];
+            for (i, error) in errors.into_iter().enumerate() {
+                let error = error.unwrap_or_else(|| panic!("{name}: sealing {i} sealed"));
+                assert!(
+                    matches!(error, Error::KeyConfig(_)),
+                    "{name}: sealing {i}: {error:?}"
+                );
+                assert_eq!(error.to_string(), selection_error, "{name}: sealing {i}");
+            }
+            assert_eq!(pin.suite(), None, "{name}: a refused key pins nothing");
+        }
     }
 
     /// A deterministic source whose bytes 32 to `32 + 48 * rejected` are `0xff` (after the 32
