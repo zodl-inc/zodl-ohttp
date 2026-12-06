@@ -164,6 +164,13 @@ before).
 
 ### Changed
 
+- **Breaking for configurations with the post-quantum relay weights key (feature
+  `unstable-relay-weights-v2`):** `Client::for_network` and `OhttpConfig::signed_config_sources`
+  refuse (`Error::Setup`, "relay list") a list of two relays or more that all give one and the
+  same envelope URL under the URL rule (two relays on one host under `RelayHostRoot`, say), which
+  were accepted before: excluding any of them would leave no envelope source. Give at least one
+  relay an envelope URL of its own (another host, or a rule that keeps the path). Lists where only
+  some relays share a URL are accepted, and configurations without the key are unchanged.
 - `choose_relay_where` / `choose_relay_for_where` give `None` when every eligible relay is paused
   by a `Retry-After` (they returned a paused relay for the caller to fail on): with a criterion a
   pause is final, a hold stays advice. `choose_relay` and `Client` are unchanged.

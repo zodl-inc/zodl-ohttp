@@ -197,8 +197,12 @@ most 2 s, never a source through an excluded relay or a relay of weight 0).
   with `relay_permitted` or `source_permitted` before connecting.
 - **Per URL.** An exclusion names a relay of the list (its canonical URL), not a host: two relays on
   one host are two relays, and only the marked one is excluded. An envelope URL shared by two relays
-  (the same host under a rule that keeps only the host) is skipped when either is excluded; if it
-  was the only source, the fetch fails (`Error::NoRelay`): give relays distinct envelope URLs.
+  (the same host under a rule that keeps only the host) is skipped while either is excluded; the
+  other sources are still used. A list in which every relay gives one and the same envelope URL
+  would have no source at all once any relay is excluded (and so could not fetch the object that
+  lifts the exclusion until it expired): with the post-quantum key, `Client::for_network` and
+  `signed_config_sources` refuse it (`Error::Setup`). An object that excludes every relay with an
+  envelope URL of its own has the same effect; the signer should not sign one.
 - **What reaches a relay.** In this crate only `Client` sends (requests, probes after a hold and
   envelope fetches, all through the checks above); redirects are never followed; DoH lookups go to
   the DoH resolvers, not to relays. `Client::new` (one relay URL, no configuration) knows no policy:

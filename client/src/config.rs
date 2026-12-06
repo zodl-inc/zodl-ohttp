@@ -595,14 +595,7 @@ impl OhttpConfig {
         &self,
         rule: crate::SignedConfigUrlRule,
     ) -> Result<Vec<SignedConfigSource>, crate::Error> {
-        let mut sources: Vec<(String, Vec<usize>)> = Vec::new();
-        for (i, relay) in self.relays.iter().enumerate() {
-            let url = crate::signed_config_url(relay.url(), rule)?;
-            match sources.iter_mut().find(|(u, _)| *u == url) {
-                Some((_, relays)) => relays.push(i),
-                None => sources.push((url, vec![i])),
-            }
-        }
+        let sources = self.envelope_sources(rule)?;
         Ok(self
             .order_key_sources(sources, crate::relays::source_draw())
             .into_iter()
@@ -614,6 +607,38 @@ impl OhttpConfig {
                     .collect(),
             })
             .collect())
+    }
+
+    /// The envelope URLs of the relays under `rule`, one per URL with the relays that give it,
+    /// in list order; with a post-quantum relay weights key, refused (`Error::Setup`,
+    /// [`SHARED_ENVELOPE_URL_RULE`]) when every relay gives one and the same URL (two relays or
+    /// more): excluding any of them would leave no envelope source for the object that lifts the
+    /// exclusion. The one place this is checked (`Client::for_network` and
+    /// [`signed_config_sources`](Self::signed_config_sources)).
+    #[cfg_attr(
+        not(any(feature = "client", feature = "unstable-relay-weights-v2")),
+        allow(dead_code)
+    )]
+    pub(crate) fn envelope_sources(
+        &self,
+        rule: crate::SignedConfigUrlRule,
+    ) -> Result<Vec<(String, Vec<usize>)>, crate::Error> {
+        let mut sources: Vec<(String, Vec<usize>)> = Vec::new();
+        for (i, relay) in self.relays.iter().enumerate() {
+            let url = crate::signed_config_url(relay.url(), rule)?;
+            match sources.iter_mut().find(|(u, _)| *u == url) {
+                Some((_, relays)) => relays.push(i),
+                None => sources.push((url, vec![i])),
+            }
+        }
+        #[cfg(feature = "unstable-relay-weights-v2")]
+        if self.relay_weights_pq.is_some() && sources.len() == 1 && sources[0].1.len() > 1 {
+            return Err(crate::Error::Setup {
+                what: "relay list",
+                rule: SHARED_ENVELOPE_URL_RULE,
+            });
+        }
+        Ok(sources)
     }
 
     /// Whether the envelope source `source` may be fetched now: every relay it goes through is
@@ -1106,6 +1131,15 @@ fn embedded_ipv4(ip: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
         std::net::Ipv4Addr::new(o1, o2, o3, o4)
     })
 }
+
+/// The rule broken by a relay list of two relays or more that all give one envelope URL under
+/// the URL rule, with a post-quantum relay weights key: excluding any of them would leave no
+/// envelope source for the object that lifts the exclusion (`OhttpConfig::envelope_sources`).
+#[cfg(feature = "unstable-relay-weights-v2")]
+pub(crate) const SHARED_ENVELOPE_URL_RULE: &str =
+    "must not give every relay one and the same envelope URL under the URL rule when relay \
+     weights version 2 are configured (excluding any relay would leave no source for the object \
+     that lifts the exclusion)";
 
 /// The rule broken by a relay URL on a gateway host.
 const RELAY_ON_GATEWAY_HOST: &str = "must not be on a gateway host";
