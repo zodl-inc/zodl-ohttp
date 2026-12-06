@@ -21,6 +21,19 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- The version 2 envelope can carry the version 2 relay weights object: with
+  `configs_v2_relay_weights_file` (a deployment setting, only with the version 2 key pair) the
+  object that file holds goes into the envelope of every slot signed while it is read and its
+  validity overlaps the slot's, under policy version 2, so the envelope's signatures commit to it
+  as well as the object's own. The file is read like `relay_weights_file` (at startup, before the
+  first slot is signed, then every 10 s in the background; a failed read keeps what was read) and
+  is checked for its layout and network only (the gateway holds no key to check the object). A
+  slot is still signed once: a new object goes into the next slot signed, within about 75
+  minutes, at once after a restart. Without the setting, or with no object read, the envelope
+  is policy version 1 and byte for byte as before; the version 1 envelope is not changed in any case. Metrics:
+  `ohttp_relay_weights_v2_object{state}`, `ohttp_relay_weights_v2_object_not_after_seconds`,
+  `ohttp_relay_weights_v2_refresh_failures_total{reason}`, `ohttp_envelope_v2_relay_weights_seq`.
+  An envelope with an object for two relays is about 4.8 KB longer.
 - Upgrade note: secrets are read from secret files only. The gateway refuses to run, in every
   mode but `--help` and `keygen`, when a secret is passed in the environment: `HPKE_KEYS`,
   `HPKE_PRIVATE_KEY`, `HPKE_ACCEPT_ONLY_KEYS`, `CONFIGS_SIGNING_SEED_HEX`, `RELAY_SECRET`,

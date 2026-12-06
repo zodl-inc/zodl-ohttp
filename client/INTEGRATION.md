@@ -211,9 +211,13 @@ version 1 block is taken.
   Forgetting it works from memory only (reported once). Log the events with
   `set_relay_weights_v2_observer` or read `relay_weights_v2_counters()`.
   `reset_relay_weights_v2(network)` clears a broken state on purpose (the storage stays attached).
-- **Objects** come in the envelope's field `relay_weights_v2`, which `Client` and
-  `verify_signed_config` read; an integration with its own fetch calls
-  `config.take_relay_weights_v2_from_envelope(network, envelope)`. Only objects valid now are
+- **Objects** come in the version 1 envelope's field `relay_weights_v2`, which `Client` and
+  `verify_signed_config` read, and in the version 2 envelope (policy version 2), which `Client`
+  reads once it reads version 2 (`with_envelope_v2`, the DNS parts included); an integration
+  with its own fetch calls `config.take_relay_weights_v2_from_envelope(network, envelope)` for
+  version 1 and `config.take_relay_weights_v2_from_envelope_v2(network, &accepted)` with the
+  `AcceptedEnvelopeV2` of its `EnvelopeV2Verifier` for version 2 (an object that does not check
+  out is ignored; the envelope's keys stand either way). Only objects valid now are
   taken from an envelope; an exclusion is in force only while its object is valid; older objects
   are refused across restarts (the floor is stored). To exclude from the first launch, ship the
   newest object in the app bundle and `seed_relay_weights_v2` it right after loading (an expired
@@ -329,7 +333,10 @@ version 1 block is taken.
    is the version 2 manifest and parts (`EnvelopeV2Manifest`), handed to
    `client.accept_envelope_v2_from_dns(&envelope)`; never the version 1 record. The state's
    time floor refuses an older envelope after the device clock was set back; a first start with
-   an empty state relies on the device clock and the release's compiled floors.
+   an empty state relies on the device clock and the release's compiled floors. A policy version
+   2 envelope also carries the relay weights version 2 object (section on relay weights above),
+   taken by `Client` when the configuration has the post-quantum relay weights key, and ignored
+   (the envelope still read) when it has not.
 
 The network of a gateway host comes from the configuration
 (`NetworkRule::KnownHosts.network_for(&networks, host)`), never from the host name.

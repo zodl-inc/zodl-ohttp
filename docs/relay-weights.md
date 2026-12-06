@@ -171,10 +171,15 @@ right after loading.
 ### Transport
 
 The object travels as the field `relay_weights_v2` of the version 1 envelope (standard base64 of
-the binary object), outside the envelope's signature like `relay_weights`; the version 2 envelope
-carries it in a later policy version, which also commits to it under its own signatures. A carrier
-can withhold the object or serve an older valid one; the floor refuses older ones, and the
-validity bounds how long a withheld change waits. A key fetch takes the keys from the first source
+the binary object), outside the envelope's signature like `relay_weights`, and in the version 2
+envelope as its `weights` field under policy version 2 (policy version 1 carries none), where the
+envelope's own two signatures commit to it as well. Either way it is checked on its own, as above,
+when it is taken: the envelope's signatures vouch for nothing in it, and an object that is refused
+never refuses the envelope or its key configuration. The gateway puts the object of its object
+file into the envelope of every slot it signs (`configs_v2_relay_weights_file`; a new object
+reaches the version 2 envelope within about 75 minutes), and the DNS parts carry the version 2
+envelope with it byte for byte. A carrier can withhold the object or serve an older valid one;
+the floor refuses older ones, and the validity bounds how long a withheld change waits. A key fetch takes the keys from the first source
 that gives them; when that source carried no valid object and the newest object is missing or in
 the last quarter of its validity, up to two more sources are asked for the object alone (each at
 most 2 s, never a source through an excluded relay or a relay of weight 0).
@@ -197,8 +202,9 @@ most 2 s, never a source through an excluded relay or a relay of weight 0).
 - **What reaches a relay.** In this crate only `Client` sends (requests, probes after a hold and
   envelope fetches, all through the checks above); redirects are never followed; DoH lookups go to
   the DoH resolvers, not to relays. `Client::new` (one relay URL, no configuration) knows no policy:
-  use `Client::for_network`. A client reading the version 2 envelope (`with_envelope_v2`) takes no
-  object yet (policy version 1 carries none). An integration that does its own I/O (a Tor or
+  use `Client::for_network`. A client reading the version 2 envelope (`with_envelope_v2`) takes the
+  object a policy version 2 envelope carries, from relays and DNS alike, when its configuration has
+  the post-quantum relay weights key. An integration that does its own I/O (a Tor or
   platform stack) takes relays from `choose_relay_where`, envelope sources from
   `signed_config_sources` (each with the relays it goes through), and checks `relay_permitted` /
   `source_permitted` before each connection; `relay_url()` stays the first relay listed (a stable

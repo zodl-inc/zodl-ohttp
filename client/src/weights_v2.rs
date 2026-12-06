@@ -255,8 +255,9 @@ pub enum RelayWeightsV2Refused {
     /// ([`crate::MAX_RELAY_WEIGHTS_V2_STATES`]): this one gets the application's shares.
     #[error("relay weights states of too many configurations")]
     StoreFull,
-    /// The envelope carries no version 2 object (field `relay_weights_v2`), or not as standard
-    /// base64 of at most [`MAX_RELAY_WEIGHTS_V2_BYTES`].
+    /// The envelope carries no version 2 object: a version 1 envelope without the field
+    /// `relay_weights_v2` (or not as standard base64 of at most [`MAX_RELAY_WEIGHTS_V2_BYTES`]),
+    /// or a version 2 envelope of policy version 1.
     #[error("no relay weights object in the envelope")]
     Absent,
 }

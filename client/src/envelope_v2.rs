@@ -29,11 +29,11 @@
 //! | `signing_generation` | 8 |
 //! | `min_signing_generation` | 8 |
 //! | `keyset_generation` | 8 |
-//! | `policy_version` = 1 | 2 |
+//! | `policy_version` (1 or 2) | 2 |
 //! | `pq_floor` (0 none, 1 `pq1`) | 1 |
 //! | `not_before`, `not_after` | 8 + 8 |
 //! | `configs` (`application/ohttp-keys`) | 4 + length (at most 16 KiB) |
-//! | `weights` (the version 2 relay weights object, or empty) | 4 + length |
+//! | `weights` (the version 2 relay weights object: empty under policy 1, present under 2) | 4 + length |
 //! | `sig_ed25519`: `alg` 0x01, `key_id`, signature | 1 + 32 + 64 |
 //! | `sig_slh_dsa`: `alg` 0x02, `key_id`, signature | 1 + 32 + 29,792 |
 //!
@@ -47,8 +47,16 @@
 //! the configured key pair whose signing generation equals the envelope's own, and the
 //! anti-rollback state machine ([`crate::AntiRollback`]) accepts its generations, floor,
 //! configurations and validity start, persisted before the configurations are handed out
-//! ([`AcceptedEnvelopeV2`]). Policy version 1 carries no relay weights object (its length is
-//! 0; any other is refused): the configured relay shares apply.
+//! ([`AcceptedEnvelopeV2`]). Policy version 1 ([`ENVELOPE_V2_POLICY_VERSION`]) carries no relay
+//! weights object (its length is 0; any other is refused). Policy version 2
+//! ([`ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS`]) carries one (at least one byte; an empty one is
+//! refused): the version 2 relay weights object (`docs/relay-weights.md`, "Version 2"), which
+//! the envelope's signatures cover but which is checked on its own, by its own two signatures
+//! and the relay weights state, when it is taken
+//! (`OhttpConfig::take_relay_weights_v2_from_envelope_v2`, feature `unstable-relay-weights-v2`):
+//! an object that does not
+//! check out is ignored and never refuses the envelope or its configurations. Any other policy
+//! version refuses the envelope.
 //!
 //! Unstable (feature `unstable-anti-rollback`), like the state machine it feeds.
 
@@ -72,8 +80,11 @@ pub const ENVELOPE_V2_MAGIC: &[u8; 8] = b"ZOHTTPE2";
 pub const ENVELOPE_V2_VERSION: u8 = 2;
 /// The signatures' domain separator (Ed25519) and context string (SLH-DSA).
 pub const ENVELOPE_V2_CONTEXT: &[u8] = b"zodl-ohttp-envelope-v2";
-/// The only `policy_version` this crate implements.
+/// The `policy_version` of an envelope that carries no relay weights object.
 pub const ENVELOPE_V2_POLICY_VERSION: u16 = 1;
+/// The `policy_version` of an envelope that carries a version 2 relay weights object. The two
+/// are the only ones this crate implements.
+pub const ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS: u16 = 2;
 /// The most bytes a version 2 envelope may have over HTTP, checked before it is parsed.
 pub const MAX_ENVELOPE_V2_BYTES: usize = 96 * 1024;
 /// The most bytes of `configs` in a version 2 envelope.
@@ -116,7 +127,8 @@ pub struct EnvelopeV2Fields<'a> {
     pub min_signing_generation: u64,
     /// Raised at every change of the advertised keys.
     pub keyset_generation: u64,
-    /// The rules' version ([`ENVELOPE_V2_POLICY_VERSION`]).
+    /// The rules' version ([`ENVELOPE_V2_POLICY_VERSION`] without a relay weights object,
+    /// [`ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS`] with one).
     pub policy_version: u16,
     /// The signed post-quantum floor, as its level number ([`PqFloor::level`]).
     pub pq_floor: u8,
@@ -126,7 +138,7 @@ pub struct EnvelopeV2Fields<'a> {
     pub not_after: u64,
     /// The `application/ohttp-keys` document.
     pub configs: &'a [u8],
-    /// The relay weights object, or empty.
+    /// The relay weights object (empty under policy version 1).
     pub weights: &'a [u8],
 }
 
@@ -333,6 +345,7 @@ pub(crate) struct OpenedEnvelopeV2 {
     signing_generation: u64,
     min_signing_generation: u64,
     keyset_generation: u64,
+    policy_version: u16,
     pq_floor: u8,
     not_before: u64,
     not_after: u64,
@@ -374,6 +387,10 @@ impl OpenedEnvelopeV2 {
     /// The relay weights object it carries (empty when none), signed but not read here.
     pub fn weights(&self) -> &[u8] {
         &self.weights
+    }
+    /// Its policy version.
+    pub fn policy_version(&self) -> u16 {
+        self.policy_version
     }
     /// The SHA-256 of its transcript (what an audit log of issued envelopes records).
     pub fn transcript_sha256(&self) -> [u8; 32] {
@@ -466,7 +483,9 @@ fn parse(body: &[u8]) -> Result<Parsed<'_>, Error> {
     let min_signing_generation = r.u64()?;
     let keyset_generation = r.u64()?;
     let policy_version = r.u16()?;
-    if policy_version != ENVELOPE_V2_POLICY_VERSION {
+    if policy_version != ENVELOPE_V2_POLICY_VERSION
+        && policy_version != ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS
+    {
         return Err(refused("unknown policy version"));
     }
     let pq_floor = r.u8()?;
@@ -583,7 +602,8 @@ fn check_validity(not_before: u64, not_after: u64, now: u64) -> Result<(), Refus
 }
 
 /// The version 2 envelope `body`, checked in order, the cheap checks first: its layout (a
-/// policy version 1 envelope carries no relay weights object), `network`, the signature
+/// policy version 1 envelope carries no relay weights object, a policy version 2 one carries
+/// one; the object itself is not read here), `network`, the signature
 /// algorithms and the configured key pair of its signing generation (exactly that generation,
 /// no other pair is tried) with both key ids, its validity at `now`, the Ed25519 signature
 /// (`verify_strict`), then `before_slh_dsa` with the transcript's fields (the read-only
@@ -601,8 +621,14 @@ fn open(
     tests::OPENS.with(|o| o.set(o.get() + 1));
     let p = parse(body).map_err(Refused::permanent)?;
     let f = p.fields;
-    if !f.weights.is_empty() {
-        return Err(refused("a relay weights object under policy version 1"));
+    match (f.policy_version, f.weights.is_empty()) {
+        (ENVELOPE_V2_POLICY_VERSION, false) => {
+            return Err(refused("a relay weights object under policy version 1"))
+        }
+        (ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS, true) => {
+            return Err(refused("no relay weights object under policy version 2"))
+        }
+        _ => {}
     }
     if f.network != network.as_str() {
         return Err(refused("for another network"));
@@ -634,6 +660,7 @@ fn open(
         signing_generation: f.signing_generation,
         min_signing_generation: f.min_signing_generation,
         keyset_generation: f.keyset_generation,
+        policy_version: f.policy_version,
         pq_floor: f.pq_floor,
         not_before: f.not_before,
         not_after: f.not_after,
@@ -700,6 +727,19 @@ impl AcceptedEnvelopeV2 {
     /// The SHA-256 of its transcript (what an audit of issued envelopes records).
     pub fn transcript_sha256(&self) -> [u8; 32] {
         self.opened.transcript_sha256
+    }
+    /// Its policy version ([`ENVELOPE_V2_POLICY_VERSION`] or
+    /// [`ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS`]).
+    pub fn policy_version(&self) -> u16 {
+        self.opened.policy_version
+    }
+    /// The version 2 relay weights object it carries (policy version 2), `None` under policy
+    /// version 1. Covered by the envelope's signatures but not checked by them: take it with
+    /// `OhttpConfig::take_relay_weights_v2_from_envelope_v2` (feature `unstable-relay-weights-v2`),
+    /// which checks it as any
+    /// other object (its own signatures, network, relay list, validity now, rollback floor).
+    pub fn relay_weights_object(&self) -> Option<&[u8]> {
+        (!self.opened.weights.is_empty()).then_some(self.opened.weights.as_slice())
     }
 }
 
@@ -1242,12 +1282,15 @@ pub(crate) mod tests {
             ..base
         };
         assert!(open(backwards, NOW).is_err());
-        // The policy version and the network name are part of the layout.
-        let policy = EnvelopeV2Fields {
-            policy_version: 2,
-            ..base
-        };
-        assert!(open(policy, NOW).is_err());
+        // The policy version and the network name are part of the layout: policy 2 needs an
+        // object, and no version but 1 and 2 is known.
+        for policy_version in [0, 2, 3, u16::MAX] {
+            let policy = EnvelopeV2Fields {
+                policy_version,
+                ..base
+            };
+            assert!(open(policy, NOW).is_err(), "{policy_version}");
+        }
     }
 
     #[test]
@@ -1582,6 +1625,71 @@ pub(crate) mod tests {
             ..fields(1, 1, &doc)
         });
         assert!(open_envelope_v2(&body, &keys, Network::Testnet, NOW).is_err());
+    }
+
+    #[test]
+    fn policy_version_2_carries_a_relay_weights_object_and_policy_1_none() {
+        let signer = TestSigner::new(7, 1);
+        let keys = keys_of(&[&signer]);
+        let doc = hybrid_doc();
+        let verifier =
+            EnvelopeV2Verifier::new(Network::Testnet, keys.clone(), Arc::new(rollback())).unwrap();
+        // Policy 1, no object: none handed out.
+        let plain = signer.sign(&fields(1, 1, &doc));
+        let accepted = verifier.accept(&plain, NOW).unwrap();
+        assert_eq!(accepted.policy_version(), ENVELOPE_V2_POLICY_VERSION);
+        assert_eq!(accepted.relay_weights_object(), None);
+        // Policy 2: the object as signed, whatever it holds (it is checked when it is taken,
+        // never here: an object that is no object still leaves the envelope valid).
+        for object in [
+            &b"not an object"[..],
+            &[0u8; MAX_ENVELOPE_V2_WEIGHTS_BYTES][..],
+        ] {
+            let body = signer.sign(&EnvelopeV2Fields {
+                policy_version: ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS,
+                weights: object,
+                ..fields(1, 1, &doc)
+            });
+            let accepted = verifier.accept(&body, NOW).unwrap();
+            assert_eq!(
+                accepted.policy_version(),
+                ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS
+            );
+            assert_eq!(accepted.relay_weights_object(), Some(object));
+            assert_eq!(accepted.configs(), doc.as_slice());
+            assert_eq!(body.len(), plain.len() + object.len());
+        }
+        // Policy 2 without an object, an object one byte over the limit, an unknown policy:
+        // refused.
+        let empty = signer.sign(&EnvelopeV2Fields {
+            policy_version: ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS,
+            ..fields(1, 1, &doc)
+        });
+        assert!(open_envelope_v2(&empty, &keys, Network::Testnet, NOW).is_err());
+        assert!(EnvelopeV2Fields {
+            policy_version: ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS,
+            weights: &[0u8; MAX_ENVELOPE_V2_WEIGHTS_BYTES + 1],
+            ..fields(1, 1, &doc)
+        }
+        .transcript()
+        .is_err());
+        let unknown = signer.sign(&EnvelopeV2Fields {
+            policy_version: 3,
+            weights: b"x",
+            ..fields(1, 1, &doc)
+        });
+        assert!(open_envelope_v2(&unknown, &keys, Network::Testnet, NOW).is_err());
+        // The object is under both signatures: one changed byte of it refuses the envelope.
+        let body = signer.sign(&EnvelopeV2Fields {
+            policy_version: ENVELOPE_V2_POLICY_VERSION_RELAY_WEIGHTS,
+            weights: b"object",
+            ..fields(1, 1, &doc)
+        });
+        let at = body.len() - (1 + 32 + 64) - (1 + 32 + SLH_DSA_SHA2_256S_SIGNATURE_BYTES) - 1;
+        let mut flipped = body.clone();
+        flipped[at] ^= 1;
+        assert!(open_envelope_v2(&flipped, &keys, Network::Testnet, NOW).is_err());
+        assert!(open_envelope_v2(&body, &keys, Network::Testnet, NOW).is_ok());
     }
 
     #[test]

@@ -478,6 +478,41 @@ impl OhttpConfig {
         self.take_relay_weights_v2(network, &object)
     }
 
+    /// The version 2 object the version 2 envelope `envelope` carries (policy version 2,
+    /// [`crate::AcceptedEnvelopeV2::relay_weights_object`]), taken as by
+    /// [`take_relay_weights_v2`](Self::take_relay_weights_v2): checked on its own (both of its
+    /// signatures with this configuration's relay weights keys, network, relay list, validity
+    /// now, rollback floor), so the envelope having been accepted vouches for nothing in it.
+    /// `Absent` when the envelope carries none (policy version 1). Whatever the outcome, the
+    /// envelope's configurations stand. Unstable.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn take_relay_weights_v2_from_envelope_v2(
+        &self,
+        network: crate::Network,
+        envelope: &crate::AcceptedEnvelopeV2,
+    ) -> Result<crate::RelayWeights, crate::RelayWeightsV2Refused> {
+        self.take_relay_weights_v2_from_envelope_v2_for(
+            network,
+            envelope,
+            crate::weights::unix_now(),
+        )
+    }
+
+    /// [`take_relay_weights_v2_from_envelope_v2`](Self::take_relay_weights_v2_from_envelope_v2)
+    /// at `now` (Unix seconds).
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn take_relay_weights_v2_from_envelope_v2_for(
+        &self,
+        network: crate::Network,
+        envelope: &crate::AcceptedEnvelopeV2,
+        now: u64,
+    ) -> Result<crate::RelayWeights, crate::RelayWeightsV2Refused> {
+        let object = envelope
+            .relay_weights_object()
+            .ok_or(crate::RelayWeightsV2Refused::Absent)?;
+        self.take_relay_weights_v2_for(network, object, now)
+    }
+
     /// What the version 2 state of this configuration checks objects against.
     #[cfg(feature = "unstable-relay-weights-v2")]
     pub(crate) fn relay_weights_v2_keys(

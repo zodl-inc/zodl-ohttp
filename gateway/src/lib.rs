@@ -36,6 +36,7 @@ pub mod proxy;
 pub mod query_rules;
 pub mod query_value_sources;
 pub mod relay_weights;
+pub mod relay_weights_v2;
 pub mod request_id;
 pub mod signing;
 pub mod signing_v2;

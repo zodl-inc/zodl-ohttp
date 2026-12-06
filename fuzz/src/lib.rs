@@ -479,3 +479,31 @@ pub fn envelope_v2() -> Vec<u8> {
     .sign_at(ENVELOPE_V2_NOW)
     .unwrap()
 }
+
+/// [`envelope_v2`] carrying the client library's published relay weights object `[50, 50]`
+/// (policy version 2; for the seed corpus).
+pub fn envelope_v2_with_relay_weights() -> Vec<u8> {
+    let (keys, public) = envelope_v2_pair();
+    let settings = zodl_ohttp_gateway::signing_v2::Settings::new(
+        &keys,
+        &[&public[0], &public[1]],
+        1,
+        0,
+        "pq1",
+        None,
+    )
+    .unwrap();
+    let vector: serde_json::Value =
+        serde_json::from_str(include_str!("../../docs/relay-weights-v2-test-vector.json")).unwrap();
+    let object = hex::decode(vector["blocks"][0]["block_hex"].as_str().unwrap()).unwrap();
+    let ks = hybrid_key_state();
+    zodl_ohttp_gateway::signing_v2::EnvelopeV2Signer::new(
+        "testnet",
+        &settings,
+        ks.public_config_all(),
+        true,
+    )
+    .unwrap()
+    .sign_at_with(ENVELOPE_V2_NOW, &object)
+    .unwrap()
+}

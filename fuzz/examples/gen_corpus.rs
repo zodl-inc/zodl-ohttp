@@ -208,7 +208,8 @@ fn main() {
     hybrid.push(cat(&[3], &[0x5a; 64]));
     write(dir, "gateway_hybrid_request", &hybrid);
 
-    // The version 2 envelope: a valid one (and truncated), and a DNS manifest with its parts.
+    // The version 2 envelope: a valid one (and truncated), and a DNS manifest with its parts, and
+    // a valid one carrying a relay weights object (policy version 2).
     {
         use base64::Engine as _;
         use sha2::{Digest, Sha256};
@@ -235,6 +236,7 @@ fn main() {
                 cat(&[0], &envelope),
                 cat(&[0], &envelope[..envelope.len() / 2]),
                 cat(&[1], dns.as_bytes()),
+                cat(&[0], &ohttp_fuzz::envelope_v2_with_relay_weights()),
             ],
         );
     }

@@ -726,6 +726,30 @@ lazy_static::lazy_static! {
     .unwrap();
 }
 
+// The version 2 relay weights object (relay_weights_v2.rs) and the envelope that carries it.
+lazy_static::lazy_static! {
+    static ref OHTTP_RELAY_WEIGHTS_V2_REFRESH_FAILURES: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_relay_weights_v2_refresh_failures_total", "Refreshes of the version 2 relay weights object file that kept the previous state, by reason (unreadable: an I/O error or a failed read task, timeout: a read over 2 s, stalled: an earlier read still running), per network."),
+        &["network", "reason"]
+    )
+    .unwrap();
+    static ref OHTTP_RELAY_WEIGHTS_V2_OBJECT: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_relay_weights_v2_object", "1 for the state of the version 2 relay weights object file as last read (state = served: read, its layout reads and names this network, its signatures are left to the clients; it is carried in the envelope of a slot only while its validity overlaps the slot's; absent; invalid: present but not served), 0 for the others, per network. Only with configs_v2_relay_weights_file set."),
+        &["network", "state"]
+    )
+    .unwrap();
+    static ref OHTTP_RELAY_WEIGHTS_V2_NOT_AFTER: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_relay_weights_v2_object_not_after_seconds", "The not_after (Unix seconds) of the version 2 relay weights object file as last read, not checked against the clock; 0 when none is read."),
+        &["network"]
+    )
+    .unwrap();
+    static ref OHTTP_ENVELOPE_V2_RELAY_WEIGHTS_SEQ: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_envelope_v2_relay_weights_seq", "The seq of the version 2 relay weights object in the version 2 envelope served now (policy version 2); 0 when it carries none (policy version 1, or no envelope served), per network; updated every minute."),
+        &["network"]
+    )
+    .unwrap();
+}
+
 // The configuration in force (the files).
 lazy_static::lazy_static! {
     static ref OHTTP_CONFIG_INFO: IntGaugeVec = IntGaugeVec::new(
@@ -839,6 +863,9 @@ pub fn init_metrics() {
         .register(Box::new(OHTTP_RELAY_WEIGHTS_REFRESH_FAILURES.clone()))
         .ok();
     REGISTRY
+        .register(Box::new(OHTTP_RELAY_WEIGHTS_V2_REFRESH_FAILURES.clone()))
+        .ok();
+    REGISTRY
         .register(Box::new(OHTTP_REQUESTS_IN_FLIGHT.clone()))
         .ok();
     REGISTRY
@@ -945,6 +972,9 @@ pub fn init_metrics() {
         &*OHTTP_KEY_CONFIG_INFO,
         &*OHTTP_RELAY_WEIGHTS_BLOCK,
         &*OHTTP_RELAY_WEIGHTS_NOT_AFTER,
+        &*OHTTP_RELAY_WEIGHTS_V2_OBJECT,
+        &*OHTTP_RELAY_WEIGHTS_V2_NOT_AFTER,
+        &*OHTTP_ENVELOPE_V2_RELAY_WEIGHTS_SEQ,
         &*OHTTP_SECURITY_REDIS_CONNECTED,
         &*OHTTP_REPLAY_PEERS_CONFIGURED,
         &*OHTTP_REPLAY_STANDBY_STORES_CONFIGURED,
@@ -1568,6 +1598,42 @@ pub fn record_relay_weights(network: &str, state: &str) {
             .with_label_values(&[network, each])
             .set(i64::from(each == state));
     }
+}
+
+/// The refresh failure series of `network`'s version 2 object file at 0.
+pub fn init_relay_weights_v2_refresh_failures(network: &str) {
+    for reason in ["unreadable", "timeout", "stalled"] {
+        OHTTP_RELAY_WEIGHTS_V2_REFRESH_FAILURES
+            .with_label_values(&[network, reason])
+            .inc_by(0);
+    }
+}
+
+/// A refresh of `network`'s version 2 object file that kept the previous state.
+pub fn record_relay_weights_v2_refresh_failure(network: &str, reason: &str) {
+    OHTTP_RELAY_WEIGHTS_V2_REFRESH_FAILURES
+        .with_label_values(&[network, reason])
+        .inc();
+}
+
+/// The state of `network`'s version 2 object file (`served`, `absent` or `invalid`) and the
+/// `not_after` of the object read (0: none).
+pub fn record_relay_weights_v2(network: &str, state: &str, not_after: u64) {
+    for each in ["served", "absent", "invalid"] {
+        OHTTP_RELAY_WEIGHTS_V2_OBJECT
+            .with_label_values(&[network, each])
+            .set(i64::from(each == state));
+    }
+    OHTTP_RELAY_WEIGHTS_V2_NOT_AFTER
+        .with_label_values(&[network])
+        .set(i64::try_from(not_after).unwrap_or(i64::MAX));
+}
+
+/// The `seq` of the object in `network`'s version 2 envelope served now (0: none).
+pub fn set_envelope_v2_relay_weights_seq(network: &str, seq: u64) {
+    OHTTP_ENVELOPE_V2_RELAY_WEIGHTS_SEQ
+        .with_label_values(&[network])
+        .set(i64::try_from(seq).unwrap_or(i64::MAX));
 }
 
 pub fn record_replay_peers_configured(network: &str, n: usize) {
