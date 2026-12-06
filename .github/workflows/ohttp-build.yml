@@ -101,6 +101,8 @@ jobs:
           bash scripts/check-pq-pins.sh --envelope-v2 client/Cargo.lock gateway/Cargo.lock fuzz/Cargo.lock
           # The crate the gateway signs the version 2 envelope with.
           bash scripts/check-pq-pins.sh --signer gateway/Cargo.lock fuzz/Cargo.lock
+          # The crate the client verifies version 2 relay weights objects with.
+          bash scripts/check-pq-pins.sh --relay-weights-v2 client/Cargo.lock
           bash scripts/check-pq-pins-test.sh
 
       # The SLH-DSA known-answer vectors of the client's and the gateway's tests: re-extracted
@@ -108,6 +110,16 @@ jobs:
       # compared byte for byte with docs/vectors/ (docs/pq-pins.md).
       - name: Check the SLH-DSA vector extract
         run: bash scripts/check-slh-dsa-acvp.sh
+
+      # The relay weights v2 vector by other implementations than the client's: mu with Python's
+      # SHAKE256, and the ML-DSA-87 signatures with OpenSSL when it has ML-DSA (3.5 or later).
+      - name: Check the relay weights v2 vector
+        run: |
+          bash scripts/check-relay-weights-v2-vector.sh
+          # The ML-DSA-87 signatures with OpenSSL 3.5 (Debian 13), required: never a skip.
+          docker run --rm -v "$PWD:/w:ro" -w /w \
+            debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 \
+            bash -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends openssl python3 >/dev/null && bash scripts/check-relay-weights-v2-vector.sh --require-openssl'
 
       # The texts of the drafts whose Appendix A.6 vectors the client's tests compare with the
       # vector file (client/tests/draft_text.rs), each checked against its SHA-256 in
@@ -207,7 +219,7 @@ jobs:
           # The construction crates of the hybrid suite as the published crate resolves them
           # (docs/pq-pins.md): pinned exactly in the manifest, checked in the lock file cargo
           # package wrote.
-          bash "$GITHUB_WORKSPACE/scripts/check-pq-pins.sh" --envelope-v2 Cargo.lock
+          bash "$GITHUB_WORKSPACE/scripts/check-pq-pins.sh" --envelope-v2 --relay-weights-v2 Cargo.lock
           test "$(cargo tree --locked -e normal -i hpke | sed -n 1p)" = 'hpke v0.15.2'
           # The lock file cargo package wrote for the crate (dev-dependency on the gateway
           # stripped): the published crate's tests run on exactly the versions it resolved.

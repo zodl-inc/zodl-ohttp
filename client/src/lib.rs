@@ -134,6 +134,10 @@ mod suite;
 mod third_party_hosts;
 mod trace;
 mod weights;
+#[cfg(feature = "unstable-relay-weights-v2")]
+mod weights_v2;
+#[cfg(feature = "unstable-relay-weights-v2")]
+mod weights_v2_state;
 
 pub use bhttp_codec::{
     decode_bhttp_response, encode_bhttp_request, encode_bhttp_request_for_suite, pack_fields,
@@ -152,6 +156,9 @@ pub use chunked::{
 pub use client::EnvelopeV2Source;
 #[cfg(feature = "client")]
 pub use client::{Client, KeyConfigSource, ResponseStream, DEFAULT_LIST_CONNECT_TIMEOUT};
+/// A signed envelope source with the relays it goes through (unstable).
+#[cfg(feature = "unstable-relay-weights-v2")]
+pub use config::SignedConfigSource;
 pub use config::{
     canonical_relay_url, ConfigError, ConfigField, OhttpConfig, OhttpConfigParams, OhttpNetworks,
     RelayWeightsKeyError,
@@ -228,6 +235,27 @@ pub use weights::{
     relay_set, RelayWeights, RelayWeightsStatus, MAX_RELAY_WEIGHTS_BLOCK_BYTES,
     MAX_RELAY_WEIGHTS_VALIDITY_SECS, RELAY_WEIGHTS_DOMAIN, RELAY_WEIGHTS_FIELD,
     RELAY_WEIGHTS_TOTAL,
+};
+/// Version 2 relay weights objects (unstable: their API changes without a major release until
+/// the envelope that carries them is read by this crate).
+#[cfg(feature = "unstable-relay-weights-v2")]
+pub use weights_v2::{
+    relay_set_v2, RelayWeightsPqKey, RelayWeightsV2Refused, MAX_RELAY_WEIGHTS_V2_BYTES,
+    MAX_RELAY_WEIGHTS_V2_RELAYS, MAX_RELAY_WEIGHT_V2, ML_DSA_87_PUBLIC_KEY_BYTES,
+    ML_DSA_87_SIGNATURE_BYTES, RELAY_EXCLUDED, RELAY_SET_V2_DOMAIN, RELAY_WEIGHTS_V2_ALG_ED25519,
+    RELAY_WEIGHTS_V2_ALG_ML_DSA_87, RELAY_WEIGHTS_V2_CLOCK_SKEW_SECS, RELAY_WEIGHTS_V2_CONTEXT,
+    RELAY_WEIGHTS_V2_FIELD, RELAY_WEIGHTS_V2_MAGIC, RELAY_WEIGHTS_V2_VERSION,
+};
+/// The file storage of the version 2 relay weights state (Unix; unstable).
+#[cfg(all(feature = "unstable-relay-weights-v2", unix))]
+pub use weights_v2_state::FileRelayWeightsStorage;
+/// The state of version 2 relay weights (unstable, as the objects).
+#[cfg(feature = "unstable-relay-weights-v2")]
+pub use weights_v2_state::{
+    relay_weights_storage_digest, relay_weights_v2_counters, set_relay_weights_v2_observer,
+    RelayWeightsStorage, RelayWeightsV2Counters, RelayWeightsV2Event, RelayWeightsV2Loaded,
+    VolatileRelayWeightsStorage, MAX_RELAY_WEIGHTS_RECORD_BYTES, MAX_RELAY_WEIGHTS_V2_STATES,
+    RELAY_WEIGHTS_RECORD_MAGIC, RELAY_WEIGHTS_RECORD_VERSION,
 };
 
 /// The media type of a sealed request, which the relay is posted.
@@ -313,6 +341,12 @@ pub enum Error {
     #[cfg(feature = "unstable-anti-rollback")]
     #[error("anti-rollback: {0}")]
     Rollback(RollbackError),
+    /// Not sent: no relay may take the request, or no envelope source is left (relay weights
+    /// version 2: every source goes through an excluded relay, or the relay chosen was excluded
+    /// since and no other is free). Nothing went to an excluded relay.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[error("no relay may be used")]
+    NoRelay,
 }
 
 /// A transport error of `Client`, reduced to its kind ([`HttpError`]).

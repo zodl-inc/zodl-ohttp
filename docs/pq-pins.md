@@ -221,6 +221,21 @@ listed: `zerocopy` (the byte views of the hash addresses), `pkcs8`, `const-oid`,
 | slh-dsa | 0.2.0 | `0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8` | SLH-DSA-SHA2-256s (FIPS 205): the version 2 envelope's second signature |
 | signature | 3.0.0 | `28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5` | the signature traits SLH-DSA implements |
 
+## Crate of the version 2 relay weights object
+
+The crate of the version 2 relay weights object's ML-DSA-87 signature, in the client builds with
+the feature `unstable-relay-weights-v2` (which verify; signing is done elsewhere, from the
+signature's message representative); without the feature the client does not depend on it.
+`scripts/check-pq-pins.sh --relay-weights-v2` checks it in the client's lock file. Its lattice
+arithmetic, SHAKE256 and arrays are the `module-lattice`, `shake`, `hybrid-array`, `ctutils` and
+`crypto-common` releases of the table "Crates", and its traits the `signature` release of the
+table above. Verification uses no secret. Not independently audited (its README says so); the
+tests check it against signatures of the signer's independent verifier.
+
+| Crate | Version | Checksum | What it computes |
+|---|---|---|---|
+| ml-dsa | 0.1.2 | `6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c` | ML-DSA-87 (FIPS 204) verification: the version 2 relay weights object's second signature |
+
 ## Crate of the version 2 envelope's signer
 
 The gateway makes the SLH-DSA-SHA2-256s signature with `fips205` (key generation from the stored

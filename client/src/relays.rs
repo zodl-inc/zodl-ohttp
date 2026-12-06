@@ -86,6 +86,8 @@ pub struct Relay {
     /// Its share of the requests, against the other relays' (every relay of a configured
     /// list has the same; a relay weights block may set others for a choice).
     weight: u32,
+    /// Excluded by a relay weights object: never chosen, not even as the last resort.
+    excluded: bool,
 }
 
 impl Relay {
@@ -98,12 +100,19 @@ impl Relay {
         self.weight
     }
 
+    /// Whether a relay weights object excludes it: no request ever goes to it.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    pub(crate) fn excluded(&self) -> bool {
+        self.excluded
+    }
+
     fn new(target: RelayTarget, weight: u32) -> Self {
         let key = relay_key(&target);
         Relay {
             target,
             key,
             weight,
+            excluded: false,
         }
     }
 
@@ -113,10 +122,11 @@ impl Relay {
         Relay::new(target, weight)
     }
 
-    /// This relay with the share `weight` (a relay weights block's).
-    pub(crate) fn with_weight(&self, weight: u32) -> Self {
+    /// This relay with the share `weight`, and excluded or not (a relay weights block's).
+    pub(crate) fn with_share(&self, weight: u32, excluded: bool) -> Self {
         Relay {
             weight,
+            excluded,
             ..self.clone()
         }
     }
@@ -182,7 +192,8 @@ pub(crate) fn pick(weights: &[u32], draw: u64) -> Option<usize> {
 }
 
 /// The order relays are tried in: `primary`, then the others by weight (highest first, list
-/// order among equals), those of weight 0 last.
+/// order among equals), those of weight 0 last. Excluded relays are in the order too (with
+/// weight 0); every step of the choice passes over them.
 fn failover_order(weights: &[u32], primary: usize) -> Vec<usize> {
     let mut rest: Vec<usize> = (0..weights.len()).filter(|&i| i != primary).collect();
     rest.sort_by_key(|&i| std::cmp::Reverse(weights[i]));
@@ -756,20 +767,25 @@ impl RelaySelector {
     /// paused, no probe out); else one that is paused rather than one with a probe out (the
     /// request then fails locally on the pause); the relay drawn only when every relay has a
     /// probe out.
-    pub(crate) fn choose(&self, relays: &[Relay]) -> usize {
+    /// `None` only when every relay is excluded (a post-quantum relay weights key whose state
+    /// is not loaded or unreadable, never a checked object).
+    pub(crate) fn choose(&self, relays: &[Relay]) -> Option<usize> {
         if relays.len() < 2 {
-            return 0;
+            return relays.first().filter(|r| !r.excluded).map(|_| 0);
         }
-        self.choose_with(
+        self.choose_among(
             relays,
             random_draw(),
             Instant::now(),
             RelayBackoff::global(),
+            None,
         )
+        .map(|(i, _)| i)
     }
 
     /// [`choose`](Self::choose) with the draw `draw`, at `now`, against the pauses of
-    /// `backoff`.
+    /// `backoff`; 0 when no relay may be used (tests).
+    #[cfg(test)]
     pub(crate) fn choose_with(
         &self,
         relays: &[Relay],
@@ -787,10 +803,14 @@ impl RelaySelector {
     /// [`choose`](Self::choose), with the probe the choice let through, if any. With every
     /// relay's probe out, the relay drawn as no probe (the one case where a request that is no
     /// probe goes to a relay while its probe is out; see `Client::for_network`).
+    /// `None` only when every relay is excluded.
     #[cfg_attr(not(feature = "client"), allow(dead_code))]
-    pub(crate) fn choose_probe(&self, relays: &[Relay]) -> (usize, RelayProbe) {
+    pub(crate) fn choose_probe(&self, relays: &[Relay]) -> Option<(usize, RelayProbe)> {
         if relays.len() < 2 {
-            return (0, RelayProbe::NONE);
+            return relays
+                .first()
+                .filter(|r| !r.excluded)
+                .map(|_| (0, RelayProbe::NONE));
         }
         self.choose_among(
             relays,
@@ -799,7 +819,6 @@ impl RelaySelector {
             RelayBackoff::global(),
             None,
         )
-        .unwrap_or((0, RelayProbe::NONE))
     }
 
     /// [`choose_with_where`](Self::choose_with_where) without the probe, for tests.
@@ -834,9 +853,9 @@ impl RelaySelector {
     /// relay for which it is false is treated as paused (the caller cannot send there, a pause
     /// of its own that the selector does not see, say). Such a relay is passed over, never let
     /// through as the probe after its hold, and never returned. `None` when no relay eligible
-    /// can take the request: none is eligible, or every eligible one has a probe out. A relay
-    /// eligible but paused by `Retry-After` may be returned (the caller's pause check then
-    /// fails the request locally, nothing sent), as [`choose`](Self::choose) does.
+    /// can take the request: none is eligible, or every eligible one is paused by `Retry-After`,
+    /// has a probe out or is excluded. A pause is final here (a hold is advice: a held relay is
+    /// still returned when no other is free).
     pub(crate) fn choose_where(
         &self,
         relays: &[Relay],
@@ -865,11 +884,11 @@ impl RelaySelector {
         // probe it may let through.
         let eligible: Vec<bool> = relays.iter().map(|r| eligible(r.url())).collect();
         if relays.len() < 2 {
-            return eligible
-                .first()
-                .copied()
-                .unwrap_or(false)
-                .then_some((0, RelayProbe::NONE));
+            let usable = eligible.first().copied().unwrap_or(false)
+                && relays
+                    .first()
+                    .is_some_and(|r| !r.excluded && backoff.remaining_at(r.url(), now).is_none());
+            return usable.then_some((0, RelayProbe::NONE));
         }
         self.choose_among(relays, draw, now, backoff, Some(&eligible))
     }
@@ -890,10 +909,18 @@ impl RelaySelector {
         let mut guard = self.state();
         let state = &mut *guard;
         state.remember(relays);
-        let weights: Vec<u32> = relays.iter().map(Relay::weight).collect();
-        let drawn = pick(&weights, draw).unwrap_or(0);
+        // An excluded relay counts as weight 0 whatever it carries, so the draw never picks it;
+        // with no weight above 0 (never in a checked block) the first relay not excluded
+        // stands in.
+        let weights: Vec<u32> = relays
+            .iter()
+            .map(|r| if r.excluded { 0 } else { r.weight })
+            .collect();
+        let drawn = pick(&weights, draw)
+            .or_else(|| relays.iter().position(|r| !r.excluded))
+            .unwrap_or(0);
         let order = failover_order(&weights, drawn);
-        let allowed = |i: usize| eligible.is_none_or(|e| e[i]);
+        let allowed = |i: usize| !relays[i].excluded && eligible.is_none_or(|e| e[i]);
         let first = order.iter().copied().find_map(|i| {
             state
                 .available(relays, i, now, pauses)
@@ -904,18 +931,18 @@ impl RelaySelector {
                 .iter()
                 .copied()
                 .find(|&i| state.unpaused(relays, i, now, pauses))
-                // Every relay paused or with a probe out: a paused one (the request then fails
-                // locally, nothing posted) rather than one whose probe is out. Never one the
-                // caller cannot send to.
+                // Every relay paused or with a probe out: without a criterion, a paused one (the
+                // request then fails locally on the pause, nothing posted) rather than one whose
+                // probe is out. With a criterion a pause is final: no relay (the caller fails the
+                // request locally). Never one the caller cannot send to.
                 .or_else(|| {
-                    order
-                        .iter()
-                        .copied()
-                        .find(|&i| allowed(i) && !state.probing(&relays[i].key, now))
+                    order.iter().copied().find(|&i| {
+                        eligible.is_none() && allowed(i) && !state.probing(&relays[i].key, now)
+                    })
                 })
                 // Every relay with a probe out: the relay drawn, unless the caller has a
-                // criterion.
-                .or_else(|| eligible.is_none().then_some(drawn))
+                // criterion. Never an excluded relay: with every other relay out, no relay.
+                .or_else(|| (eligible.is_none() && !relays[drawn].excluded).then_some(drawn))
                 .map(|i| (i, RelayProbe::NONE))
         })
     }
@@ -993,8 +1020,11 @@ struct Pauses<'a> {
 }
 
 impl Pauses<'_> {
+    /// Whether the relay at `i` is out before anything is sent. An excluded relay always is,
+    /// and every step of a choice that may take a paused relay passes over it as well.
     fn paused(&self, relays: &[Relay], i: usize, now: Instant) -> bool {
-        self.eligible.is_some_and(|e| !e[i])
+        relays[i].excluded
+            || self.eligible.is_some_and(|e| !e[i])
             || self.backoff.remaining_at(relays[i].url(), now).is_some()
     }
 }
@@ -1029,6 +1059,29 @@ fn held_key(relay_url: &str) -> String {
 fn random_draw() -> u64 {
     use rand_core::{OsRng, TryRngCore as _};
     OsRng.try_next_u64().unwrap_or_else(|_| fallback_draw())
+}
+
+/// The draw that picks the first envelope source (`OhttpConfig::order_key_sources`): random;
+/// in the unit tests 0 (list order) unless a test sets one.
+#[cfg_attr(
+    not(any(feature = "client", feature = "unstable-relay-weights-v2")),
+    allow(dead_code)
+)]
+pub(crate) fn source_draw() -> u64 {
+    #[cfg(test)]
+    {
+        SOURCE_DRAW.with(|d| d.get())
+    }
+    #[cfg(not(test))]
+    {
+        random_draw()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The draw [`source_draw`] gives on this test thread.
+    pub(crate) static SOURCE_DRAW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn fallback_draw() -> u64 {
@@ -1171,7 +1224,7 @@ mod tests {
         assert!((share - 0.30).abs() < 0.005, "{share}");
         // The operating system's draws too (loose bound: not seeded).
         let to_b = (0..20_000)
-            .filter(|_| selector.choose(&relays) == 1)
+            .filter(|_| selector.choose(&relays) == Some(1))
             .count();
         let share = to_b as f64 / 20_000.0;
         assert!((share - 0.30).abs() < 0.03, "{share}");
@@ -1235,6 +1288,137 @@ mod tests {
         }
         selector.note_failure_at(B, now);
         assert_eq!(selector.choose_with(&relays, 0, now, &backoff), 0);
+    }
+
+    /// `relays` with the relays at the positions in `excluded` excluded (their weight kept).
+    fn excluding(relays: &[Relay], excluded: &[usize]) -> Vec<Relay> {
+        relays
+            .iter()
+            .enumerate()
+            .map(|(i, r)| r.with_share(r.weight(), excluded.contains(&i)))
+            .collect()
+    }
+
+    const C: &str = "https://relay-c.example/relay";
+
+    #[test]
+    fn an_excluded_relay_is_never_drawn_nor_taken_over_to() {
+        // A soft-drained (0), the one above 0 (100), C excluded (0).
+        let relays = excluding(&weighted(&[(A, 0), (B, 100), (C, 0)]), &[2]);
+        let selector = RelaySelector::new();
+        let backoff = RelayBackoff::new();
+        let now = Instant::now();
+        for draw in [0, 1 << 63, u64::MAX] {
+            assert_eq!(selector.choose_with(&relays, draw, now, &backoff), 1);
+        }
+        // B held: the soft drain takes over, never C.
+        selector.note_failure_at(B, now);
+        for draw in [0, u64::MAX] {
+            assert_eq!(selector.choose_with(&relays, draw, now, &backoff), 0);
+        }
+        assert_eq!(
+            selector.alternative_with(&relays, 1, now, &backoff),
+            Some(0)
+        );
+        // A held too: every relay not excluded is held; one of them is still used (a hold is
+        // advice), never C.
+        selector.note_failure_at(A, now);
+        for draw in [0, u64::MAX] {
+            assert_ne!(selector.choose_with(&relays, draw, now, &backoff), 2);
+        }
+        assert_eq!(
+            selector.alternative_with(&relays, 1, now, &backoff),
+            Some(0)
+        );
+        assert_eq!(
+            selector.alternative_with(&relays, 0, now, &backoff),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn with_every_relay_not_excluded_paused_no_relay_is_offered() {
+        let relays = excluding(&weighted(&[(A, 0), (B, 100), (C, 0)]), &[2]);
+        let selector = RelaySelector::new();
+        let backoff = RelayBackoff::new();
+        let now = Instant::now();
+        backoff.note_at(A, Duration::from_secs(10), now);
+        backoff.note_at(B, Duration::from_secs(10), now);
+        // The first choice is a paused relay (the request then fails locally, nothing sent),
+        // never the excluded one, which is neither held nor paused.
+        for draw in [0, 1 << 63, u64::MAX] {
+            assert_ne!(selector.choose_with(&relays, draw, now, &backoff), 2);
+        }
+        // No relay to hand over to.
+        for failed in [0, 1] {
+            assert_eq!(
+                selector.alternative_with(&relays, failed, now, &backoff),
+                None
+            );
+        }
+        // A caller's criterion that only admits the excluded relay gets nothing.
+        assert_eq!(
+            selector.choose_index_where(&relays, 0, now, &backoff, &|url| url == C),
+            None
+        );
+        // Every relay not excluded paused, under a criterion that admits every relay: none (a
+        // pause is final with a criterion).
+        assert_eq!(
+            selector.choose_index_where(&relays, 0, now, &backoff, &|_| true),
+            None
+        );
+        // A hold stays advice: with the pauses over and both held, one of them is offered.
+        let later = now + Duration::from_secs(11);
+        selector.note_failure_at(A, later);
+        selector.note_failure_at(B, later);
+        assert!(matches!(
+            selector.choose_index_where(&relays, 0, later, &backoff, &|_| true),
+            Some(0 | 1)
+        ));
+    }
+
+    #[test]
+    fn an_excluded_relay_with_its_probe_window_open_is_still_never_chosen() {
+        // Two relays above 0 and C excluded: after A's hold ends, its probe goes out; with B
+        // paused and A's probe out, the choice falls back to the relay drawn, never C.
+        let relays = excluding(&weighted(&[(A, 50), (B, 50), (C, 0)]), &[2]);
+        let selector = RelaySelector::new();
+        let backoff = RelayBackoff::new();
+        let now = Instant::now();
+        selector.note_failure_at(A, now);
+        let later = now + RELAY_FAILOVER_HOLD + Duration::from_millis(1);
+        let (first, probe) = selector.choose_probe_with(&relays, 0, later, &backoff);
+        assert_eq!(first, 0);
+        assert!(probe.is_probe());
+        backoff.note_at(B, Duration::from_secs(10), later);
+        for draw in [0, 1 << 63, u64::MAX] {
+            let (i, _) = selector.choose_probe_with(&relays, draw, later, &backoff);
+            assert_ne!(i, 2, "draw {draw}");
+        }
+        assert_eq!(selector.alternative_with(&relays, 1, later, &backoff), None);
+    }
+
+    #[test]
+    fn exclusion_and_weight_are_independent_for_the_relays_left() {
+        // Weights 30/70 over A and B, C excluded: the draw splits as without C.
+        let relays = excluding(&weighted(&[(A, 30), (B, 70), (C, 0)]), &[2]);
+        let plain = weighted(&[(A, 30), (B, 70)]);
+        let selector = RelaySelector::new();
+        let backoff = RelayBackoff::new();
+        let now = Instant::now();
+        let mut rng = SplitMix64(7);
+        for _ in 0..2_000 {
+            let draw = rng.next();
+            assert_eq!(
+                selector.choose_with(&relays, draw, now, &backoff),
+                selector.choose_with(&plain, draw, now, &backoff)
+            );
+        }
+        // A list whose weights are all 0 (never a checked block) still never yields C.
+        let zero = excluding(&weighted(&[(A, 0), (B, 0), (C, 0)]), &[0, 2]);
+        for draw in [0, u64::MAX] {
+            assert_eq!(selector.choose_with(&zero, draw, now, &backoff), 1);
+        }
     }
 
     #[test]
@@ -1991,8 +2175,8 @@ mod tests {
         }
     }
 
-    /// With the caller's criterion: an eligible relay with its probe out is never returned,
-    /// nor an ineligible one; an eligible relay paused by `Retry-After` may be.
+    /// With the caller's criterion: an eligible relay with its probe out is never returned, nor
+    /// an ineligible one, nor one paused by `Retry-After`; one only held is.
     #[test]
     fn a_choice_where_returns_only_an_eligible_relay_without_a_probe_out() {
         let relays = weighted(&[(A, 50), (B, 50)]);
@@ -2014,16 +2198,24 @@ mod tests {
                 None
             );
         }
-        // A is paused, B is ineligible: A, whatever the draw (the pause then fails it).
+        // A is paused, B is ineligible: nothing either (with a criterion a pause is final).
         let selector = RelaySelector::new();
         let backoff = RelayBackoff::new();
         backoff.note_at(A, Duration::from_secs(60), t0);
         for draw in [0, u64::MAX / 2, u64::MAX] {
             assert_eq!(
                 selector.choose_index_where(&relays, draw, t0, &backoff, &only_a),
-                Some(0)
+                None
             );
         }
+        // A only held (a hold is advice), B ineligible: A.
+        let selector = RelaySelector::new();
+        let backoff = RelayBackoff::new();
+        selector.note_failure_at(A, t0);
+        assert_eq!(
+            selector.choose_index_where(&relays, 0, t0, &backoff, &only_a),
+            Some(0)
+        );
     }
 
     /// The criterion is asked once per relay and choice, whatever it answers next.
@@ -2095,7 +2287,7 @@ mod tests {
         let relays = list(A);
         let selector = RelaySelector::new();
         selector.note_failure(A);
-        assert_eq!(selector.choose(&relays), 0);
+        assert_eq!(selector.choose(&relays), Some(0));
     }
 
     #[test]

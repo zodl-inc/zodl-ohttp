@@ -132,6 +132,13 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 rustls = { version = "0.23", default-features = false, optional = true }
 # URL parsing: the checks of `Client`'s URLs and of the relay URL.
 url = "2.5"
+# The second signature of a version 2 relay weights object (feature `unstable-relay-weights-v2`):
+# ML-DSA-87 (FIPS 204, pure, with a context string), verification only. Pure Rust; it shares
+# `module-lattice`, `shake` and `hybrid-array` with ml-kem. Pinned exactly, as the other
+# post-quantum crates (docs/pq-pins.md, table "Crate of the version 2 relay weights object"),
+# with the traits crate it implements (`pin-signature`, above). Only in builds with the feature
+# `unstable-relay-weights-v2`.
+ml-dsa = { version = "=0.1.2", default-features = false, optional = true }
 
 [features]
 default = ["client"]
@@ -146,6 +153,12 @@ insecure-plain-key-config = ["client"]
 ## machine it feeds (`AntiRollback`, `RollbackStorage`, `FileRollbackStorage`). Unstable: not
 ## covered by semantic versioning yet. Off in every wallet build.
 unstable-anti-rollback = ["dep:slh-dsa", "dep:pin-signature"]
+## Version 2 relay weights objects (`OhttpConfig::with_relay_weights_pq_key`,
+## `OhttpConfig::take_relay_weights_v2`): Ed25519 and ML-DSA-87, per-relay exclusion. Unstable:
+## not covered by semantic versioning until the envelope that carries the object is read by
+## this crate. Off in every wallet build.
+# The persistent state reuses the storage types of the anti-rollback state machine.
+unstable-relay-weights-v2 = ["unstable-anti-rollback", "dep:ml-dsa", "dep:pin-signature"]
 
 [[bench]]
 name = "encap"
@@ -201,6 +214,9 @@ rand_core_06 = { package = "rand_core", version = "0.6", default-features = fals
 # SLH-DSA-SHA2-256s signs and verifies with many thousands of hashes: the tests run its crates
 # optimized (this has no effect on a consumer's build).
 [profile.dev.package.slh-dsa]
+opt-level = 3
+# ML-DSA-87 as well (the relay weights object's tests sign and verify many objects).
+[profile.dev.package.ml-dsa]
 opt-level = 3
 [profile.dev.package.fips205]
 opt-level = 3

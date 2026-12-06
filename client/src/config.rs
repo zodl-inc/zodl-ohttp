@@ -210,6 +210,13 @@ pub struct OhttpConfig {
     relay_set: [u8; 8],
     /// The post-quantum floor ([`OhttpConfig::with_pq_floor`]).
     pq_floor: PqFloor,
+    /// The post-quantum relay weights key, if the application configures one
+    /// ([`OhttpConfig::with_relay_weights_pq_key`]).
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    relay_weights_pq: Option<std::sync::Arc<crate::weights_v2::RelayWeightsPqKey>>,
+    /// The version 2 fingerprint of the relay list ([`crate::relay_set_v2`]).
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    relay_set_v2: [u8; 32],
 }
 
 /// Why a relay weights key was refused ([`OhttpConfig::with_relay_weights_key`]). Names no
@@ -224,6 +231,11 @@ pub enum RelayWeightsKeyError {
     /// The key-configuration signing key: the two keys must differ.
     #[error("OHTTP configuration: relay_weights_pubkey must not be the signing_pubkey")]
     SameAsSigningKey,
+    /// Not a raw ML-DSA-87 public key as 5,184 hex digits, or a generation of 0
+    /// ([`OhttpConfig::with_relay_weights_pq_key`]).
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[error("OHTTP configuration: relay_weights_pubkey_pq {0}")]
+    InvalidPq(&'static str),
 }
 
 impl OhttpConfig {
@@ -261,6 +273,14 @@ impl OhttpConfig {
         let signing_pubkey =
             parse_signing_pubkey(signing_pubkey).map_err(invalid(ConfigField::SigningPubkey))?;
         let relay_set = relay_set_bytes(relays.iter().map(Relay::url));
+        #[cfg(feature = "unstable-relay-weights-v2")]
+        // At most MAX_RELAYS (8) relays of bounded URLs: always a list the format names.
+        let relay_set_v2 = crate::weights_v2::relay_set_v2(relays.iter().map(Relay::url)).ok_or(
+            ConfigError::Invalid {
+                field: ConfigField::RelayUrl,
+                rule: "must be a list the relay weights format can name",
+            },
+        )?;
         Ok(OhttpConfig {
             gateway_host: gateway_host.to_owned(),
             relays,
@@ -270,6 +290,10 @@ impl OhttpConfig {
             relay_weights_key: None,
             relay_set,
             pq_floor: PqFloor::None,
+            #[cfg(feature = "unstable-relay-weights-v2")]
+            relay_weights_pq: None,
+            #[cfg(feature = "unstable-relay-weights-v2")]
+            relay_set_v2,
         })
     }
 
@@ -300,6 +324,335 @@ impl OhttpConfig {
     /// The relay weights key, if one is configured.
     pub fn relay_weights_key(&self) -> Option<&VerifyingKey> {
         self.relay_weights_key.as_ref()
+    }
+
+    /// This configuration with the post-quantum half of its relay weights keys: the raw
+    /// ML-DSA-87 public key as 5,184 hex digits (either case), of the key pair generation
+    /// `generation` (from 1). An empty value means none (it clears one set before).
+    ///
+    /// With it, and with the Ed25519 relay weights key
+    /// ([`with_relay_weights_key`](Self::with_relay_weights_key)), the shares come from version
+    /// 2 relay weights objects only ([`take_relay_weights_v2`](Self::take_relay_weights_v2)):
+    /// both signatures must check out, and a version 1 block is never taken (it cannot carry
+    /// the exclusions of version 2, so it never replaces an object held). Unstable.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn with_relay_weights_pq_key(
+        mut self,
+        generation: u64,
+        key: &str,
+    ) -> Result<Self, RelayWeightsKeyError> {
+        if key.is_empty() {
+            self.relay_weights_pq = None;
+            return Ok(self);
+        }
+        if self.relay_weights_key.is_none() {
+            return Err(RelayWeightsKeyError::InvalidPq(
+                "needs the Ed25519 relay weights key first (with_relay_weights_key)",
+            ));
+        }
+        let key = crate::weights_v2::RelayWeightsPqKey::new(generation, key)
+            .map_err(RelayWeightsKeyError::InvalidPq)?;
+        self.relay_weights_pq = Some(std::sync::Arc::new(key));
+        Ok(self)
+    }
+
+    /// The post-quantum relay weights key, if one is configured.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn relay_weights_pq_key(&self) -> Option<&crate::weights_v2::RelayWeightsPqKey> {
+        self.relay_weights_pq.as_deref()
+    }
+
+    /// Loads the relay weights state of `network` from `storage` (`docs/relay-weights.md`,
+    /// "State"): once at startup, before the first request, for a configuration with a
+    /// post-quantum relay weights key; one storage per network, one writer per storage. The
+    /// stored object is checked again (both signatures, network, generation, relay list) and
+    /// applies while it is valid; an expired one sets the rollback floor only. Nothing here
+    /// fails closed: an unreadable storage or a record that does not check out is reported
+    /// ([`crate::RelayWeightsV2Event`]) and ignored, a record of another key generation or relay
+    /// list (another release) is ignored. Without a load, objects work from memory only (reported
+    /// once). Unstable.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn load_relay_weights_v2(
+        &self,
+        network: crate::Network,
+        storage: std::sync::Arc<dyn crate::RelayWeightsStorage>,
+    ) -> Result<crate::RelayWeightsV2Loaded, crate::RelayWeightsV2Refused> {
+        let keys = self
+            .relay_weights_v2_keys(network)
+            .ok_or(crate::RelayWeightsV2Refused::NoKey)?;
+        crate::weights_v2_state::V2Store::global().load(&keys, storage, crate::weights::unix_now())
+    }
+
+    /// Forgets the relay weights state of `network` (the object held and the rollback floor)
+    /// and clears its storage: the application's shares apply until a new object is taken.
+    /// For an application that has to recover from a broken state on purpose. Unstable.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn reset_relay_weights_v2(
+        &self,
+        network: crate::Network,
+    ) -> Result<(), crate::StorageError> {
+        match self.relay_weights_v2_keys(network) {
+            Some(keys) => crate::weights_v2_state::V2Store::global().reset(&keys.at),
+            None => Ok(()),
+        }
+    }
+
+    /// Checks the version 2 relay weights object `object` of `network` from an envelope
+    /// (`docs/relay-weights.md`, "Version 2") against this configuration's relay weights keys
+    /// and relays, and takes it when it is valid now and above the rollback floor (key
+    /// generation, then `seq`; the same object again changes nothing). It applies at once, while
+    /// it is valid: its shares, and no request to a relay it excludes; then it is kept in the
+    /// storage of [`load_relay_weights_v2`](Self::load_relay_weights_v2) (a failed write is
+    /// reported, the object still applies). Unstable.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn take_relay_weights_v2(
+        &self,
+        network: crate::Network,
+        object: &[u8],
+    ) -> Result<crate::RelayWeights, crate::RelayWeightsV2Refused> {
+        self.take_relay_weights_v2_for(network, object, crate::weights::unix_now())
+    }
+
+    /// [`take_relay_weights_v2`](Self::take_relay_weights_v2) at `now` (Unix seconds).
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn take_relay_weights_v2_for(
+        &self,
+        network: crate::Network,
+        object: &[u8],
+        now: u64,
+    ) -> Result<crate::RelayWeights, crate::RelayWeightsV2Refused> {
+        let keys = self
+            .relay_weights_v2_keys(network)
+            .ok_or(crate::RelayWeightsV2Refused::NoKey)?;
+        crate::weights_v2_state::V2Store::global().take(
+            &keys,
+            object,
+            now,
+            crate::weights_v2_state::Offer::Envelope,
+        )
+    }
+
+    /// An object shipped with the application (the newest at build time), taken after
+    /// [`load_relay_weights_v2`](Self::load_relay_weights_v2) and before the first request: it
+    /// applies while it is valid; an expired one only raises the rollback floor (never its
+    /// exclusions). `Rollback` means the state already holds a newer object: ignore it.
+    /// Unstable.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn seed_relay_weights_v2(
+        &self,
+        network: crate::Network,
+        object: &[u8],
+    ) -> Result<crate::RelayWeights, crate::RelayWeightsV2Refused> {
+        self.seed_relay_weights_v2_for(network, object, crate::weights::unix_now())
+    }
+
+    /// [`seed_relay_weights_v2`](Self::seed_relay_weights_v2) at `now` (Unix seconds).
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn seed_relay_weights_v2_for(
+        &self,
+        network: crate::Network,
+        object: &[u8],
+        now: u64,
+    ) -> Result<crate::RelayWeights, crate::RelayWeightsV2Refused> {
+        let keys = self
+            .relay_weights_v2_keys(network)
+            .ok_or(crate::RelayWeightsV2Refused::NoKey)?;
+        crate::weights_v2_state::V2Store::global().take(
+            &keys,
+            object,
+            now,
+            crate::weights_v2_state::Offer::Bundled,
+        )
+    }
+
+    /// The version 2 object the envelope `envelope` (version 1, already checked) carries in its
+    /// field `relay_weights_v2` (standard base64 of the object), taken as by
+    /// [`take_relay_weights_v2`](Self::take_relay_weights_v2). Unstable.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn take_relay_weights_v2_from_envelope(
+        &self,
+        network: crate::Network,
+        envelope: &[u8],
+    ) -> Result<crate::RelayWeights, crate::RelayWeightsV2Refused> {
+        let object = crate::weights_v2::object_of_envelope(envelope)?;
+        self.take_relay_weights_v2(network, &object)
+    }
+
+    /// What the version 2 state of this configuration checks objects against.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub(crate) fn relay_weights_v2_keys(
+        &self,
+        network: crate::Network,
+    ) -> Option<crate::weights_v2_state::Keys<'_>> {
+        Some(crate::weights_v2_state::Keys {
+            at: self.relay_weights_held_key()?,
+            network,
+            ed: self.relay_weights_key.as_ref()?,
+            pq: self.relay_weights_pq.as_deref()?,
+            urls: self.relays.iter().map(Relay::url).collect(),
+        })
+    }
+
+    /// Whether the newest version 2 object is missing, or within the last quarter of its
+    /// validity: a key fetch then looks for a new one beyond the source that gave the keys.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    pub(crate) fn relay_weights_v2_due(&self, now: u64) -> bool {
+        let Some(at) = self.relay_weights_held_key() else {
+            return false;
+        };
+        match crate::weights_v2_state::V2Store::global().newest(&at) {
+            None => true,
+            Some(held) => {
+                let span = held.not_after().saturating_sub(held.not_before());
+                now >= held.not_after().saturating_sub(span / 4)
+            }
+        }
+    }
+
+    /// The relays excluded now, in list order. For a diagnostics screen. Unstable.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn excluded_relays(&self) -> Vec<bool> {
+        self.excluded_relays_at(crate::weights::unix_now())
+    }
+
+    /// [`excluded_relays`](Self::excluded_relays) at `now` (Unix seconds).
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn excluded_relays_at(&self, now: u64) -> Vec<bool> {
+        self.weighted_relays_at(now)
+            .iter()
+            .map(Relay::excluded)
+            .collect()
+    }
+
+    /// A number that moves on whenever the relay weights state of any configuration of the
+    /// process changes. Read it before choosing; an integration that keeps a choice checks it
+    /// again with [`relay_permitted`](Self::relay_permitted) (or
+    /// [`source_permitted`](Self::source_permitted)) when the epoch moved, immediately before it
+    /// connects. Unstable.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn relay_policy_epoch(&self) -> u64 {
+        crate::weights_v2_state::V2Store::global().epoch()
+    }
+
+    /// Whether a request may go to the relay `relay_url` now: one of this configuration's
+    /// relays (any spelling of it) and not excluded. Check it immediately before connecting and
+    /// before every retry or move to another relay; bytes already sent are out of its reach.
+    /// Unstable.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn relay_permitted(&self, relay_url: &str) -> bool {
+        let Ok(target) = parse_relay_url(relay_url) else {
+            return false;
+        };
+        self.weighted_relays()
+            .iter()
+            .any(|r| r.target.same_relay(&target) && !r.excluded())
+    }
+
+    /// The signed envelope sources under `rule`, in the order to try them, for an integration
+    /// that fetches the envelope itself (`INTEGRATION.md`, section 2): one per envelope URL,
+    /// each with the relays it goes through (relays that give the same URL share one source);
+    /// none that goes through an excluded relay; the first one drawn at random among the
+    /// relays above 0, those of weight 0 last while an object sets shares. Check each again with
+    /// [`source_permitted`](Self::source_permitted) immediately before fetching it. Unstable.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn signed_config_sources(
+        &self,
+        rule: crate::SignedConfigUrlRule,
+    ) -> Result<Vec<SignedConfigSource>, crate::Error> {
+        let mut sources: Vec<(String, Vec<usize>)> = Vec::new();
+        for (i, relay) in self.relays.iter().enumerate() {
+            let url = crate::signed_config_url(relay.url(), rule)?;
+            match sources.iter_mut().find(|(u, _)| *u == url) {
+                Some((_, relays)) => relays.push(i),
+                None => sources.push((url, vec![i])),
+            }
+        }
+        Ok(self
+            .order_key_sources(sources, crate::relays::source_draw())
+            .into_iter()
+            .map(|(url, relays)| SignedConfigSource {
+                url,
+                relay_urls: relays
+                    .iter()
+                    .map(|&i| self.relays[i].url().to_owned())
+                    .collect(),
+            })
+            .collect())
+    }
+
+    /// Whether the envelope source `source` may be fetched now: every relay it goes through is
+    /// one of this configuration's and not excluded, read from one snapshot of the policy.
+    /// Unstable.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    pub fn source_permitted(&self, source: &SignedConfigSource) -> bool {
+        let snapshot = self.weighted_relays();
+        !source.relay_urls.is_empty()
+            && source.relay_urls.iter().all(|url| {
+                parse_relay_url(url).is_ok_and(|target| {
+                    snapshot
+                        .iter()
+                        .any(|r| r.target.same_relay(&target) && !r.excluded())
+                })
+            })
+    }
+
+    /// `sources` (each with the relays it goes through; none: a direct URL) in the order to
+    /// try them, from one snapshot of the relay policy: those through an excluded relay left
+    /// out; the first drawn (`draw`) among the sources whose relays are above 0; those of
+    /// weight 0 last while a block or object sets shares; list order otherwise.
+    #[cfg_attr(
+        not(any(feature = "client", feature = "unstable-relay-weights-v2")),
+        allow(dead_code)
+    )]
+    pub(crate) fn order_key_sources<T>(
+        &self,
+        mut sources: Vec<(T, Vec<usize>)>,
+        draw: u64,
+    ) -> Vec<(T, Vec<usize>)> {
+        let now = crate::weights::unix_now();
+        let snapshot = self.weighted_relays_at(now);
+        let shares_set = matches!(self.relay_weights_at(now), RelayWeightsStatus::Block(_));
+        let excluded = |i: &usize| snapshot.get(*i).is_none_or(|r| r.excluded());
+        sources.retain(|(_, relays)| !relays.iter().any(excluded));
+        let zero = |relays: &[usize]| {
+            !relays.is_empty() && relays.iter().all(|&i| snapshot[i].weight() == 0)
+        };
+        if shares_set {
+            // Stable: list order among the sources above 0, and among those of 0.
+            sources.sort_by_key(|(_, relays)| zero(relays));
+        }
+        // The first source drawn among those above 0 (rotated to the front, the rest in order),
+        // so that no one relay serves every first fetch.
+        let above = sources
+            .iter()
+            .take_while(|(_, relays)| !(shares_set && zero(relays)))
+            .count();
+        if above > 1 {
+            let first = (draw % above as u64) as usize;
+            sources[..above].rotate_left(first);
+        }
+        sources
+    }
+
+    /// Where the block or object of this configuration is held: by the Ed25519 weights key and
+    /// the relay list (version 1), or, with a post-quantum key, by the key pair, its generation
+    /// and the version 2 relay list fingerprint. `None` without a weights key.
+    pub(crate) fn relay_weights_held_key(&self) -> Option<crate::weights::HeldKey> {
+        let ed = self.relay_weights_key.as_ref()?;
+        #[cfg(feature = "unstable-relay-weights-v2")]
+        if let Some(pq) = self.relay_weights_pq.as_deref() {
+            use sha2::Digest as _;
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(ed.as_bytes());
+            hasher.update(pq.key_id_bytes());
+            hasher.update(pq.generation().to_be_bytes());
+            return Some(crate::weights::HeldKey::V2(
+                hasher.finalize().into(),
+                self.relay_set_v2,
+            ));
+        }
+        Some(crate::weights::HeldKey::V1(ed.to_bytes(), self.relay_set))
     }
 
     /// This configuration with the post-quantum floor `floor`: the lowest suite level a key
@@ -347,12 +700,16 @@ impl OhttpConfig {
     }
 
     fn held_block(&self, now: u64) -> Option<crate::RelayWeights> {
-        let key = self.relay_weights_key.as_ref()?;
-        WeightsStore::global().active(key, &self.relay_set, now)
+        #[cfg(feature = "unstable-relay-weights-v2")]
+        if self.relay_weights_pq.is_some() {
+            let at = self.relay_weights_held_key()?;
+            return crate::weights_v2_state::V2Store::global().in_force(&at, now);
+        }
+        WeightsStore::global().active_at(self.relay_weights_held_key()?, now)
     }
 
-    /// The relays with the shares in force at `now`: those of the block held, else the
-    /// configuration's own.
+    /// The relays with the shares and exclusions in force at `now`: those of the block or
+    /// object in force (valid now), else the configuration's own, every relay included.
     pub(crate) fn weighted_relays_at(&self, now: u64) -> Cow<'_, [Relay]> {
         match self.held_block(now) {
             Some(block) => Cow::Owned(reweighted(&self.relays, &block)),
@@ -362,7 +719,11 @@ impl OhttpConfig {
 
     /// [`weighted_relays_at`](Self::weighted_relays_at) now.
     pub(crate) fn weighted_relays(&self) -> Cow<'_, [Relay]> {
-        if self.relay_weights_key.is_none() {
+        #[cfg(feature = "unstable-relay-weights-v2")]
+        let keyed = self.relay_weights_key.is_some() || self.relay_weights_pq.is_some();
+        #[cfg(not(feature = "unstable-relay-weights-v2"))]
+        let keyed = self.relay_weights_key.is_some();
+        if !keyed {
             return Cow::Borrowed(&self.relays);
         }
         self.weighted_relays_at(crate::weights::unix_now())
@@ -378,8 +739,10 @@ impl OhttpConfig {
     /// trailing `/` (see [`OhttpConfigParams::relay_url`]).
     ///
     /// With a relay list, the first relay listed: the one the signed key configuration is
-    /// fetched through ([`crate::signed_config_url`]). Always the same value, so it can key
-    /// caches; the relay a request is posted to is [`choose_relay`](Self::choose_relay)'s.
+    /// fetched through first ([`crate::signed_config_url`]). Always the same value, so it can key
+    /// caches; the relay a request is posted to is [`choose_relay`](Self::choose_relay)'s. It
+    /// may be an excluded relay (relay weights version 2): an integration that fetches the
+    /// envelope itself takes the URLs from `signed_config_sources` then, never from this.
     pub fn relay_url(&self) -> &str {
         self.relays[0].url()
     }
@@ -399,8 +762,16 @@ impl OhttpConfig {
     /// a newer probe, and a refusal cannot end the probe (it lasts its
     /// [`crate::RELAY_PROBE_WINDOW`]). Prefer [`choose_relay_where`](Self::choose_relay_where)
     /// (`|_| true` with no criterion) and report with its [`RelayProbe`].
+    ///
+    /// Never an excluded relay (relay weights version 2: a valid object always leaves a relay
+    /// above 0).
     pub fn choose_relay(&self) -> &str {
-        self.relays[RelaySelector::global().choose(&self.weighted_relays())].url()
+        let relays = self.weighted_relays();
+        let i = RelaySelector::global()
+            .choose(&relays)
+            .or_else(|| relays.iter().position(|r| !r.excluded()))
+            .unwrap_or(0);
+        self.relays[i].url()
     }
 
     /// [`choose_relay`](Self::choose_relay), passing over a relay for which `eligible` is false
@@ -408,13 +779,14 @@ impl OhttpConfig {
     /// transport, that the selector does not see). Such a relay is never let through as the
     /// probe after its hold, so a choice the caller then cannot use spends no probe, and never
     /// returned. `eligible` is asked once per relay, before the choice. `None` when no eligible
-    /// relay can take the request (none is eligible, or every eligible one has its probe out):
-    /// fail the request locally, nothing sent. An eligible relay paused by `Retry-After` may
-    /// still be returned, as by [`choose_relay`](Self::choose_relay): check the pause before
-    /// sending. A relay passed over fails nothing, so it takes no part in its list's outage; a
-    /// hold it had from an outage of the whole list is still cleared by a success of another.
-    /// A network of one relay gets it whenever it is eligible (with no other relay to take its
-    /// share it is never held out), with [`RelayProbe::NONE`].
+    /// relay can take the request (none is eligible, or every eligible one is paused by a
+    /// `Retry-After`, has its probe out or is excluded by the relay weights in force): fail the
+    /// request locally, nothing sent. A pause is final here, a hold is advice (a held relay is
+    /// still returned when no other is free). A relay passed over fails nothing, so it takes no
+    /// part in its list's outage; a hold it had from an outage of the whole list is still
+    /// cleared by a success of another. A network of one relay gets it whenever it is eligible
+    /// and not paused (with no other relay to take its share it is never held out), with
+    /// [`RelayProbe::NONE`].
     ///
     /// With the relay, the [`RelayProbe`] the choice let through, if it made the request the
     /// relay's probe after a hold: keep it with the request and pass it back with its report
@@ -567,6 +939,15 @@ impl OhttpNetworks {
                 (crate::Network::Mainnet, main, test),
                 (crate::Network::Testnet, test, main),
             ] {
+                #[cfg(feature = "unstable-relay-weights-v2")]
+                let crossed = |config: &OhttpConfig, other: &OhttpConfig| {
+                    crossed(config, other)
+                        || config.relay_weights_pq_key().is_some_and(|pq| {
+                            other
+                                .relay_weights_pq_key()
+                                .is_some_and(|o| o.key_id_bytes() == pq.key_id_bytes())
+                        })
+                };
                 if crossed(config, other) {
                     return Err(ConfigError::RelayWeightsKeyShared { network });
                 }
@@ -609,7 +990,10 @@ impl OhttpNetworks {
     /// ([`OhttpConfig::choose_relay`] says why).
     pub fn choose_relay_for(&self, gateway_host: &str) -> Option<&str> {
         let network = self.network_of_host(gateway_host)?;
-        self.get(network).map(OhttpConfig::choose_relay)
+        let config = self.get(network)?;
+        RelaySelector::global()
+            .choose(&config.weighted_relays())
+            .map(|i| config.relays[i].url())
     }
 
     /// [`choose_relay_for`](Self::choose_relay_for) with the caller's criterion
@@ -690,6 +1074,18 @@ fn embedded_ipv4(ip: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
 
 /// The rule broken by a relay URL on a gateway host.
 const RELAY_ON_GATEWAY_HOST: &str = "must not be on a gateway host";
+
+/// A signed envelope source for an integration that fetches the envelope itself
+/// ([`OhttpConfig::signed_config_sources`]): its URL and the relays it goes through. Unstable.
+#[cfg(feature = "unstable-relay-weights-v2")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedConfigSource {
+    /// The envelope URL to fetch.
+    pub url: String,
+    /// The canonical URLs of the relays the fetch goes through (more than one when relays share
+    /// the envelope URL); check them with [`OhttpConfig::source_permitted`].
+    pub relay_urls: Vec<String>,
+}
 
 /// A checked relay URL, canonical.
 #[derive(Clone, Debug, PartialEq, Eq)]

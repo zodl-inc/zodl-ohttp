@@ -155,8 +155,13 @@ pub struct Client {
     /// the other relays of a list, in list order (any of them is as good: the envelope is
     /// signed).
     other_key_urls: Vec<String>,
-    /// The position in the relay list of the relay each of `other_key_urls` goes through.
-    other_key_relays: Vec<usize>,
+    /// The positions in the relay list of the relays each key source goes through: `keys`'
+    /// URL first, then each of `other_key_urls`; empty for a source that goes through no relay
+    /// of a list (a direct URL), which relay exclusions do not concern.
+    key_source_relays: Vec<Vec<usize>>,
+    /// The network's configuration (`Client::for_network`): its relay policy (relay weights,
+    /// exclusions) is checked again before every attempt.
+    policy: Option<Box<crate::OhttpConfig>>,
     /// The network's configuration when it has a relay weights key: the envelopes fetched are
     /// checked for its block (also with a single relay, for the diagnostics).
     weights_config: Option<Box<crate::OhttpConfig>>,
@@ -182,6 +187,12 @@ pub const DEFAULT_LIST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most the first envelope source gets of the timeout when there are others: a source that
 /// does not answer leaves time for the next.
 const FIRST_KEY_SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How many more envelope sources a key fetch asks for the relay weights object alone.
+#[cfg(feature = "unstable-relay-weights-v2")]
+const MAX_WEIGHTS_ONLY_SOURCES: usize = 2;
+/// The most time each of them gets.
+#[cfg(feature = "unstable-relay-weights-v2")]
+const WEIGHTS_ONLY_SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The least the first envelope source gets, when the timeout allows it.
 const MIN_FIRST_KEY_SOURCE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -193,10 +204,11 @@ enum Relays {
 }
 
 impl Relays {
-    /// The index of the relay the next request goes to, and the probe the choice let through.
-    fn choose(&self) -> (usize, RelayProbe) {
+    /// The index of the relay the next request goes to, and the probe the choice let through;
+    /// `None` when no relay may be used.
+    fn choose(&self) -> Option<(usize, RelayProbe)> {
         match self {
-            Relays::Fixed(_) => (0, RelayProbe::NONE),
+            Relays::Fixed(_) => Some((0, RelayProbe::NONE)),
             Relays::Configured(config) => {
                 RelaySelector::global().choose_probe(&config.weighted_relays())
             }
@@ -213,16 +225,24 @@ impl Relays {
 
     /// Whether the relays are a configured list with a relay weights key.
     fn has_weights_key(&self) -> bool {
-        matches!(self, Relays::Configured(config) if config.relay_weights_key().is_some())
+        #[cfg(feature = "unstable-relay-weights-v2")]
+        let keyed = |c: &crate::OhttpConfig| {
+            c.relay_weights_key().is_some() || c.relay_weights_pq_key().is_some()
+        };
+        #[cfg(not(feature = "unstable-relay-weights-v2"))]
+        let keyed = |c: &crate::OhttpConfig| c.relay_weights_key().is_some();
+        matches!(self, Relays::Configured(config) if keyed(config))
     }
 
-    /// Whether every relay is paused by a `Retry-After`.
+    /// Whether every relay is paused by a `Retry-After` (every relay not excluded by the relay
+    /// weights in force: an excluded one takes no request either way).
     fn all_paused(&self) -> bool {
         match self {
             Relays::Fixed(url) => RelayBackoff::global().remaining(url).is_some(),
             Relays::Configured(config) => config
-                .relays()
+                .weighted_relays()
                 .iter()
+                .filter(|relay| !relay.excluded())
                 .all(|relay| RelayBackoff::global().remaining(relay.url()).is_some()),
         }
     }
@@ -413,17 +433,28 @@ impl Client {
             },
             builder,
         )?;
-        if config.relays().len() > 1 {
-            for (i, relay) in config.relays().iter().enumerate().skip(1) {
-                let other = signed_config_url(relay.url(), url_rule)?;
-                if !client.other_key_urls.contains(&other) && other != client.keys.url() {
-                    client.other_key_urls.push(other);
-                    client.other_key_relays.push(i);
-                }
+        // Which relays each source goes through: every relay whose envelope URL it is.
+        client.key_source_relays = vec![vec![0]];
+        for (i, relay) in config.relays().iter().enumerate().skip(1) {
+            let other = signed_config_url(relay.url(), url_rule)?;
+            if other == client.keys.url() {
+                client.key_source_relays[0].push(i);
+            } else if let Some(at) = client.other_key_urls.iter().position(|u| *u == other) {
+                client.key_source_relays[at + 1].push(i);
+            } else {
+                client.other_key_urls.push(other);
+                client.key_source_relays.push(vec![i]);
             }
+        }
+        if config.relays().len() > 1 {
             client.relays = Relays::Configured(Box::new(config.clone()));
         }
-        if config.relay_weights_key().is_some() {
+        client.policy = Some(Box::new(config.clone()));
+        #[cfg(feature = "unstable-relay-weights-v2")]
+        let keyed = config.relay_weights_key().is_some() || config.relay_weights_pq_key().is_some();
+        #[cfg(not(feature = "unstable-relay-weights-v2"))]
+        let keyed = config.relay_weights_key().is_some();
+        if keyed {
             client.weights_config = Some(Box::new(config.clone()));
         }
         client.pq_floor = config.pq_floor();
@@ -629,7 +660,8 @@ impl Client {
             relays: Relays::Fixed(relay_url),
             keys,
             other_key_urls: Vec::new(),
-            other_key_relays: Vec::new(),
+            key_source_relays: vec![Vec::new()],
+            policy: None,
             weights_config: None,
             pq_floor: PqFloor::None,
             http,
@@ -787,9 +819,25 @@ impl Client {
         if self.relays.has_weights_key() && !self.relays.all_paused() {
             self.key_config(remaining()).await?;
         }
-        let (mut index, mut probe) = self.relays.choose();
+        let Some((mut index, mut probe)) = self.relays.choose().filter(|&(i, _)| self.permitted(i))
+        else {
+            return Err(no_relay());
+        };
         loop {
             let relay_url = self.relays.url(index);
+            // The relay policy as it is now (an object may have been taken since the choice,
+            // during a key fetch for instance): an excluded relay gets nothing; the request
+            // moves once, as for a pause, or fails.
+            if !self.permitted(index) {
+                match (!moved).then(|| self.relays.alternative(index)).flatten() {
+                    Some(other) if self.permitted(other.0) => {
+                        moved = true;
+                        (index, probe) = other;
+                        continue;
+                    }
+                    _ => return Err(no_relay()),
+                }
+            }
             if let Some(wait) = RelayBackoff::global().remaining(relay_url) {
                 // Nothing was sent: another relay may take it.
                 // At most one move, decided before choosing (a choice may claim a probe).
@@ -814,9 +862,9 @@ impl Client {
             if check_size(sealed.len(), Some(GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES)).is_err() {
                 return Err(Error::Refused { status: 413 });
             }
-            // Checked again here: another request may have been answered 429 while this one
-            // fetched the key configuration.
-            if RelayBackoff::global().remaining(relay_url).is_some() {
+            // Checked again here: another request may have been answered 429, or an exclusion
+            // taken, while this one fetched the key configuration.
+            if RelayBackoff::global().remaining(relay_url).is_some() || !self.permitted(index) {
                 continue;
             }
             let mut post = self.http.post(relay_url);
@@ -842,7 +890,11 @@ impl Client {
                         RelaySelector::global().note_failure_of_probe(relay_url, sent_at, probe);
                     }
                     if unsent && !moved {
-                        if let Some(other) = self.relays.alternative(index) {
+                        if let Some(other) = self
+                            .relays
+                            .alternative(index)
+                            .filter(|&(i, _)| self.permitted(i))
+                        {
                             moved = true;
                             (index, probe) = other;
                             continue;
@@ -944,63 +996,154 @@ impl Client {
             .install(generation, fetched, unix_now()))
     }
 
-    /// The key configuration from `keys`' URL, or, when that cannot be had (no answer, an
-    /// error status, or a document that does not check out), from each of `other_key_urls` in
-    /// turn, all within `timeout`. The error is the first URL's.
+    /// The key configuration from the first envelope source that gives one (sources in the
+    /// order of [`key_sources`](Self::key_sources), all within `timeout`). The error is the
+    /// first source's. A source that goes through an excluded relay is never tried (checked
+    /// again right before each attempt). With a post-quantum relay weights key, when the source
+    /// that gave the keys carried no valid version 2 object and the newest one is missing or in
+    /// the last quarter of its validity, up to two more sources (never excluded, never of weight
+    /// 0) are asked for the object alone, within what is left of `timeout`.
     async fn fetch(&self, timeout: Duration) -> Result<Fetched, Error> {
         let deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(Instant::now);
-        if self.other_key_urls.is_empty() {
-            return self.fetch_from(self.keys.url(), timeout).await;
-        }
         let sources = self.key_sources();
+        if sources.is_empty() {
+            return Err(no_relay());
+        }
+        if sources.len() == 1 {
+            let (url, relays) = &sources[0];
+            if !self.source_permitted(relays) {
+                return Err(no_relay());
+            }
+            return self
+                .fetch_from(url, timeout)
+                .await
+                .map(|(fetched, _)| fetched);
+        }
         // The first source gets half the time (at least 3 s, at most 10 s), each other one an
         // equal part of what is left, so that one that does not answer leaves time for the next.
         let first_budget = (timeout / 2)
             .max(timeout.min(MIN_FIRST_KEY_SOURCE_TIMEOUT))
             .min(FIRST_KEY_SOURCE_TIMEOUT);
-        let first = self.fetch_from(sources[0], first_budget).await;
-        if first.is_ok() {
-            return first;
-        }
-        let others = &sources[1..];
-        for (i, url) in others.iter().enumerate() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
+        let mut first_error: Option<Error> = None;
+        for (i, (url, relays)) in sources.iter().enumerate() {
+            let budget = if i == 0 {
+                first_budget
+            } else {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                left / (sources.len() - i) as u32
+            };
+            // The policy as it is now: an object taken since the list was made counts.
+            if !self.source_permitted(relays) {
+                continue;
             }
-            let sources_left = (others.len() - i) as u32;
-            if let Ok(fetched) = self.fetch_from(url, left / sources_left).await {
-                return Ok(fetched);
+            match self.fetch_from(url, budget).await {
+                Ok((fetched, supplied)) => {
+                    if !supplied {
+                        self.look_for_weights(&sources[i + 1..], deadline).await;
+                    }
+                    return Ok(fetched);
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
             }
         }
-        first
+        Err(first_error.unwrap_or_else(no_relay))
     }
 
-    /// The envelope URLs in the order they are tried: the first relay's, then the others' in
-    /// list order; while a relay weights block is held, those of the relays it gives weight 0
-    /// go last (a relay can withhold the block, which its envelope signature does not cover).
-    fn key_sources(&self) -> Vec<&str> {
-        let mut sources: Vec<(&str, usize)> = std::iter::once((self.keys.url(), 0))
-            .chain(
-                self.other_key_urls
-                    .iter()
-                    .map(String::as_str)
-                    .zip(self.other_key_relays.iter().copied()),
-            )
+    /// Asks up to two of `sources` for the version 2 relay weights object alone, when it is due
+    /// (missing, or in the last quarter of its validity): never a source through an excluded
+    /// relay or a relay of weight 0, each within at most 2 s of what is left before `deadline`.
+    #[cfg_attr(not(feature = "unstable-relay-weights-v2"), allow(unused_variables))]
+    async fn look_for_weights(&self, sources: &[(&str, Vec<usize>)], deadline: Instant) {
+        #[cfg(feature = "unstable-relay-weights-v2")]
+        {
+            let Some(config) = &self.weights_config else {
+                return;
+            };
+            if config.relay_weights_pq_key().is_none() || !config.relay_weights_v2_due(unix_now()) {
+                return;
+            }
+            let mut asked = 0;
+            for (url, relays) in sources {
+                if asked == MAX_WEIGHTS_ONLY_SOURCES {
+                    break;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let snapshot = config.weighted_relays();
+                let usable = !relays.is_empty()
+                    && relays.iter().all(|&i| {
+                        snapshot
+                            .get(i)
+                            .is_some_and(|r| !r.excluded() && r.weight() > 0)
+                    });
+                if !usable {
+                    continue;
+                }
+                asked += 1;
+                let budget = (left / 2).min(WEIGHTS_ONLY_SOURCE_TIMEOUT);
+                if let Ok((_, true)) = self.fetch_from(url, budget).await {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The envelope URLs in the order they are tried, each with the relays it goes through
+    /// (none for a direct URL), from one snapshot of the relay policy
+    /// (`OhttpConfig::order_key_sources`): those through an excluded relay left out, the first
+    /// drawn among the relays above 0, those of weight 0 last while a block or object sets
+    /// shares (a relay can withhold the block, which its envelope signature does not cover).
+    fn key_sources(&self) -> Vec<(&str, Vec<usize>)> {
+        debug_assert_eq!(self.key_source_relays.len(), self.other_key_urls.len() + 1);
+        let sources: Vec<(&str, Vec<usize>)> = std::iter::once(self.keys.url())
+            .chain(self.other_key_urls.iter().map(String::as_str))
+            .zip(self.key_source_relays.iter().cloned())
             .collect();
-        if let Relays::Configured(config) = &self.relays {
-            if let crate::RelayWeightsStatus::Block(block) = config.relay_weights() {
-                let weights = block.weights();
-                // Stable: list order among the relays of weight above 0, and among those of 0.
-                sources.sort_by_key(|&(_, i)| weights.get(i).is_some_and(|&w| w == 0));
-            }
+        match &self.policy {
+            Some(config) => config.order_key_sources(sources, crate::relays::source_draw()),
+            None => sources,
         }
-        sources.into_iter().map(|(url, _)| url).collect()
     }
 
-    async fn fetch_from(&self, url: &str, timeout: Duration) -> Result<Fetched, Error> {
+    /// Whether the relay at `index` may take a request now (the policy of the network's
+    /// configuration, read again).
+    fn permitted(&self, index: usize) -> bool {
+        match &self.policy {
+            Some(config) => config
+                .weighted_relays()
+                .get(index)
+                .is_some_and(|r| !r.excluded()),
+            None => true,
+        }
+    }
+
+    /// Whether a key source through `relays` may be fetched now (one snapshot of the policy for
+    /// all of them).
+    fn source_permitted(&self, relays: &[usize]) -> bool {
+        match &self.policy {
+            Some(config) => {
+                let snapshot = config.weighted_relays();
+                relays
+                    .iter()
+                    .all(|&i| snapshot.get(i).is_some_and(|r| !r.excluded()))
+            }
+            None => true,
+        }
+    }
+
+    /// The configuration from `url`, and whether the envelope supplied the relay weights: with
+    /// a post-quantum relay weights key, a version 2 object that was taken (or is the one held);
+    /// without one, always.
+    async fn fetch_from(&self, url: &str, timeout: Duration) -> Result<(Fetched, bool), Error> {
         let headers = match &self.keys {
             #[cfg(feature = "insecure-plain-key-config")]
             KeyConfigSource::Plain { .. } => OuterHeaders::LIBRARY.key_fetch_plain(None),
@@ -1033,10 +1176,13 @@ impl Client {
         let body = read_limited(resp, guard).await?;
         match &self.keys {
             #[cfg(feature = "insecure-plain-key-config")]
-            KeyConfigSource::Plain { .. } => Ok(Fetched {
-                config: SuiteKeyConfig::select(&body, self.pq_floor)?,
-                not_after: Some(unix_now().saturating_add(max_age)),
-            }),
+            KeyConfigSource::Plain { .. } => Ok((
+                Fetched {
+                    config: SuiteKeyConfig::select(&body, self.pq_floor)?,
+                    not_after: Some(unix_now().saturating_add(max_age)),
+                },
+                true,
+            )),
             KeyConfigSource::Signed {
                 network, signer, ..
             } => {
@@ -1044,23 +1190,59 @@ impl Client {
                 let keys = open_signed_config(&body, network.as_str(), signer, now)?;
                 // The relay weights block the envelope may carry, when the network has a relay
                 // weights key (ignored when it does not check out; the keys stand either way).
+                #[cfg_attr(not(feature = "unstable-relay-weights-v2"), allow(unused_mut))]
+                let mut supplied = true;
                 if let Some(config) = &self.weights_config {
-                    let _ = crate::weights::take_from_envelope(
-                        config,
-                        &body,
-                        *network,
-                        now,
-                        crate::SignatureCheck::Strict,
-                    );
+                    #[cfg(feature = "unstable-relay-weights-v2")]
+                    let pq = config.relay_weights_pq_key().is_some();
+                    #[cfg(not(feature = "unstable-relay-weights-v2"))]
+                    let pq = false;
+                    if pq {
+                        // Supplied: an object valid now, taken or already the newest.
+                        #[cfg(feature = "unstable-relay-weights-v2")]
+                        {
+                            supplied = crate::weights_v2::take_from_envelope_v2(
+                                config, &body, *network, now,
+                            )
+                            .is_ok();
+                        }
+                    } else {
+                        let _ = crate::weights::take_from_envelope(
+                            config,
+                            &body,
+                            *network,
+                            now,
+                            crate::SignatureCheck::Strict,
+                        );
+                    }
                 }
-                Ok(Fetched {
-                    config: SuiteKeyConfig::select(&keys.document, self.pq_floor)?,
-                    not_after: Some(keys.not_after),
-                })
+                Ok((
+                    Fetched {
+                        config: SuiteKeyConfig::select(&keys.document, self.pq_floor)?,
+                        not_after: Some(keys.not_after),
+                    },
+                    supplied,
+                ))
             }
+            // Policy version 1 of the version 2 envelope carries no relay weights object.
             #[cfg(feature = "unstable-anti-rollback")]
-            KeyConfigSource::SignedV2(source) => self.fetched_v2(&source.verifier, &body),
+            KeyConfigSource::SignedV2(source) => self
+                .fetched_v2(&source.verifier, &body)
+                .map(|fetched| (fetched, true)),
         }
+    }
+}
+
+/// The error of a request no relay may take (relay weights version 2: every relay excluded,
+/// or the state not loaded or unreadable).
+fn no_relay() -> Error {
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    {
+        Error::NoRelay
+    }
+    #[cfg(not(feature = "unstable-relay-weights-v2"))]
+    {
+        Error::KeyConfig("no relay may be used".into())
     }
 }
 
@@ -1281,7 +1463,7 @@ mod tests {
                 SignedConfigUrlRule::RelayHostRoot,
             ] {
                 let client = Client::for_network(&networks, network, rule).unwrap();
-                assert_eq!(client.relays.url(client.relays.choose().0), relay);
+                assert_eq!(client.relays.url(client.relays.choose().unwrap().0), relay);
                 // Irrefutable without the feature `insecure-plain-key-config`.
                 #[allow(irrefutable_let_patterns)]
                 let KeyConfigSource::Signed {
@@ -1830,7 +2012,10 @@ mod tests {
         };
         assert_eq!(tls::count(&accepted), 2, "one fetch, one post");
         // The unreachable relay is held out: the next request goes to the other at once.
-        assert_eq!(client.relays.url(client.relays.choose().0), reachable);
+        assert_eq!(
+            client.relays.url(client.relays.choose().unwrap().0),
+            reachable
+        );
     }
 
     /// Two relays on one local server, told apart by path: `/a` (share 0, listed first, so the
@@ -1925,7 +2110,7 @@ mod tests {
             .send(&request, Duration::from_secs(10))
             .await
             .is_err());
-        assert_eq!(client.relays.url(client.relays.choose().0), a);
+        assert_eq!(client.relays.url(client.relays.choose().unwrap().0), a);
         RelaySelector::global().note_success(&b);
     }
 
@@ -2056,7 +2241,7 @@ mod tests {
             "sent again through the other relay: {seen:?}"
         );
         // The relay that broke off is held out.
-        assert_ne!(client.relays.url(client.relays.choose().0), b);
+        assert_ne!(client.relays.url(client.relays.choose().unwrap().0), b);
         RelaySelector::global().note_success(&b);
     }
 
@@ -2085,9 +2270,532 @@ mod tests {
             assert_eq!(seen.get("/b"), Some(&1));
         }
         // `/b` is held out: the next request goes to `/a` though its share is 0.
-        assert_eq!(client.relays.url(client.relays.choose().0), a);
+        assert_eq!(client.relays.url(client.relays.choose().unwrap().0), a);
         RelaySelector::global().note_success(&b);
-        assert_eq!(client.relays.url(client.relays.choose().0), b);
+        assert_eq!(client.relays.url(client.relays.choose().unwrap().0), b);
+    }
+
+    /// The relay weights keys of the exclusion tests (the envelope's signer is seed 5).
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    const ED: u8 = 81;
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    const ML: u8 = 91;
+
+    /// What an exclusion test gets: the client, the base URL, the requests seen by path, and the
+    /// network's configuration (the one the client checks), to take objects into.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    type Excluding = (
+        Client,
+        String,
+        std::sync::Arc<Mutex<std::collections::HashMap<String, usize>>>,
+        crate::OhttpConfig,
+    );
+
+    /// A client of the relay list `spec` (as [`relays_on`]) whose configuration has both relay
+    /// weights keys and, when `load`, its state loaded from a fresh memory storage. Each test's
+    /// list names its own port, so its state is its own.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    async fn relays_v2(
+        spec: &str,
+        load: bool,
+        answer: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Excluding {
+        let (_, signer) = signed_envelope();
+        let seen = std::sync::Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let counter = seen.clone();
+        let (port, _) = tls::serve(
+            true,
+            std::sync::Arc::new(move |path: &str| {
+                *counter.lock().unwrap().entry(path.to_string()).or_insert(0) += 1;
+                answer(path)
+            }),
+        )
+        .await;
+        let base = format!("https://localhost:{port}");
+        let config = crate::OhttpConfig::new(crate::OhttpConfigParams {
+            gateway_host: "ohttp-gateway-testnet.example",
+            relay_url: &spec.replace("{base}", &base),
+            keys_dns_name: "testnet.ohttp-keys.example",
+            signing_pubkey: &hex::encode(signer.as_bytes()),
+        })
+        .unwrap()
+        .with_relay_weights_key(&crate::config::tests::key_hex(ED))
+        .unwrap()
+        .with_relay_weights_pq_key(1, &crate::weights_v2::tests::ml_pub_hex(ML))
+        .unwrap();
+        if load {
+            config
+                .load_relay_weights_v2(
+                    Network::Testnet,
+                    std::sync::Arc::new(crate::VolatileRelayWeightsStorage::new()),
+                )
+                .unwrap();
+        }
+        let networks = OhttpNetworks::new(None, Some(config.clone())).unwrap();
+        let client = Client::for_network_with(
+            &networks,
+            Network::Testnet,
+            SignedConfigUrlRule::ReplaceRelaySuffix,
+            tls::builder(),
+            DEFAULT_LIST_CONNECT_TIMEOUT,
+        )
+        .unwrap();
+        (client, base, seen, config)
+    }
+
+    /// A signed object for `config`, signed `seq_offset` seconds after now.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    fn object(
+        config: &crate::OhttpConfig,
+        seq_offset: u64,
+        weights: &[u8],
+        exclude: &[u8],
+    ) -> Vec<u8> {
+        crate::weights_v2::tests::Object::new(config, unix_now() + seq_offset, weights, exclude)
+            .signed(ED, ML)
+    }
+
+    /// Takes the object of [`object`] through the public path.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    fn install(config: &crate::OhttpConfig, seq_offset: u64, weights: &[u8], exclude: &[u8]) {
+        config
+            .take_relay_weights_v2(
+                Network::Testnet,
+                &object(config, seq_offset, weights, exclude),
+            )
+            .unwrap();
+    }
+
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    fn never_reached(seen: &std::collections::HashMap<String, usize>, prefix: &str) {
+        assert!(
+            seen.keys().all(|path| !path.starts_with(prefix)),
+            "the excluded relay {prefix} got a request: {seen:?}"
+        );
+    }
+
+    /// A request that cannot reach the relay drawn moves to the relay of weight 0 (a soft
+    /// drain), never to the excluded one; no envelope goes through it either.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn a_request_hands_over_to_a_relay_of_weight_zero_never_to_an_excluded_one() {
+        let (_reserved, port) = refusing_port();
+        let spec = format!("{{base}}/a,https://127.0.0.1:{port}/relay,{{base}}/c");
+        let (client, base, seen, config) = relays_v2(&spec, true, |path| {
+            Some(match path {
+                "/a/ohttp-configs/signed" | "/c/ohttp-configs/signed" => envelope_answer(),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        install(&config, 0, &[0, 100, 0], &[0, 0, 1]);
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        let Err(Error::Refused { status: 413 }) =
+            client.send(&request, Duration::from_secs(10)).await
+        else {
+            panic!("the request did not reach the relay of weight 0");
+        };
+        assert_eq!(
+            client.relays.url(client.relays.choose().unwrap().0),
+            format!("{base}/a")
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.get("/a"), Some(&1), "{seen:?}");
+        never_reached(&seen, "/c");
+        RelaySelector::global().note_success(&format!("https://127.0.0.1:{port}/relay"));
+    }
+
+    /// With every relay that is not excluded paused, the request fails on the pause: nothing is
+    /// sent, nothing goes to the excluded relay, and the public choice with a criterion gives
+    /// none.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn with_every_other_relay_paused_the_request_fails_rather_than_use_an_excluded_relay() {
+        let (client, base, seen, config) = relays_v2("{base}/a,{base}/b,{base}/c", true, |path| {
+            Some(match path {
+                "/a/ohttp-configs/signed" => envelope_answer(),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        install(&config, 0, &[0, 100, 0], &[0, 0, 1]);
+        for relay in ["a", "b"] {
+            RelayBackoff::global().note(&format!("{base}/{relay}"), Duration::from_secs(30));
+        }
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        let Err(Error::Backoff { wait }) = client.send(&request, Duration::from_secs(10)).await
+        else {
+            panic!("the request did not fail on the pause");
+        };
+        assert!(wait > Duration::from_secs(20));
+        assert!(seen.lock().unwrap().is_empty(), "something was sent");
+        assert!(config.choose_relay_where(|_| true).is_none());
+        for _ in 0..32 {
+            assert_ne!(
+                client.relays.url(client.relays.choose().unwrap().0),
+                format!("{base}/c")
+            );
+        }
+    }
+
+    /// A 429 from the only relay above 0 moves the next request to the soft-drained relay; a
+    /// 429 from that one too leaves no relay, the excluded one untouched.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn after_429s_an_excluded_relay_is_still_never_used() {
+        let (client, _, seen, config) = relays_v2("{base}/a,{base}/b,{base}/c", true, |path| {
+            Some(match path {
+                "/a/ohttp-configs/signed" => envelope_answer(),
+                "/a" | "/b" => {
+                    tls::response("429 Too Many Requests", &[("retry-after", "30")], b"")
+                }
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        install(&config, 0, &[0, 100, 0], &[0, 0, 1]);
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        for _ in 0..2 {
+            let Err(Error::Refused { status: 429 }) =
+                client.send(&request, Duration::from_secs(10)).await
+            else {
+                panic!("the 429 was not returned");
+            };
+        }
+        let Err(Error::Backoff { .. }) = client.send(&request, Duration::from_secs(10)).await
+        else {
+            panic!("the request did not fail on the pauses");
+        };
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            (seen.get("/b"), seen.get("/a")),
+            (Some(&1), Some(&1)),
+            "{seen:?}"
+        );
+        never_reached(&seen, "/c");
+    }
+
+    /// The first relay excluded: its envelope URL is never fetched; the next relay's is.
+    /// Excluded the other way round with the first source failing: the fetch fails.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn the_envelope_is_never_fetched_through_an_excluded_relay() {
+        let (client, _, seen, config) = relays_v2("{base}/a,{base}/b", true, |path| {
+            Some(match path {
+                "/b/ohttp-configs/signed" => envelope_answer(),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        install(&config, 0, &[0, 100], &[1, 0]);
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        let Err(Error::Refused { status: 413 }) =
+            client.send(&request, Duration::from_secs(10)).await
+        else {
+            panic!("the request did not go through the second relay");
+        };
+        let seen_now = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen_now.get("/b/ohttp-configs/signed"),
+            Some(&1),
+            "{seen_now:?}"
+        );
+        assert_eq!(seen_now.get("/b"), Some(&1), "{seen_now:?}");
+        never_reached(&seen_now, "/a");
+
+        let (client, _, seen, config) = relays_v2("{base}/a,{base}/b", true, |path| {
+            Some(match path {
+                "/b/ohttp-configs/signed" => envelope_answer(),
+                _ => tls::response("503 Service Unavailable", &[], b""),
+            })
+        })
+        .await;
+        install(&config, 0, &[100, 0], &[0, 1]);
+        assert!(client
+            .send(&request, Duration::from_secs(10))
+            .await
+            .is_err());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.get("/a/ohttp-configs/signed"), Some(&1), "{seen:?}");
+        never_reached(&seen, "/b");
+    }
+
+    /// An object taken between two requests applies to the next one at once.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn an_object_taken_between_requests_applies_to_the_next() {
+        let (client, _, seen, config) = relays_v2("{base}/a,{base}/b", true, |path| {
+            Some(match path {
+                "/a/ohttp-configs/signed" => envelope_answer(),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        install(&config, 0, &[0, 100], &[0, 0]);
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        assert!(client
+            .send(&request, Duration::from_secs(10))
+            .await
+            .is_err());
+        install(&config, 1, &[100, 0], &[0, 1]);
+        assert!(client
+            .send(&request, Duration::from_secs(10))
+            .await
+            .is_err());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            (seen.get("/b"), seen.get("/a")),
+            (Some(&1), Some(&1)),
+            "{seen:?}"
+        );
+    }
+
+    /// A choice made before an object is taken is checked again before anything is sent: the
+    /// relay chosen, excluded since, is no longer permitted, and the request goes elsewhere.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn a_choice_is_checked_again_before_it_is_sent() {
+        let (client, base, seen, config) = relays_v2("{base}/a,{base}/b", true, |path| {
+            Some(match path {
+                "/a/ohttp-configs/signed" => envelope_answer(),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        install(&config, 0, &[0, 100], &[0, 0]);
+        let (index, _) = client.relays.choose().unwrap();
+        assert_eq!(client.relays.url(index), format!("{base}/b"));
+        assert!(client.permitted(index));
+        let epoch = config.relay_policy_epoch();
+        install(&config, 1, &[100, 0], &[0, 1]);
+        assert_ne!(config.relay_policy_epoch(), epoch);
+        assert!(!client.permitted(index));
+        assert!(!config.relay_permitted(&format!("{base}/b")));
+        assert!(config.relay_permitted(&format!("{base}/a")));
+        assert!(!config.relay_permitted("https://elsewhere.example/relay"));
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        assert!(client
+            .send(&request, Duration::from_secs(10))
+            .await
+            .is_err());
+        let seen = seen.lock().unwrap().clone();
+        never_reached(&seen, "/b");
+    }
+
+    /// An object taken while the envelope is fetched (between two sources): the next source,
+    /// excluded now, is never fetched.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn an_exclusion_taken_during_the_envelope_fetch_skips_the_next_source() {
+        type Pending = std::sync::Arc<Mutex<Option<(crate::OhttpConfig, Vec<u8>)>>>;
+        let pending: Pending = std::sync::Arc::new(Mutex::new(None));
+        let hook = pending.clone();
+        let (client, _, seen, config) = relays_v2("{base}/a,{base}/b", true, move |path| {
+            if path == "/a/ohttp-configs/signed" {
+                if let Some((config, object)) = hook.lock().unwrap().take() {
+                    config
+                        .take_relay_weights_v2(Network::Testnet, &object)
+                        .unwrap();
+                }
+                return Some(tls::response("503 Service Unavailable", &[], b""));
+            }
+            Some(match path {
+                "/b/ohttp-configs/signed" => envelope_answer(),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        install(&config, 0, &[100, 0], &[0, 0]);
+        *pending.lock().unwrap() = Some((config.clone(), object(&config, 1, &[100, 0], &[0, 1])));
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        assert!(client
+            .send(&request, Duration::from_secs(10))
+            .await
+            .is_err());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.get("/a/ohttp-configs/signed"), Some(&1), "{seen:?}");
+        never_reached(&seen, "/b");
+        assert_eq!(config.excluded_relays(), vec![false, true]);
+    }
+
+    /// Without the state loaded, objects still work from memory: no lockout.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn without_the_state_loaded_objects_work_from_memory() {
+        let (client, _, seen, config) = relays_v2("{base}/a,{base}/b", false, |path| {
+            Some(match path {
+                "/a/ohttp-configs/signed" => envelope_answer(),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        install(&config, 0, &[100, 0], &[0, 1]);
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        assert!(client
+            .send(&request, Duration::from_secs(10))
+            .await
+            .is_err());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.get("/a"), Some(&1), "{seen:?}");
+        never_reached(&seen, "/b");
+    }
+
+    /// An envelope carrying an expired object (an old one a relay replays, also one that
+    /// excluded the others) changes nothing: it is no weights source, nothing is excluded.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn a_replayed_expired_object_is_never_taken() {
+        use base64::Engine as _;
+        type Slot = std::sync::Arc<Mutex<Option<Vec<u8>>>>;
+        let carried: Slot = std::sync::Arc::new(Mutex::new(None));
+        let served = carried.clone();
+        let (client, base, seen, config) = relays_v2("{base}/a,{base}/b", true, move |path| {
+            Some(match path {
+                "/a/ohttp-configs/signed" => {
+                    let (envelope, _) = signed_envelope();
+                    let mut text = String::from_utf8(envelope).unwrap();
+                    text.pop();
+                    let object = served.lock().unwrap().clone().unwrap();
+                    text.push_str(&format!(
+                        ",\"relay_weights_v2\":\"{}\"}}",
+                        base64::engine::general_purpose::STANDARD.encode(object)
+                    ));
+                    tls::response(
+                        "200 OK",
+                        &[("content-type", "application/json")],
+                        text.as_bytes(),
+                    )
+                }
+                "/b/ohttp-configs/signed" => envelope_answer(),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        // Signed 40 days ago, valid 7 days: expired; it excluded relay b.
+        let mut old = crate::weights_v2::tests::Object::new(
+            &config,
+            unix_now() - 40 * 86_400,
+            &[100, 0],
+            &[0, 1],
+        );
+        old.not_after = old.not_before + 7 * 86_400;
+        *carried.lock().unwrap() = Some(old.signed(ED, ML));
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        assert!(client
+            .send(&request, Duration::from_secs(10))
+            .await
+            .is_err());
+        assert_eq!(config.excluded_relays(), vec![false, false]);
+        assert!(config.relay_permitted(&format!("{base}/b")));
+        // The keys came from the first source; the object being due, the second was asked.
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.get("/b/ohttp-configs/signed"), Some(&1), "{seen:?}");
+    }
+
+    /// A weights-only look never goes to a relay of weight 0, and happens only when the newest
+    /// object is due (missing or in the last quarter of its validity).
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn the_weights_only_look_skips_relays_of_weight_zero_and_waits_until_due() {
+        let (client, _, seen, config) = relays_v2("{base}/a,{base}/b,{base}/c", true, |path| {
+            Some(match path {
+                "/a/ohttp-configs/signed"
+                | "/b/ohttp-configs/signed"
+                | "/c/ohttp-configs/signed" => envelope_answer(),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        // Valid 360 s, 300 s of it gone: due.
+        let now = unix_now();
+        let mut due =
+            crate::weights_v2::tests::Object::new(&config, now, &[100, 0, 50], &[0, 0, 0]);
+        due.not_before = now - 300;
+        due.not_after = now + 60;
+        config
+            .take_relay_weights_v2(Network::Testnet, &due.signed(ED, ML))
+            .unwrap();
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        assert!(client
+            .send(&request, Duration::from_secs(10))
+            .await
+            .is_err());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.get("/a/ohttp-configs/signed"), Some(&1), "{seen:?}");
+        assert_eq!(seen.get("/c/ohttp-configs/signed"), Some(&1), "{seen:?}");
+        assert_eq!(seen.get("/b/ohttp-configs/signed"), None, "{seen:?}");
+
+        // Not due: only the source that gave the keys.
+        let (client, _, seen, config) = relays_v2("{base}/a,{base}/b", true, |path| {
+            Some(match path {
+                "/a/ohttp-configs/signed" | "/b/ohttp-configs/signed" => envelope_answer(),
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        install(&config, 0, &[50, 50], &[0, 0]);
+        assert!(client
+            .send(&request, Duration::from_secs(10))
+            .await
+            .is_err());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.get("/a/ohttp-configs/signed"), Some(&1), "{seen:?}");
+        assert_eq!(seen.get("/b/ohttp-configs/signed"), None, "{seen:?}");
+    }
+
+    /// An envelope without a version 2 object gives the keys at once; the object being due (none
+    /// held), the next source is asked for it alone, and its object is taken.
+    #[cfg(feature = "unstable-relay-weights-v2")]
+    #[tokio::test]
+    async fn an_envelope_without_the_object_counts_as_failed_for_the_weights() {
+        use base64::Engine as _;
+        type Slot = std::sync::Arc<Mutex<Option<Vec<u8>>>>;
+        let carried: Slot = std::sync::Arc::new(Mutex::new(None));
+        let served = carried.clone();
+        let (client, _, seen, config) = relays_v2("{base}/a,{base}/b", true, move |path| {
+            Some(match path {
+                "/a/ohttp-configs/signed" => envelope_answer(),
+                "/b/ohttp-configs/signed" => {
+                    let (envelope, _) = signed_envelope();
+                    let mut text = String::from_utf8(envelope).unwrap();
+                    text.pop();
+                    let object = served.lock().unwrap().clone().unwrap();
+                    text.push_str(&format!(
+                        ",\"relay_weights_v2\":\"{}\"}}",
+                        base64::engine::general_purpose::STANDARD.encode(object)
+                    ));
+                    tls::response(
+                        "200 OK",
+                        &[("content-type", "application/json")],
+                        text.as_bytes(),
+                    )
+                }
+                _ => refused("413 Payload Too Large"),
+            })
+        })
+        .await;
+        *carried.lock().unwrap() = Some(object(&config, 0, &[100, 0], &[0, 0]));
+        let request = Request::new("GET", "backend.example", "/v1/info");
+        assert!(client
+            .send(&request, Duration::from_secs(10))
+            .await
+            .is_err());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.get("/a/ohttp-configs/signed"), Some(&1), "{seen:?}");
+        assert_eq!(seen.get("/b/ohttp-configs/signed"), Some(&1), "{seen:?}");
+        let crate::RelayWeightsStatus::Block(held) = config.relay_weights() else {
+            panic!("the object of the second source was not taken");
+        };
+        assert_eq!(held.weights(), vec![100, 0]);
+        // The source order: the relay of weight 0 last now.
+        let order: Vec<String> = config
+            .signed_config_sources(SignedConfigUrlRule::ReplaceRelaySuffix)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.url)
+            .collect();
+        assert!(order[0].ends_with("/a/ohttp-configs/signed"), "{order:?}");
+        assert!(order[1].ends_with("/b/ohttp-configs/signed"), "{order:?}");
     }
 
     fn fetched(seed: u8, not_after: u64) -> Fetched {
@@ -2626,12 +3334,15 @@ mod tests {
         })
         .await;
         let before = client.key_sources();
-        assert!(before[0].ends_with("/a/ohttp-configs/signed"), "{before:?}");
+        assert!(
+            before[0].0.ends_with("/a/ohttp-configs/signed"),
+            "{before:?}"
+        );
         let request = Request::new("GET", "backend.example", "/v1/info");
         let _ = client.send(&request, Duration::from_secs(10)).await;
         let after = client.key_sources();
-        assert!(after[0].ends_with("/b/ohttp-configs/signed"), "{after:?}");
-        assert!(after[1].ends_with("/a/ohttp-configs/signed"), "{after:?}");
+        assert!(after[0].0.ends_with("/b/ohttp-configs/signed"), "{after:?}");
+        assert!(after[1].0.ends_with("/a/ohttp-configs/signed"), "{after:?}");
     }
 
     /// A single-relay client of a network with a weights key takes the block too (for the
