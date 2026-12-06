@@ -411,7 +411,7 @@ trace ids are never labels. `network` is `NETWORK`.
 | `ohttp_dynamic_host_pq` | `network, source, host` | A served dynamic host's post-quantum probe result: 1 `pq: true`, 0 `pq: false`, -1 unknown (CONFIG.md, "Post-quantum probe"). At most 256 series per process, given to the first hosts whose probe ends (hosts beyond it only in `ohttp_dynamic_hosts_pq`); a series is removed when its host is no longer served. The live series are bounded; a source that keeps replacing its hosts still makes new series over time in the metrics store, so prefer the aggregate for alerts. |
 | `ohttp_dynamic_hosts_pq` | `network, source, state` | Served dynamic hosts by result: `pq`, `classic`, `unknown`. |
 | `ohttp_dynamic_host_pq_probes_total` | `network, source, result` | Post-quantum probes of dynamic hosts: `pq`, `classic` (both from a handshake with a verified certificate), `unknown` (nothing authenticated learned: the result before it stays), `unsupported` (this build's TLS library has no hybrid group). |
-| `ohttp_dynamic_hosts_pq_unknown_stale` | `network, source` | Served dynamic hosts whose probes have learned nothing for 24 h or more. Alert when above 0. |
+| `ohttp_dynamic_hosts_pq_unknown_stale` | `network, source` | Served dynamic hosts about which nothing has been learned for 24 h or more (probes that learn nothing or cannot run, or an expired value). Updated every minute whether or not a probe ran. Alert when above 0. |
 | `ohttp_redis_connected` | `network` | 1 while both the cache and the security Redis are connected. |
 | `ohttp_cache_redis_connected` | `network` | Cache Redis connection. |
 | `ohttp_security_redis_connected` | `network` | Security Redis PING (0 also when not configured). |

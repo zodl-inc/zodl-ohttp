@@ -726,3 +726,83 @@ async fn real_probes_tell_hybrid_servers_from_the_others() {
     assert_eq!(hosts.pq_of("b.example.org"), Some(false));
     assert_eq!(hosts.pq_of("c.example.org"), Some(false));
 }
+
+#[tokio::test]
+async fn the_metrics_age_while_no_probe_can_run() {
+    let hosts = three_hosts("pq_metrics_age");
+    let answers = answers(&[
+        ("a.example.org", ProbeOutcome::Pq),
+        ("b.example.org", ProbeOutcome::Classic),
+        ("c.example.org", ProbeOutcome::Pq),
+    ]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    hosts.set_prober(fixed_prober(&answers, &calls));
+    hosts.probe_pq_due().await;
+    let series = || crate::health::dynamic_host_pq_series("testnet", "pq_metrics_age");
+    let state = |s: &str| crate::health::dynamic_hosts_pq("testnet", "pq_metrics_age", s);
+    let stale = || crate::health::dynamic_hosts_pq_unknown_stale("testnet", "pq_metrics_age");
+    assert_eq!(
+        series(),
+        vec![
+            ("a.example.org".to_string(), 1),
+            ("b.example.org".to_string(), 0),
+            ("c.example.org".to_string(), 1),
+        ]
+    );
+    // From now on no probe can run (no resolver slot): nothing is ever recorded.
+    for host in ["a.example.org", "b.example.org", "c.example.org"] {
+        set(&answers, host, ProbeOutcome::NotRun);
+    }
+    hosts.age_pq_results(PAST_TTL);
+    hosts.probe_pq_due().await;
+    assert_eq!(stale(), 0);
+    // A day of runs that could not probe: counted for the alert, values still published.
+    hosts.age_pq_results(PQ_UNKNOWN_ALERT_AFTER);
+    hosts.probe_pq_due().await;
+    assert_eq!(stale(), 3);
+    assert_eq!((state("pq"), state("classic"), state("unknown")), (2, 1, 0));
+    assert_eq!(series()[0].1, 1);
+    // Past the 7 days: the gauges follow the clock although no result was ever recorded.
+    hosts.age_pq_results(PQ_RESULT_MAX_AGE);
+    hosts.probe_pq_due().await;
+    assert_eq!((state("pq"), state("classic"), state("unknown")), (0, 0, 3));
+    assert!(series().iter().all(|(_, v)| *v == -1), "{:?}", series());
+    assert_eq!(stale(), 3);
+    assert!(crate::health::dynamic_host_pq_probes("testnet", "pq_metrics_age", "not_run") >= 6);
+    // A run with nothing due refreshes them too.
+    hosts.age_pq_results(Duration::from_secs(1));
+    hosts.probe_pq_due().await;
+    assert_eq!(state("unknown"), 3);
+}
+
+#[tokio::test]
+async fn an_expired_value_alone_counts_toward_the_alert_a_day_after_it_expired() {
+    let hosts = three_hosts("pq_metrics_expiry");
+    hosts.set_prober(prober(|_target: HostTarget| async { ProbeOutcome::Pq }));
+    hosts.probe_pq_due().await;
+    // The prober is gone (nothing due runs: every host is held for its next renewal, which a
+    // budget of 0 never allows).
+    hosts.set_pq_limits(PQ_PROBES_PER_RUN, 0, PQ_MAX_HOST_SERIES);
+    let stale = || crate::health::dynamic_hosts_pq_unknown_stale("testnet", "pq_metrics_expiry");
+    hosts.age_pq_results(PQ_RESULT_MAX_AGE);
+    hosts.probe_pq_due().await;
+    assert_eq!(
+        crate::health::dynamic_hosts_pq("testnet", "pq_metrics_expiry", "unknown"),
+        3
+    );
+    assert_eq!(stale(), 0, "expired just now");
+    hosts.age_pq_results(PQ_UNKNOWN_ALERT_AFTER);
+    hosts.probe_pq_due().await;
+    assert_eq!(stale(), 3);
+    // Probing resumes and learns nothing, or cannot run: the host keeps counting from the
+    // expiry (more than a day ago), not from these probes.
+    hosts.set_pq_limits(PQ_PROBES_PER_RUN, PQ_PROBES_PER_HOUR, PQ_MAX_HOST_SERIES);
+    for outcome in [ProbeOutcome::NotRun, ProbeOutcome::Unknown] {
+        hosts.set_prober(prober(move |_target: HostTarget| async move { outcome }));
+        hosts.age_pq_results(PQ_PROBE_TTL);
+        hosts.probe_pq_due().await;
+        assert_eq!(stale(), 3, "{outcome:?}");
+    }
+    assert!(crate::health::dynamic_host_pq_probes("testnet", "pq_metrics_expiry", "not_run") >= 3);
+    assert!(crate::health::dynamic_host_pq_probes("testnet", "pq_metrics_expiry", "unknown") >= 3);
+}
