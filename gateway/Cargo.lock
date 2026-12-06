@@ -3397,6 +3397,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-openssl"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59df6849caa43bb7567f9a36f863c447d95a11d5903c9cc334ba32576a27eadd"
+dependencies = [
+ "openssl",
+ "openssl-sys",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-retry"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4168,6 +4179,7 @@ dependencies = [
  "ff 0.14.0",
  "fiat-crypto 0.3.0",
  "fips205",
+ "foreign-types",
  "futures-util",
  "generic-array",
  "ghash 0.5.1",
@@ -4196,6 +4208,9 @@ dependencies = [
  "ml-kem",
  "module-lattice",
  "moka",
+ "openssl",
+ "openssl-probe 0.2.1",
+ "openssl-sys",
  "p384",
  "parking_lot",
  "polyval 0.6.2",
@@ -4220,6 +4235,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-openssl",
  "tokio-util",
  "toml",
  "tonic",

@@ -269,8 +269,8 @@ it is not answered.
 
 ```json
 {"version":1,"revision":"5b0c1d9e7a3f2c44","scope":"all","max_age_secs":300,
- "hosts":[{"host":"api.example.org","routes":["GET /*","POST /*"]},
-          {"host":"query.example.org:8443","routes":["GET /root","POST /v1/query"]}]}
+ "hosts":[{"host":"query.example.org:8443","routes":["GET /root","POST /v1/query"],"pq":true},
+          {"host":"api.example.org","routes":["GET /*","POST /*"],"pq":false}]}
 ```
 
 - `host`: exactly what the wallet puts in `:authority` to reach that host through the gateway:
@@ -280,6 +280,24 @@ it is not answered.
   a path ending in `/*` is a prefix on a segment boundary (`/a/*` matches `/a` and `/a/b`, not
   `/ab`), any other path is exact (a query string may follow). Informational for a wallet: the
   gateway enforces them (inner `403 policy denied`).
+- `pq` (optional, hosts read from published server lists only): `true` when the gateway's last
+  probe of the host (a handshake configured as its request connections are, the certificate
+  verified) agreed on a hybrid (ML-KEM) TLS key exchange; `false` when it agreed on a classical
+  group or TLS 1.2. Absent: unknown (not probed yet, nothing authenticated learned, a host of
+  the static configuration, an older gateway). The gateway offers the hybrid group first on
+  every connection either way; `pq` describes the host when probed, not one particular
+  connection. Where a service offers several servers for one purpose, prefer `true`, then
+  unknown, then `false`, keeping the service's order within each (the client crate:
+  `ThirdPartyHosts::filter_servers_pq_first`, `CarriedServers::choose`). A non-boolean value
+  reads as absent. It is a preference, not a guarantee: it never makes a server usable or
+  unusable, and when no `true` server is usable the service's order decides among the rest,
+  which may put a classical server first. Making the gateway's probes of a host fail moves it
+  to unknown (the gateway counts hosts unknown for a day for an alert); it does not make it
+  unreachable.
+- Order: the hosts with `pq: true` first, then those without `pq`, then `pq: false`, each group
+  by name. Nothing may
+  depend on the order: the order to try a service's servers in comes from the service's own
+  list, preferring `pq: true` among them.
 - `scope`: `all`: the list is every third-party host this gateway carries; a host that is
   not in it is not carried. `dynamic`: the list holds only the hosts the gateway reads from
   published server lists; hosts the gateway carries by static configuration are not in it,
@@ -390,6 +408,10 @@ trace ids are never labels. `network` is `NETWORK`.
 | `ohttp_dynamic_hosts_held` | `network, source` | New hosts of the current document not admitted yet. |
 | `ohttp_dynamic_hosts_rejected` | `network, source` | Entries of the last accepted document refused by validation. |
 | `ohttp_dynamic_hosts_shadowed` | `network, source` | Listed hosts that the static configuration (`BACKENDS` aliases and targets, `GATEWAY_HOSTS`, `LWD_ADDR`) or an earlier source keeps. |
+| `ohttp_dynamic_host_pq` | `network, source, host` | A served dynamic host's post-quantum probe result: 1 `pq: true`, 0 `pq: false`, -1 unknown (CONFIG.md, "Post-quantum probe"). At most 256 series per process, given to the first hosts whose probe ends (hosts beyond it only in `ohttp_dynamic_hosts_pq`); a series is removed when its host is no longer served. The live series are bounded; a source that keeps replacing its hosts still makes new series over time in the metrics store, so prefer the aggregate for alerts. |
+| `ohttp_dynamic_hosts_pq` | `network, source, state` | Served dynamic hosts by result: `pq`, `classic`, `unknown`. |
+| `ohttp_dynamic_host_pq_probes_total` | `network, source, result` | Post-quantum probes of dynamic hosts: `pq`, `classic` (both from a handshake with a verified certificate), `unknown` (nothing authenticated learned: the result before it stays), `unsupported` (this build's TLS library has no hybrid group). |
+| `ohttp_dynamic_hosts_pq_unknown_stale` | `network, source` | Served dynamic hosts whose probes have learned nothing for 24 h or more. Alert when above 0. |
 | `ohttp_redis_connected` | `network` | 1 while both the cache and the security Redis are connected. |
 | `ohttp_cache_redis_connected` | `network` | Cache Redis connection. |
 | `ohttp_security_redis_connected` | `network` | Security Redis PING (0 also when not configured). |

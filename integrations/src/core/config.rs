@@ -37,6 +37,7 @@
 //! rate_limit = "10/60s"                             # THIRD_PARTY_RATE_LIMITS
 //! query_rules = ["GET /v1/quotes?convert={from:fiat}", "GET /v1/fiat/map?"]   # THIRD_PARTY_QUERY_RULES
 //! read_routes = ["GET /*"]                          # REPLAY_READ_ROUTES
+//! require_pq = false                                # BACKENDS_REQUIRE_PQ
 //!
 //! [hosts."gateway.example"]                         # an authority that is no alias, `lwd` included
 //! routes = ["POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/*"]
@@ -64,6 +65,14 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+/// Whether an upstream base URL has the scheme `https` (in any case, as URL schemes are read;
+/// followed by `://`): the predicate of the `require_pq` checks of the file and of the gateway's
+/// configuration. The gateway's forwarder decides from the parsed URL the same way.
+pub fn is_https_upstream(url: &str) -> bool {
+    url.split_once("://")
+        .is_some_and(|(scheme, rest)| scheme.eq_ignore_ascii_case("https") && !rest.is_empty())
+}
+
 /// The schema version this binary reads.
 pub const SCHEMA: u32 = 1;
 
@@ -76,6 +85,7 @@ pub const POLICY_ENV_KEYS: &[&str] = &[
     "BACKENDS_POLICY",
     "BACKENDS_POLICY_DEFAULT",
     "BACKEND_HEADERS",
+    "BACKENDS_REQUIRE_PQ",
     "FLEXA_ALIAS",
     "NEAR_ALIAS",
     "THIRD_PARTY_CACHE_ROUTES",
@@ -281,6 +291,10 @@ pub struct Integration {
     pub read_routes: Vec<String>,
     #[serde(default)]
     pub one_sided_write_routes: Vec<String>,
+    /// `BACKENDS_REQUIRE_PQ`: connections to the upstream must agree on a hybrid
+    /// (post-quantum) TLS key exchange; a server without one is not connected to. Default
+    /// (`None` or `false`): the hybrid group is offered first, a classical one accepted.
+    pub require_pq: Option<bool>,
     /// Kind `coinbase` only: the credential.
     pub auth: Option<Auth>,
     /// Kind `coinbase` only: the `redirectUrl` of every hosted session.
@@ -448,6 +462,8 @@ pub struct Authority {
     pub kind: Option<Kind>,
     pub upstream: Option<String>,
     pub rules: Rules,
+    /// `require_pq = true` (integrations only).
+    pub require_pq: bool,
 }
 
 /// A parsed file and its warnings (removed keys).
@@ -634,6 +650,7 @@ impl PolicyFile {
                         query_rules: r.query_rules,
                         read_routes: r.read_routes,
                         one_sided_write_routes: r.one_sided_write_routes,
+                        require_pq: i.require_pq,
                         status_rate_limit: i
                             .status_rate_limit
                             .as_ref()
@@ -708,6 +725,7 @@ impl PolicyFile {
                     kind: Some(i.kind.unwrap_or(Kind::Generic)),
                     upstream: Some(i.upstream.clone()),
                     rules: i.rules(),
+                    require_pq: i.require_pq == Some(true),
                 },
             );
         }
@@ -729,6 +747,7 @@ impl PolicyFile {
                     kind: h.kind,
                     upstream: None,
                     rules: h.rules(),
+                    require_pq: false,
                 },
             );
         }
@@ -763,6 +782,14 @@ impl PolicyFile {
             }
             if let Some(up) = &a.upstream {
                 no_sep(&format!("the upstream of '{authority}'"), up, &[','])?;
+            }
+            if a.require_pq {
+                if a.kind == Some(Kind::Coinbase) {
+                    bail!("Invalid config file: '{authority}' has require_pq, which kind coinbase does not take");
+                }
+                if !a.upstream.as_deref().is_some_and(is_https_upstream) {
+                    bail!("Invalid config file: '{authority}' has require_pq, which needs an https:// upstream");
+                }
             }
             let r = &a.rules;
             if let Some(routes) = &r.routes {
@@ -1166,9 +1193,13 @@ pub fn render(
     let mut query = Vec::new();
     let mut read = Vec::new();
     let mut one_sided = Vec::new();
+    let mut require_pq = Vec::new();
     for (authority, a) in &authorities {
         if let Some(up) = &a.upstream {
             backends.push(format!("{authority}={up}"));
+        }
+        if a.require_pq {
+            require_pq.push(authority.clone());
         }
         match a.kind {
             Some(Kind::Flexa) => {
@@ -1221,6 +1252,7 @@ pub fn render(
         ("BACKENDS", backends, ","),
         ("BACKENDS_POLICY", policy, ";"),
         ("BACKEND_HEADERS", headers, ","),
+        ("BACKENDS_REQUIRE_PQ", require_pq, ","),
         ("THIRD_PARTY_CACHE_ROUTES", cache, ";"),
         ("THIRD_PARTY_RATE_LIMITS", limits, ","),
         ("THIRD_PARTY_QUERY_RULES", query, ";"),
@@ -1433,6 +1465,15 @@ pub fn export(env: &BTreeMap<String, String>) -> Result<Export> {
         ';',
         false,
     )?;
+    let require_pq: BTreeSet<String> = get(env, "BACKENDS_REQUIRE_PQ")
+        .unwrap_or("")
+        .split(',')
+        .map(|a| a.trim().to_ascii_lowercase())
+        .filter(|a| !a.is_empty())
+        .collect();
+    if let Some(a) = require_pq.iter().find(|a| !backends.contains_key(*a)) {
+        bail!("BACKENDS_REQUIRE_PQ names '{a}', which is not a BACKENDS alias");
+    }
 
     let mut names: BTreeSet<String> = BTreeSet::new();
     names.extend(backends.keys().cloned());
@@ -1560,6 +1601,7 @@ pub fn export(env: &BTreeMap<String, String>) -> Result<Export> {
                         query_rules: rules.query_rules,
                         read_routes: rules.read_routes,
                         one_sided_write_routes: rules.one_sided_write_routes,
+                        require_pq: require_pq.contains(authority).then_some(true),
                         auth: None,
                         redirect_url: None,
                         enabled: None,
@@ -1802,6 +1844,9 @@ pub fn canonical(
         }
         if let Some(rl) = &r.rate_limit {
             o.insert("rate_limit".into(), Value::String(rl.clone()));
+        }
+        if a.require_pq {
+            o.insert("require_pq".into(), Value::Bool(true));
         }
         // A coinbase integration's own settings (the secret's name is no part of the policy).
         if let Some(i) = file
@@ -2101,6 +2146,10 @@ pub fn to_toml(file: &PolicyFile, secrets: &[ExportedSecret]) -> Result<String> 
         s.push_str(&format!("\n[integrations.{}]\n", toml_key(label)));
         s.push_str(&format!("alias = {}\n", toml_str(&i.alias)));
         s.push_str(&format!("upstream = {}\n", toml_str(&i.upstream)));
+        // With the other plain keys, before anything `rules_toml` writes.
+        if let Some(require_pq) = i.require_pq {
+            s.push_str(&format!("require_pq = {require_pq}\n"));
+        }
         rules_toml(&mut s, i.kind, &i.rules());
     }
     for (name, h) in &file.hosts {

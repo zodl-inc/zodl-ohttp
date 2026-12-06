@@ -614,3 +614,92 @@ fn equivalent_spellings_have_one_behaviour_form() {
         c("schema = 1\n[dynamic_hosts]\ndeny_cidrs = [\"2001:db8::/32\", \"192.0.2.0/28\"]")
     );
 }
+
+#[test]
+fn require_pq_renders_exports_and_needs_an_https_upstream() {
+    let text = r#"
+schema = 1
+
+[integrations.prices]
+alias = "Prices.example"
+upstream = "https://prices-api.example"
+routes = ["GET /v1/quotes"]
+require_pq = true
+
+[integrations.swap]
+alias = "swap.example"
+upstream = "https://swap-api.example"
+routes = ["GET /v0/tokens"]
+require_pq = false
+
+[integrations.other]
+alias = "other.example"
+upstream = "https://other-api.example"
+routes = ["GET /x"]
+"#;
+    let loaded = parse(text).unwrap();
+    let env = render(&loaded.file, &secrets).unwrap();
+    // Only the alias that requires it; `false` and the default render nothing.
+    assert_eq!(
+        env.get("BACKENDS_REQUIRE_PQ").map(String::as_str),
+        Some("prices.example")
+    );
+    let env: BTreeMap<String, String> = env.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let back = export(&env).unwrap().file;
+    assert_eq!(back.integrations["prices.example"].require_pq, Some(true));
+    assert_eq!(back.integrations["swap.example"].require_pq, None);
+    let file = |f: &PolicyFile| canonical(f, HeaderValues::Redacted, false, &secrets).unwrap();
+    assert_eq!(file(&back), file(&loaded.file));
+    let authorities = &file(&loaded.file)["authorities"];
+    assert_eq!(authorities["prices.example"]["require_pq"], true);
+    assert!(authorities["swap.example"].get("require_pq").is_none());
+    assert!(check_round_trip(&env).unwrap());
+    let toml = to_toml(&back, &[]).unwrap();
+    assert!(toml.contains("require_pq = true"), "{toml}");
+    // Written next to alias and upstream, so it reads back to the same integration also with
+    // headers and the other lists after it.
+    let with_headers = text.replace(
+        "require_pq = true\n",
+        "require_pq = true\nheaders = [{ name = \"X-Fixed\", value = \"1\" }]\ncache = [\"GET /v1/quotes@60\"]\n",
+    );
+    let with_headers = parse(&with_headers).unwrap();
+    let headers_env: BTreeMap<String, String> = render(&with_headers.file, &secrets)
+        .unwrap()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let exported = export(&headers_env).unwrap();
+    let again = parse(&to_toml(&exported.file, &exported.secrets).unwrap()).unwrap();
+    assert_eq!(
+        again.file.integrations["prices.example"].require_pq,
+        Some(true)
+    );
+    assert!(!again.file.integrations["prices.example"].headers.is_empty());
+    // The scheme in any case, as URLs are read.
+    let upper = text.replace("https://prices-api.example", "HTTPS://prices-api.example");
+    assert!(parse(&upper).is_ok());
+    assert!(is_https_upstream("HTTPS://a.example") && is_https_upstream("https://a.example"));
+    for not in [
+        "http://a.example",
+        "a.example",
+        "https:/a.example",
+        "https://",
+        "httpss://a",
+    ] {
+        assert!(!is_https_upstream(not), "{not}");
+    }
+
+    // The variable names aliases only.
+    let mut stray = env.clone();
+    stray.insert(
+        "BACKENDS_REQUIRE_PQ".to_string(),
+        "prices.example,nowhere.example".to_string(),
+    );
+    assert!(export(&stray)
+        .unwrap_err()
+        .to_string()
+        .contains("'nowhere.example'"));
+    // A plain HTTP upstream cannot be required to be post-quantum.
+    let plain = text.replace("https://prices-api.example", "http://prices-api.example");
+    assert!(err(&plain).contains("require_pq"), "{}", err(&plain));
+}

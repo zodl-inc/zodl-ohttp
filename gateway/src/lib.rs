@@ -32,6 +32,7 @@ pub mod lwd;
 pub mod lwd_endpoints;
 pub mod ohttp;
 pub mod padding;
+pub mod pq_tls;
 pub mod proxy;
 pub mod query_rules;
 pub mod query_value_sources;

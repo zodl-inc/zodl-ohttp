@@ -164,6 +164,21 @@ jobs:
       - name: Free the gateway build
         run: rm -rf gateway/target
 
+      # The post-quantum probe and connector (gateway/src/pq_tls.rs) against a TLS library with
+      # the hybrid groups: the gateway image's builder and its OpenSSL. The runner's OpenSSL has
+      # none, so the tests above ran only their "unsupported" paths; here a missing group fails.
+      - name: Gateway post-quantum TLS tests (the image's OpenSSL)
+        run: |
+          set -euo pipefail
+          image=$(sed -n 's/^FROM \(rust:[^ ]*\) AS builder$/\1/p' gateway/Dockerfile)
+          test -n "$image"
+          channel=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
+          docker run --rm -v "$PWD:/src" -w /src/gateway \
+            -e OHTTP_TEST_REQUIRE_HYBRID_TLS=1 -e CARGO_INCREMENTAL=0 \
+            -e CARGO_TARGET_DIR=/src/gateway/target-pq -e RUSTUP_TOOLCHAIN="$channel" \
+            "$image" sh -c 'apk add --no-cache musl-dev openssl-dev openssl-libs-static pkgconfig >/dev/null && cargo test --locked --lib pq && cargo test --locked --test pq_roots'
+          sudo rm -rf gateway/target-pq
+
       - name: Integrations (fmt, clippy, tests)
         working-directory: integrations
         run: |

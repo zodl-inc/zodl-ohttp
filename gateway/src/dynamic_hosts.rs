@@ -50,6 +50,34 @@
 //! can add.
 //!
 //! Each process refreshes on its own; nothing is shared between replicas or kept across restarts.
+//!
+//! **Post-quantum support.** Every served host is probed for a hybrid (ML-KEM) TLS key exchange
+//! ([`crate::pq_tls::probe_addrs`]: one handshake configured as its request connections are, the
+//! certificate verified for the host as they verify it), at the addresses [`resolve_connectable`]
+//! gives, which is also how its requests' connector resolves ([`PublicResolver`]); the first
+//! address that accepts TCP is the one judged. The result is tri-state: `true` (that handshake
+//! agreed on a hybrid group), `false` (it agreed on a classical group, or on TLS 1.2 with a
+//! server without TLS 1.3), unknown (anything else; the last learned value stays, for at most
+//! [`PQ_RESULT_MAX_AGE`]; hosts unknown for [`PQ_UNKNOWN_ALERT_AFTER`] are counted for an
+//! alert). It says what a request connection to the host agreed on when probed; a server may
+//! answer differently later or from another of its addresses.
+//!
+//! When: a host is probed when it is first served, again when its list gained or lost a host
+//! (but never sooner than [`PQ_PROBE_MIN_INTERVAL`] after its last probe), after an unknown
+//! result after [`PQ_PROBE_MIN_INTERVAL`] doubling with each further unknown one up to
+//! [`PQ_PROBE_TTL`], and otherwise when its result is about [`PQ_PROBE_TTL`] old (+-10 %). At
+//! most [`PQ_PROBE_CONCURRENCY`] probes at once, each within [`PQ_PROBE_TIMEOUT`], at most
+//! [`PQ_PROBES_PER_RUN`] per run and [`PQ_PROBES_PER_HOUR`] per hour per process, each source's
+//! equal share of the hour reserved: within a source new hosts first, then renewals, then
+//! retries, the sources in turn; what does not fit stays due. Resolutions are shared between
+//! sources the same way. A
+//! probe is tied to the generation of its host's entry: a result that comes back after the
+//! host's list changed, after it left or moved to another source, is dropped, and the probe the
+//! change asked for still runs.
+//!
+//! The result orders the published host list (PQ first) and is published with each host
+//! (`host_list.rs`; unknown is not published). It never decides whether a host is served or
+//! how it is connected to.
 
 use anyhow::{anyhow, bail, Result};
 use arc_swap::ArcSwap;
@@ -69,10 +97,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
-use tokio::sync::Semaphore;
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, Semaphore};
 use tracing::{info, warn};
 
+use crate::pq_tls::ProbeOutcome;
 use crate::third_party_cache::RateWindow;
 
 /// A route rule, `(METHOD, path pattern)`, in the `BACKENDS_POLICY` grammar.
@@ -106,6 +135,30 @@ const MAX_SIGNATURE_BYTES: usize = 1024;
 const MAX_URL_LEN: usize = 512;
 /// Host names named in one refresh log line.
 const MAX_LOGGED_HOSTS: usize = 16;
+/// A host's post-quantum probe result is renewed once it is this old (+-10 %).
+pub const PQ_PROBE_TTL: Duration = Duration::from_secs(3600);
+/// The shortest time between two probes of one host (a list change waits for it; an unknown
+/// result is retried after it).
+pub const PQ_PROBE_MIN_INTERVAL: Duration = Duration::from_secs(600);
+/// A learned result that probes cannot renew (unknown results) is forgotten after this long.
+pub const PQ_RESULT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// A host unknown for longer than this is counted in `ohttp_dynamic_hosts_pq_unknown_stale`
+/// (an alert: probes of it keep failing, which an on-path party dropping them would cause).
+pub const PQ_UNKNOWN_ALERT_AFTER: Duration = Duration::from_secs(24 * 3600);
+/// One probe in total: resolution, TCP and the TLS handshakes.
+pub const PQ_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Probes in flight at once.
+pub const PQ_PROBE_CONCURRENCY: usize = 8;
+/// Probes one run starts at most (the rest stay due for the next).
+pub const PQ_PROBES_PER_RUN: usize = 64;
+/// Probes per process per hour at most, all sources together.
+pub const PQ_PROBES_PER_HOUR: usize = 512;
+/// `ohttp_dynamic_host_pq` series per process at most: the first hosts whose probe ends get
+/// one, a series is freed when its host leaves (hosts beyond it are only counted in
+/// `ohttp_dynamic_hosts_pq`).
+pub const PQ_MAX_HOST_SERIES: usize = 256;
+/// How often the probe task looks for results that are due (besides when a list changes).
+const PQ_PROBE_TICK: Duration = Duration::from_secs(60);
 
 /// Last labels that never name a public host.
 const SPECIAL_USE_SUFFIXES: &[&str] = &[
@@ -203,8 +256,8 @@ impl tower::Service<Name> for PublicResolver {
     fn call(&mut self, name: Name) -> Self::Future {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            let public = public_addresses(resolved);
+            // Port 0: the connector sets the URI's port on each address.
+            let public = resolve_connectable(&host, 0).await?;
             if public.is_empty() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -214,6 +267,92 @@ impl tower::Service<Name> for PublicResolver {
             Ok(public.into_iter())
         })
     }
+}
+
+/// The addresses a dynamic host `host` may be connected to on `port`, in resolution order: an
+/// IPv4 literal if [`is_connectable`], else the addresses the system resolver gives that are
+/// [`is_connectable`] (IPv4 and IPv6, the IPv4-mapped and NAT64 forms judged by the IPv4
+/// address, `DYNAMIC_HOSTS_DENY_CIDRS` applied). The one rule of both the requests' resolver
+/// ([`PublicResolver`]) and the post-quantum probe. A listed host is never an IPv6 literal
+/// ([`parse_host_url`]); one is refused here too.
+pub async fn resolve_connectable(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    if let Some(literal) = connectable_literal(host, port) {
+        return Ok(literal);
+    }
+    let resolved = tokio::net::lookup_host((host, port)).await?;
+    Ok(public_addresses(resolved))
+}
+
+/// For an address literal (or an IPv6 one, never listed): the addresses it may be connected
+/// to (the literal if [`is_connectable`], else none). `None` for a name, which needs resolving.
+fn connectable_literal(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        let ip = IpAddr::V4(ip);
+        return Some(if is_connectable(ip) {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            Vec::new()
+        });
+    }
+    (host.contains(':') || host.starts_with('[')).then(Vec::new)
+}
+
+/// System resolutions of probes at once (each on a blocking thread, which a timed-out probe
+/// does not stop: its slots are held until the resolution itself returns, so slow resolutions
+/// cannot pile up).
+const PQ_RESOLUTIONS_AT_ONCE: usize = PQ_PROBE_CONCURRENCY;
+
+/// The resolver slots of one source: an equal share of [`PQ_RESOLUTIONS_AT_ONCE`] among
+/// `sources` (at least one), so slow resolutions of one source cannot hold every slot.
+fn source_resolver_slots(source: &str, sources: usize) -> Arc<Semaphore> {
+    static SLOTS: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
+    let share = (PQ_RESOLUTIONS_AT_ONCE / sources.max(1)).max(1);
+    SLOTS
+        .get_or_init(Default::default)
+        .lock()
+        .entry(source.to_string())
+        .or_insert_with(|| Arc::new(Semaphore::new(share)))
+        .clone()
+}
+
+/// [`resolve_connectable`] for the probe of a host of `source` (one of `sources`): the same
+/// rule ([`connectable_literal`], [`public_addresses`]), the system resolver bounded to
+/// [`PQ_RESOLUTIONS_AT_ONCE`] at once and to the source's share of that. `None` when no slot
+/// was free before `deadline`: the probe did not get to run.
+async fn resolve_connectable_for_probe(
+    host: &str,
+    port: u16,
+    source: &str,
+    sources: usize,
+    deadline: tokio::time::Instant,
+) -> Option<Vec<SocketAddr>> {
+    if let Some(literal) = connectable_literal(host, port) {
+        return Some(literal);
+    }
+    static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let all = PERMITS
+        .get_or_init(|| Arc::new(Semaphore::new(PQ_RESOLUTIONS_AT_ONCE)))
+        .clone();
+    let own = source_resolver_slots(source, sources);
+    let own = tokio::time::timeout_at(deadline, own.acquire_owned())
+        .await
+        .ok()?
+        .ok()?;
+    let any = tokio::time::timeout_at(deadline, all.acquire_owned())
+        .await
+        .ok()?
+        .ok()?;
+    let host = host.to_string();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let _slots = (own, any);
+        std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
+            .map(|addrs| addrs.collect::<Vec<_>>())
+    })
+    .await;
+    Some(match resolved {
+        Ok(Ok(addrs)) => public_addresses(addrs.into_iter()),
+        _ => Vec::new(),
+    })
 }
 
 /// The public addresses among `resolved` that no `DYNAMIC_HOSTS_DENY_CIDRS` block holds, in
@@ -825,6 +964,174 @@ fn env_value(var: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// One probe to run: the host, its source (of how many), and when it must be done.
+pub struct ProbeRequest {
+    pub target: HostTarget,
+    pub source: String,
+    pub sources: usize,
+    pub deadline: tokio::time::Instant,
+}
+
+/// What probes a listed host for a hybrid key exchange: [`probe_target`]; the tests use their
+/// own.
+pub type Prober =
+    Arc<dyn Fn(ProbeRequest) -> Pin<Box<dyn Future<Output = ProbeOutcome> + Send>> + Send + Sync>;
+
+/// A [`Prober`] from an async function of the target (the tests').
+pub fn prober<F, Fut>(probe: F) -> Prober
+where
+    F: Fn(HostTarget) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ProbeOutcome> + Send + 'static,
+{
+    Arc::new(
+        move |request: ProbeRequest| -> Pin<Box<dyn Future<Output = ProbeOutcome> + Send>> {
+            Box::pin(probe(request.target))
+        },
+    )
+}
+
+fn real_prober() -> Prober {
+    Arc::new(
+        |request: ProbeRequest| -> Pin<Box<dyn Future<Output = ProbeOutcome> + Send>> {
+            Box::pin(async move { probe_target(&request).await })
+        },
+    )
+}
+
+/// Probe a listed host at the addresses its requests could use ([`resolve_connectable`]), all
+/// of it by the request's deadline: what the resolution leaves is shared among the addresses.
+/// No such address: [`ProbeOutcome::Unknown`]; no resolver slot in time:
+/// [`ProbeOutcome::NotRun`].
+async fn probe_target(request: &ProbeRequest) -> ProbeOutcome {
+    let target = &request.target;
+    let (host, port) = match target.authority.rsplit_once(':') {
+        Some((host, port)) => match port.parse::<u16>() {
+            Ok(port) => (host, port),
+            Err(_) => return ProbeOutcome::Unknown,
+        },
+        None => (target.authority.as_str(), 443),
+    };
+    // Checked first: a build without the hybrid groups does no network work at all (and its
+    // probe task never runs; this is the last line).
+    let Some(tls) = crate::pq_tls::ProbeTls::system() else {
+        return ProbeOutcome::Unsupported;
+    };
+    let Some(addrs) = resolve_connectable_for_probe(
+        host,
+        port,
+        &request.source,
+        request.sources,
+        request.deadline,
+    )
+    .await
+    else {
+        return ProbeOutcome::NotRun;
+    };
+    if addrs.is_empty() {
+        return ProbeOutcome::Unknown;
+    }
+    let left = request
+        .deadline
+        .saturating_duration_since(tokio::time::Instant::now());
+    crate::pq_tls::probe_addrs(tls, host, &addrs, left).await
+}
+
+/// The post-quantum probe state of one served host.
+struct PqEntry {
+    /// The source that serves it (the metric label).
+    source: String,
+    /// Changes whenever a probe of the host is asked for anew (its list changed); a result is
+    /// kept only for the generation it was started for.
+    generation: u64,
+    /// The last learned result: `Some(true)` / `Some(false)`; `None`: unknown.
+    pq: Option<bool>,
+    /// When `pq` was learned (renewed by every probe that learns something).
+    learned_at: Option<Instant>,
+    /// When the host is due for a probe.
+    due_at: Instant,
+    /// When its last probe was started.
+    last_probe: Option<Instant>,
+    /// Since when its probes learn nothing (its first entry, or the first unknown probe after a
+    /// learned one); `None` while probes learn something.
+    unknown_since: Option<Instant>,
+    /// Unknown probes in a row: the retry waits double from [`PQ_PROBE_MIN_INTERVAL`] up to
+    /// [`PQ_PROBE_TTL`].
+    unknown_streak: u32,
+    /// It has an `ohttp_dynamic_host_pq` series.
+    exported: bool,
+}
+
+impl PqEntry {
+    /// The result as published at `now`: the last learned value while it is younger than
+    /// [`PQ_RESULT_MAX_AGE`], else unknown.
+    fn result_at(&self, now: Instant) -> Option<bool> {
+        self.pq.filter(|_| {
+            self.learned_at
+                .is_some_and(|at| now.saturating_duration_since(at) < PQ_RESULT_MAX_AGE)
+        })
+    }
+}
+
+/// The probe limits ([`PQ_PROBES_PER_RUN`], [`PQ_PROBES_PER_HOUR`], [`PQ_MAX_HOST_SERIES`]);
+/// the tests lower them.
+#[derive(Clone, Copy, Debug)]
+struct PqLimits {
+    per_run: usize,
+    per_hour: usize,
+    host_series: usize,
+}
+
+impl Default for PqLimits {
+    fn default() -> Self {
+        Self {
+            per_run: PQ_PROBES_PER_RUN,
+            per_hour: PQ_PROBES_PER_HOUR,
+            host_series: PQ_MAX_HOST_SERIES,
+        }
+    }
+}
+
+/// The post-quantum probe state of all served hosts.
+#[derive(Default)]
+struct PqState {
+    /// Per served host (authority).
+    entries: HashMap<String, PqEntry>,
+    next_generation: u64,
+    /// The hour's budget: when the window began, and the probes started in it per source
+    /// (renewals and retries; first probes of new hosts counted apart).
+    window: Option<(Instant, HashMap<String, usize>, usize)>,
+    exported: usize,
+    limits: PqLimits,
+}
+
+impl PqState {
+    fn generation(&mut self) -> u64 {
+        self.next_generation += 1;
+        self.next_generation
+    }
+}
+
+/// One probe chosen to run: the host and the generation of its entry when it was chosen.
+struct PqTicket {
+    host: Arc<DynamicHost>,
+    generation: u64,
+}
+
+/// What [`DynamicHosts::start_probe`] changed, to undo it for a probe that did not run.
+struct Started {
+    window_since: Instant,
+    last_probe: Option<Instant>,
+    due_at: Instant,
+}
+
+/// Why [`DynamicHosts::start_probe`] did not start a chosen probe.
+enum NotStarted {
+    /// The host's entry changed meanwhile (left, moved, a new generation): nothing to do.
+    Stale,
+    /// The hour's budget is spent (for its source): it stays due.
+    Budget,
+}
+
 struct Inner {
     settings: Settings,
     reserved: Reserved,
@@ -832,6 +1139,20 @@ struct Inner {
     /// Per source, what it last accepted. Held only for the swap, never across an await.
     state: Mutex<Vec<SourceState>>,
     snapshot: ArcSwap<Snapshot>,
+    /// The post-quantum probe state. Never held across an await; taken after `state` when both
+    /// are (a swap of the served set and its probe bookkeeping are one step).
+    pq: Mutex<PqState>,
+    prober: Mutex<Prober>,
+    /// Whether probes can learn anything here: the TLS library has the hybrid groups (the tests'
+    /// probers always can). When not, no probe is ever scheduled.
+    pq_capable: Mutex<fn() -> bool>,
+    /// Wakes the probe task: a list changed.
+    probe_wake: Notify,
+    /// One probe run at a time.
+    probe_run: tokio::sync::Mutex<()>,
+    /// Added to the clock of the probe results (tests of the renewal).
+    #[cfg(test)]
+    pq_clock_skew: Mutex<Duration>,
 }
 
 /// The dynamic hosts of a gateway: a cheap handle (clones share one set).
@@ -927,6 +1248,13 @@ impl DynamicHosts {
                 sources,
                 state: Mutex::new(state),
                 snapshot: ArcSwap::from_pointee(Snapshot::default()),
+                pq: Mutex::new(PqState::default()),
+                prober: Mutex::new(real_prober()),
+                pq_capable: Mutex::new(crate::pq_tls::hybrid_groups_supported),
+                probe_wake: Notify::new(),
+                probe_run: tokio::sync::Mutex::new(()),
+                #[cfg(test)]
+                pq_clock_skew: Mutex::new(Duration::ZERO),
             }),
         }
     }
@@ -987,6 +1315,492 @@ impl DynamicHosts {
             .collect();
         hosts.sort();
         hosts
+    }
+
+    /// Every served host with its routes and its post-quantum result (`None`: unknown, also a
+    /// learned value older than [`PQ_RESULT_MAX_AGE`]), sorted by authority.
+    pub fn served_with_pq(&self) -> Vec<(String, Vec<Rule>, Option<bool>)> {
+        let served = self.served();
+        let now = self.pq_now();
+        let pq = self.inner.pq.lock();
+        served
+            .into_iter()
+            .map(|(authority, routes)| {
+                let result = pq.entries.get(&authority).and_then(|e| e.result_at(now));
+                (authority, routes, result)
+            })
+            .collect()
+    }
+
+    /// The post-quantum result of the served host `authority` (`None`: unknown or not served).
+    #[cfg(test)]
+    pub(crate) fn pq_of(&self, authority: &str) -> Option<bool> {
+        let now = self.pq_now();
+        self.inner
+            .pq
+            .lock()
+            .entries
+            .get(authority)
+            .and_then(|e| e.result_at(now))
+    }
+
+    /// Whether probes can learn anything in this process (see `pq_capable`).
+    fn pq_capable(&self) -> bool {
+        (*self.inner.pq_capable.lock())()
+    }
+
+    /// Run the probes that are due (see the module documentation): chosen by
+    /// [`take_due_probes`](Self::take_due_probes), each started (and counted against the
+    /// hour's budget) only when it gets one of the [`PQ_PROBE_CONCURRENCY`] permits, each
+    /// within [`PQ_PROBE_TIMEOUT`]. Returns how many were started. One run at a time; nothing
+    /// in a build that cannot learn anything.
+    pub async fn probe_pq_due(&self) -> usize {
+        if !self.pq_capable() {
+            return 0;
+        }
+        let _run = self.inner.probe_run.lock().await;
+        let tickets = self.take_due_probes();
+        if tickets.is_empty() {
+            return 0;
+        }
+        let prober = self.inner.prober.lock().clone();
+        let permits = Semaphore::new(PQ_PROBE_CONCURRENCY);
+        let started = std::sync::atomic::AtomicUsize::new(0);
+        let probes = tickets.iter().map(|ticket| {
+            let prober = prober.clone();
+            let (permits, started) = (&permits, &started);
+            async move {
+                let Ok(_permit) = permits.acquire().await else {
+                    return;
+                };
+                let start = match self.start_probe(ticket) {
+                    Ok(start) => start,
+                    Err(NotStarted::Stale) | Err(NotStarted::Budget) => return,
+                };
+                let request = ProbeRequest {
+                    target: HostTarget {
+                        authority: ticket.host.authority.clone(),
+                        base_url: ticket.host.base_url.clone(),
+                    },
+                    source: ticket.host.source.clone(),
+                    sources: self.inner.sources.len(),
+                    deadline: tokio::time::Instant::now() + PQ_PROBE_TIMEOUT,
+                };
+                let outcome = tokio::time::timeout(PQ_PROBE_TIMEOUT, prober(request))
+                    .await
+                    .unwrap_or(ProbeOutcome::Unknown);
+                if outcome == ProbeOutcome::NotRun {
+                    self.undo_start(ticket, start);
+                    return;
+                }
+                started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.record_pq(ticket, outcome);
+            }
+        });
+        futures_util::future::join_all(probes).await;
+        started.into_inner()
+    }
+
+    /// The probes to run now, at most [`PQ_PROBES_PER_RUN`]: the served hosts that are due (a
+    /// new host gets an entry, due now). New hosts first, then renewals, then retries, the
+    /// longest due first; the sources in turn. Nothing is marked or counted here
+    /// ([`start_probe`](Self::start_probe) does when a probe really starts).
+    fn take_due_probes(&self) -> Vec<PqTicket> {
+        let now = self.pq_now();
+        let mut pq = self.inner.pq.lock();
+        // Read under the lock, as every swap of the served set writes it under the lock.
+        let snapshot = self.inner.snapshot.load_full();
+        for (authority, host) in &snapshot.hosts {
+            if !pq.entries.contains_key(authority) {
+                let generation = pq.generation();
+                pq.entries.insert(
+                    authority.clone(),
+                    PqEntry {
+                        source: host.source.clone(),
+                        generation,
+                        pq: None,
+                        learned_at: None,
+                        due_at: now,
+                        last_probe: None,
+                        unknown_since: Some(now),
+                        unknown_streak: 0,
+                        exported: false,
+                    },
+                );
+            }
+        }
+        let mut due: Vec<(u8, Instant, Arc<DynamicHost>)> = snapshot
+            .hosts
+            .iter()
+            .filter_map(|(authority, host)| {
+                let entry = pq.entries.get(authority)?;
+                let rank = match (entry.last_probe, entry.pq) {
+                    (None, _) => 0,
+                    (Some(_), Some(_)) => 1,
+                    (Some(_), None) => 2,
+                };
+                (entry.source == host.source && entry.due_at <= now)
+                    .then(|| (rank, entry.due_at, host.clone()))
+            })
+            .collect();
+        due.sort_by(|a, b| {
+            (a.0, a.1)
+                .cmp(&(b.0, b.1))
+                .then_with(|| a.2.authority.cmp(&b.2.authority))
+        });
+        // The sources in turn, each in its own priority order.
+        let mut queues: Vec<(String, std::collections::VecDeque<Arc<DynamicHost>>)> = Vec::new();
+        for (_, _, host) in due {
+            match queues.iter_mut().find(|(source, _)| *source == host.source) {
+                Some((_, queue)) => queue.push_back(host),
+                None => queues.push((host.source.clone(), [host].into())),
+            }
+        }
+        let take = pq.limits.per_run;
+        let mut tickets = Vec::with_capacity(take);
+        while tickets.len() < take && queues.iter().any(|(_, q)| !q.is_empty()) {
+            for (_, queue) in queues.iter_mut() {
+                if tickets.len() == take {
+                    break;
+                }
+                if let Some(host) = queue.pop_front() {
+                    let generation = pq.entries[&host.authority].generation;
+                    tickets.push(PqTicket { host, generation });
+                }
+            }
+        }
+        tickets
+    }
+
+    /// Start a chosen probe: still the same entry (same source, same generation), and within
+    /// the hour's budget, [`PQ_PROBES_PER_HOUR`] per process, each source having an equal share
+    /// of it reserved (first probes included; within a source new hosts come first), so a source
+    /// that keeps changing its list cannot use up the budget of the others. Marks the probe as
+    /// started (not due again for [`PQ_PROBE_MIN_INTERVAL`] unless its result says otherwise).
+    fn start_probe(&self, ticket: &PqTicket) -> std::result::Result<Started, NotStarted> {
+        let now = self.pq_now();
+        let host = &ticket.host;
+        let mut pq = self.inner.pq.lock();
+        let snapshot = self.inner.snapshot.load();
+        let current = snapshot
+            .hosts
+            .get(&host.authority)
+            .is_some_and(|served| served.source == host.source);
+        match pq.entries.get(&host.authority) {
+            Some(entry)
+                if current
+                    && entry.generation == ticket.generation
+                    && entry.source == host.source => {}
+            _ => return Err(NotStarted::Stale),
+        }
+        let per_hour = pq.limits.per_hour;
+        let sources = self.inner.sources.len().max(1);
+        if !pq.window.as_ref().is_some_and(|(since, _, _)| {
+            now.saturating_duration_since(*since) < Duration::from_secs(3600)
+        }) {
+            pq.window = Some((now, HashMap::new(), 0));
+        }
+        let Some((window_since, per_source, total)) = pq.window.as_mut() else {
+            return Err(NotStarted::Budget);
+        };
+        let window_since = *window_since;
+        let used = per_source.get(&host.source).copied().unwrap_or(0);
+        if *total >= per_hour || used >= per_hour.div_ceil(sources) {
+            return Err(NotStarted::Budget);
+        }
+        *total += 1;
+        *per_source.entry(host.source.clone()).or_default() += 1;
+        let entry = pq
+            .entries
+            .get_mut(&host.authority)
+            .ok_or(NotStarted::Stale)?;
+        let started = Started {
+            window_since,
+            last_probe: entry.last_probe,
+            due_at: entry.due_at,
+        };
+        entry.last_probe = Some(now);
+        entry.due_at = now + PQ_PROBE_MIN_INTERVAL;
+        Ok(started)
+    }
+
+    /// Undo [`start_probe`](Self::start_probe) for a probe that did not run
+    /// ([`ProbeOutcome::NotRun`]): its budget back (in the same hour), its host due as before.
+    fn undo_start(&self, ticket: &PqTicket, started: Started) {
+        let mut pq = self.inner.pq.lock();
+        if let Some((since, per_source, total)) = pq.window.as_mut() {
+            if *since == started.window_since {
+                *total = total.saturating_sub(1);
+                if let Some(used) = per_source.get_mut(&ticket.host.source) {
+                    *used = used.saturating_sub(1);
+                }
+            }
+        }
+        if let Some(entry) = pq
+            .entries
+            .get_mut(&ticket.host.authority)
+            .filter(|e| e.generation == ticket.generation)
+        {
+            entry.last_probe = started.last_probe;
+            entry.due_at = started.due_at;
+        }
+        drop(pq);
+        crate::health::record_dynamic_host_pq_probe(
+            &self.inner.settings.network,
+            &ticket.host.source,
+            "not_run",
+        );
+    }
+
+    /// The probe before the gateway serves: what is due, waited for at most
+    /// [`PQ_PROBE_TIMEOUT`]. The run is not cancelled then: it goes on in the background, and
+    /// its results are recorded when they come.
+    pub async fn probe_pq_at_startup(&self) {
+        if !self.pq_capable() {
+            return;
+        }
+        let hosts = self.clone();
+        let run = tokio::spawn(async move { hosts.probe_pq_due().await });
+        let _ = tokio::time::timeout(PQ_PROBE_TIMEOUT, run).await;
+    }
+
+    /// Start the probe task: it probes what is due when a list changes and otherwise every
+    /// [`PQ_PROBE_TICK`]. A run that panics is logged and the task goes on. In a build without
+    /// the hybrid groups there is no task: one line says so, and no probe, resolution or
+    /// connection is ever made.
+    pub fn spawn_pq_probe_task(&self) {
+        if !self.pq_capable() {
+            info!(
+                network = %self.inner.settings.network,
+                "Dynamic hosts: this build's TLS library has no hybrid key exchange group; no post-quantum probe runs and no host gets a pq value"
+            );
+            for source in &self.inner.sources {
+                crate::health::record_dynamic_hosts_pq(
+                    &self.inner.settings.network,
+                    &source.name,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            return;
+        }
+        let hosts = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = hosts.inner.probe_wake.notified() => {}
+                    _ = tokio::time::sleep(PQ_PROBE_TICK) => {}
+                }
+                let run = hosts.clone();
+                if tokio::spawn(async move { run.probe_pq_due().await })
+                    .await
+                    .is_err()
+                {
+                    warn!("Dynamic hosts: a post-quantum probe run failed; the next one follows");
+                }
+            }
+        });
+    }
+
+    /// Store the outcome of a started probe. Dropped (counted as `result="dropped"`) unless the
+    /// host is still served by the same source and its entry is of the probe's generation (a
+    /// list change since then asked for a probe of its own, which stays due). An outcome that
+    /// learned nothing keeps the last learned value, for at most [`PQ_RESULT_MAX_AGE`]. A change
+    /// is logged.
+    fn record_pq(&self, ticket: &PqTicket, outcome: ProbeOutcome) {
+        let network = &self.inner.settings.network;
+        let host = &ticket.host;
+        let now = self.pq_now();
+        let mut pq = self.inner.pq.lock();
+        // Read under the lock: a swap of the served set takes it too, so the set and the
+        // generations seen here are one state.
+        let snapshot = self.inner.snapshot.load();
+        let current = snapshot
+            .hosts
+            .get(&host.authority)
+            .is_some_and(|served| served.source == host.source);
+        let limit = pq.limits.host_series;
+        let exported_now = pq.exported;
+        let entry = match pq.entries.get_mut(&host.authority) {
+            Some(entry)
+                if current
+                    && entry.generation == ticket.generation
+                    && entry.source == host.source =>
+            {
+                entry
+            }
+            _ => {
+                drop(pq);
+                crate::health::record_dynamic_host_pq_probe(network, &host.source, "dropped");
+                return;
+            }
+        };
+        let previous = entry.result_at(now);
+        match outcome {
+            ProbeOutcome::Pq | ProbeOutcome::Classic => {
+                entry.pq = Some(outcome == ProbeOutcome::Pq);
+                entry.learned_at = Some(now);
+                entry.unknown_since = None;
+                entry.unknown_streak = 0;
+                entry.due_at = now + jittered(PQ_PROBE_TTL);
+            }
+            ProbeOutcome::Unknown | ProbeOutcome::Unsupported | ProbeOutcome::NotRun => {
+                if entry.result_at(now).is_none() {
+                    entry.pq = None;
+                    entry.learned_at = None;
+                }
+                entry.unknown_since.get_or_insert(now);
+                entry.unknown_streak = entry.unknown_streak.saturating_add(1);
+                let doublings = entry.unknown_streak.saturating_sub(1).min(8);
+                let retry = PQ_PROBE_MIN_INTERVAL
+                    .saturating_mul(1u32 << doublings)
+                    .min(PQ_PROBE_TTL);
+                entry.due_at = now + retry;
+            }
+        }
+        let result = entry.result_at(now);
+        let mut newly_exported = false;
+        if !entry.exported && exported_now < limit {
+            entry.exported = true;
+            newly_exported = true;
+        }
+        if entry.exported {
+            crate::health::record_dynamic_host_pq(network, &host.source, &host.authority, result);
+        }
+        if newly_exported {
+            pq.exported += 1;
+        }
+        Self::record_pq_counts(network, &pq, now);
+        drop(pq);
+        crate::health::record_dynamic_host_pq_probe(network, &host.source, outcome.as_str());
+        if result != previous {
+            info!(
+                source = %host.source,
+                host = %host.authority,
+                pq = ?result,
+                previous = ?previous,
+                probe = outcome.as_str(),
+                network = %network,
+                "Dynamic hosts: post-quantum key exchange support of a host changed"
+            );
+        }
+    }
+
+    /// `ohttp_dynamic_hosts_pq{network, source, state}` and
+    /// `ohttp_dynamic_hosts_pq_unknown_stale{network, source}` from the entries (a value older
+    /// than [`PQ_RESULT_MAX_AGE`] counts as unknown).
+    fn record_pq_counts(network: &str, pq: &PqState, now: Instant) {
+        let mut counts: HashMap<&str, [i64; 4]> = HashMap::new();
+        for entry in pq.entries.values() {
+            let slot = match entry.result_at(now) {
+                Some(true) => 0,
+                Some(false) => 1,
+                None => 2,
+            };
+            let counts = counts.entry(entry.source.as_str()).or_default();
+            counts[slot] += 1;
+            if entry
+                .unknown_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= PQ_UNKNOWN_ALERT_AFTER)
+            {
+                counts[3] += 1;
+            }
+        }
+        for (source, [yes, no, unknown, stale]) in counts {
+            crate::health::record_dynamic_hosts_pq(network, source, yes, no, unknown, stale);
+        }
+    }
+
+    /// The probe bookkeeping of a swap of the served set to `snapshot`, under the `pq` lock the
+    /// caller holds while it stores `snapshot` (so no probe result lands between the two):
+    /// forget the hosts no longer served or served by another source now (and their series),
+    /// give every host of `changed_source` a new generation (due at once or
+    /// [`PQ_PROBE_MIN_INTERVAL`] after its last probe), and wake the probe task.
+    fn sync_pq_locked(&self, pq: &mut PqState, snapshot: &Snapshot, changed_source: Option<&str>) {
+        let network = &self.inner.settings.network;
+        let now = self.pq_now();
+        let mut removed_exported = 0;
+        let mut touched: Vec<String> = Vec::new();
+        pq.entries.retain(|authority, entry| {
+            let keep = snapshot
+                .hosts
+                .get(authority)
+                .is_some_and(|h| h.source == entry.source);
+            if !keep {
+                touched.push(entry.source.clone());
+                if entry.exported {
+                    crate::health::remove_dynamic_host_pq(network, &entry.source, authority);
+                    removed_exported += 1;
+                }
+            }
+            keep
+        });
+        pq.exported -= removed_exported;
+        if let Some(source) = changed_source {
+            let mut renew: Vec<String> = pq
+                .entries
+                .iter()
+                .filter(|(_, e)| e.source == source)
+                .map(|(a, _)| a.clone())
+                .collect();
+            renew.sort();
+            for authority in renew {
+                let generation = pq.generation();
+                if let Some(entry) = pq.entries.get_mut(&authority) {
+                    entry.generation = generation;
+                    let earliest = entry
+                        .last_probe
+                        .map_or(now, |at| at + PQ_PROBE_MIN_INTERVAL);
+                    entry.due_at = earliest.max(now);
+                }
+            }
+        }
+        for source in touched {
+            crate::health::record_dynamic_hosts_pq(network, &source, 0, 0, 0, 0);
+        }
+        Self::record_pq_counts(network, pq, now);
+        self.inner.probe_wake.notify_one();
+    }
+
+    /// Let the tests decide whether probes can learn anything (`false`: as a build without the
+    /// hybrid groups).
+    #[cfg(test)]
+    pub(crate) fn set_pq_capable(&self, capable: fn() -> bool) {
+        *self.inner.pq_capable.lock() = capable;
+    }
+
+    /// Replace the prober (tests: local servers or fixed answers; such a prober can always
+    /// learn something).
+    #[cfg(test)]
+    pub(crate) fn set_prober(&self, prober: Prober) {
+        *self.inner.prober.lock() = prober;
+        *self.inner.pq_capable.lock() = || true;
+    }
+
+    /// Lower the probe limits (tests).
+    #[cfg(test)]
+    pub(crate) fn set_pq_limits(&self, per_run: usize, per_hour: usize, host_series: usize) {
+        self.inner.pq.lock().limits = PqLimits {
+            per_run,
+            per_hour,
+            host_series,
+        };
+    }
+
+    /// The clock of the probe state.
+    fn pq_now(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + *self.inner.pq_clock_skew.lock();
+        #[cfg(not(test))]
+        Instant::now()
+    }
+
+    /// Move the probe state's clock on by `by` (tests of the renewal and the limits).
+    #[cfg(test)]
+    pub(crate) fn age_pq_results(&self, by: Duration) {
+        *self.inner.pq_clock_skew.lock() += by;
     }
 
     /// Refresh every source once, concurrently. Used at startup, before the gateway serves:
@@ -1190,7 +2004,19 @@ impl DynamicHosts {
         state[index].document_hash = (held == 0).then_some(hash);
 
         let (snapshot, served, shadowed) = self.merge(&mut state);
-        self.inner.snapshot.store(Arc::new(snapshot));
+        // A list that gained or lost a host is probed again as a whole; its new hosts are due
+        // anyway. The swap and its probe bookkeeping are one step (under the `pq` lock), so a
+        // probe result cannot land between them.
+        let list_changed = first_load || !added.is_empty() || !removed.is_empty();
+        {
+            let mut pq = self.inner.pq.lock();
+            self.sync_pq_locked(
+                &mut pq,
+                &snapshot,
+                list_changed.then_some(source.name.as_str()),
+            );
+            self.inner.snapshot.store(Arc::new(snapshot));
+        }
         // The gauges are written in the order the snapshots are stored (still under the lock),
         // so a slower concurrent refresh of another source cannot leave older counts behind.
         for (i, s) in self.inner.sources.iter().enumerate() {
@@ -1772,3 +2598,7 @@ fn transport_reason(e: &hyper_util::client::legacy::Error) -> String {
 #[cfg(test)]
 #[path = "dynamic_hosts_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dynamic_hosts_pq_tests.rs"]
+mod pq_tests;

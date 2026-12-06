@@ -991,3 +991,277 @@ fn a_refresh_that_was_given_up_does_not_swallow_a_report() {
         RefreshOutcome::Superseded
     );
 }
+
+/// A version 1 document whose hosts carry `pq` (`None`: no field).
+fn document_with_pq(hosts: &[(&str, Option<bool>)]) -> Response {
+    let hosts: Vec<serde_json::Value> = hosts
+        .iter()
+        .map(|(host, pq)| match pq {
+            Some(pq) => serde_json::json!({ "host": host, "routes": ["GET /*"], "pq": pq }),
+            None => serde_json::json!({ "host": host, "routes": ["GET /*"] }),
+        })
+        .collect();
+    answer(
+        200,
+        serde_json::json!({
+            "version": 1,
+            "revision": "r-pq",
+            "scope": "all",
+            "max_age_secs": 300,
+            "hosts": hosts,
+        })
+        .to_string(),
+    )
+}
+
+#[test]
+fn pq_is_read_per_host_and_never_drops_one() {
+    let response = answer(
+        200,
+        r#"{"version":1,"revision":"r1","scope":"all","max_age_secs":300,
+            "hosts":[{"host":"a.example.org","routes":[],"pq":true},
+                     {"host":"b.example.org","routes":[],"pq":false},
+                     {"host":"c.example.org","routes":[]},
+                     {"host":"d.example.org","routes":[],"pq":"yes"},
+                     {"host":"e.example.org","routes":[],"pq":null}]}"#,
+    );
+    let HostListAnswer::List(list) = read_third_party_hosts(&response).unwrap() else {
+        panic!("a list");
+    };
+    let pq: Vec<(&str, Option<bool>)> =
+        list.hosts.iter().map(|h| (h.host.as_str(), h.pq)).collect();
+    // Only a boolean counts; anything else reads as absent, and the host stays.
+    assert_eq!(
+        pq,
+        [
+            ("a.example.org", Some(true)),
+            ("b.example.org", Some(false)),
+            ("c.example.org", None),
+            ("d.example.org", None),
+            ("e.example.org", None),
+        ]
+    );
+}
+
+#[test]
+fn servers_are_ordered_true_unknown_false_and_chosen_in_that_order() {
+    let now = Instant::now();
+    let hosts = ThirdPartyHosts::new(["bootstrap.example.org"]);
+    // Nothing fetched yet: everything is unknown, the order is the service's.
+    let kept = hosts.filter_servers_pq_first([
+        "https://bootstrap.example.org",
+        "https://classic.example.org",
+    ]);
+    assert_eq!(kept.carried.len(), 1);
+    assert_eq!(kept.carried[0].pq, None);
+    assert_eq!(hosts.pq("bootstrap.example.org"), None);
+
+    let list = document_with_pq(&[
+        ("pq-b.example.org", Some(true)),
+        ("pq-a.example.org:8443", Some(true)),
+        ("classic.example.org", Some(false)),
+        ("legacy.example.org", None),
+    ]);
+    assert_eq!(refresh(&hosts, Some(&list), now), RefreshOutcome::Updated);
+    assert_eq!(hosts.pq("PQ-B.example.org"), Some(true));
+    assert!(hosts.is_pq("pq-a.example.org:8443"));
+    assert_eq!(hosts.pq("pq-a.example.org"), None, "another authority");
+    assert_eq!(hosts.pq("classic.example.org"), Some(false));
+    assert!(!hosts.is_pq("classic.example.org"));
+    assert_eq!(hosts.pq("legacy.example.org"), None);
+    assert_eq!(hosts.pq("unknown.example.org"), None);
+    assert_eq!(hosts.pq("not a host"), None);
+
+    let offered = [
+        "https://classic.example.org/",
+        "https://legacy.example.org",
+        "https://pq-a.example.org:8443",
+        "https://dropped.example.org",
+        "https://pq-b.example.org/v1",
+    ];
+    // filter_servers keeps the service's order and gives each its pq.
+    let plain = hosts.filter_servers(offered);
+    let marks: Vec<(&str, Option<bool>)> = plain.carried.iter().map(|s| (s.url, s.pq)).collect();
+    assert_eq!(
+        marks,
+        [
+            ("https://classic.example.org/", Some(false)),
+            ("https://legacy.example.org", None),
+            ("https://pq-a.example.org:8443", Some(true)),
+            ("https://pq-b.example.org/v1", Some(true)),
+        ]
+    );
+    assert_eq!(plain.dropped, 1);
+    // true, then unknown, then false; the service's order within each.
+    let ordered = hosts.filter_servers_pq_first(offered);
+    let urls: Vec<&str> = ordered.carried.iter().map(|s| s.url).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://pq-a.example.org:8443",
+            "https://pq-b.example.org/v1",
+            "https://legacy.example.org",
+            "https://classic.example.org/",
+        ]
+    );
+    assert_eq!(ordered.dropped, 1);
+    assert_eq!(plain.clone().pq_first(), ordered);
+
+    // choose: the first usable one in that order.
+    let pick = |usable: &[&str]| {
+        plain
+            .choose(|s| usable.contains(&s.authority.as_str()))
+            .map(|s| s.authority.clone())
+    };
+    assert_eq!(
+        pick(&[
+            "classic.example.org",
+            "legacy.example.org",
+            "pq-b.example.org"
+        ]),
+        Some("pq-b.example.org".to_string())
+    );
+    assert_eq!(
+        pick(&["classic.example.org", "legacy.example.org"]),
+        Some("legacy.example.org".to_string()),
+        "unknown before false"
+    );
+    assert_eq!(
+        pick(&["classic.example.org"]),
+        Some("classic.example.org".to_string())
+    );
+    assert_eq!(pick(&[]), None);
+    // It asks in that order and stops at the first yes.
+    let mut asked = Vec::new();
+    let chosen = plain.choose(|s| {
+        asked.push(s.authority.clone());
+        s.authority == "legacy.example.org"
+    });
+    assert_eq!(chosen.map(|s| s.url), Some("https://legacy.example.org"));
+    assert_eq!(
+        asked,
+        [
+            "pq-a.example.org:8443",
+            "pq-b.example.org",
+            "legacy.example.org"
+        ]
+    );
+
+    // A list without `pq` (an older gateway): everything unknown, the service's order stays.
+    let older = document(
+        "r-old",
+        "all",
+        300,
+        &["pq-b.example.org", "classic.example.org"],
+    );
+    let later = now + MAX_HOST_LIST_AGE;
+    assert_eq!(
+        refresh(&hosts, Some(&older), later),
+        RefreshOutcome::Updated
+    );
+    let ordered =
+        hosts.filter_servers_pq_first(["https://classic.example.org", "https://pq-b.example.org"]);
+    let urls: Vec<&str> = ordered.carried.iter().map(|s| s.url).collect();
+    assert_eq!(
+        urls,
+        ["https://classic.example.org", "https://pq-b.example.org"]
+    );
+    assert!(ordered.carried.iter().all(|s| s.pq.is_none()));
+}
+
+/// The authority `choose` picks among `offered` with `usable` (a set of authorities).
+fn chosen(hosts: &ThirdPartyHosts, offered: &[&'static str], usable: &[&str]) -> Option<String> {
+    hosts
+        .filter_servers(offered.iter().copied())
+        .choose(|s| usable.contains(&s.authority.as_str()))
+        .map(|s| s.authority.clone())
+}
+
+#[test]
+fn a_demoted_host_changes_the_order_not_what_can_be_reached() {
+    // The service lists its classical server first.
+    let offered = [
+        "https://classic.example.org",
+        "https://hybrid.example.org",
+        "https://other-hybrid.example.org",
+    ];
+    let all = [
+        "classic.example.org",
+        "hybrid.example.org",
+        "other-hybrid.example.org",
+    ];
+    let now = Instant::now();
+    let hosts = ThirdPartyHosts::new(Vec::<&str>::new());
+    let honest = document_with_pq(&[
+        ("classic.example.org", Some(false)),
+        ("hybrid.example.org", Some(true)),
+        ("other-hybrid.example.org", Some(true)),
+    ]);
+    assert_eq!(refresh(&hosts, Some(&honest), now), RefreshOutcome::Updated);
+    assert_eq!(
+        chosen(&hosts, &offered, &all).as_deref(),
+        Some("hybrid.example.org")
+    );
+
+    // One hybrid host demoted (unknown or false) on the same holder: the other confirmed one
+    // is chosen.
+    let mut at = now;
+    for demoted in [None, Some(false)] {
+        at += MAX_HOST_LIST_AGE;
+        let list = document_with_pq(&[
+            ("classic.example.org", Some(false)),
+            ("hybrid.example.org", demoted),
+            ("other-hybrid.example.org", Some(true)),
+        ]);
+        assert_eq!(refresh(&hosts, Some(&list), at), RefreshOutcome::Updated);
+        assert_eq!(
+            chosen(&hosts, &offered, &all).as_deref(),
+            Some("other-hybrid.example.org")
+        );
+        // When that one is not usable: an unknown host before a false one; a demoted-to-false
+        // host and the classical one share a group, the service's order decides.
+        let without_other = ["classic.example.org", "hybrid.example.org"];
+        let expected = match demoted {
+            None => "hybrid.example.org",
+            Some(_) => "classic.example.org",
+        };
+        assert_eq!(
+            chosen(&hosts, &offered, &without_other).as_deref(),
+            Some(expected)
+        );
+        // Nothing became unreachable, nothing was dropped.
+        let servers = hosts.filter_servers(offered);
+        assert_eq!((servers.carried.len(), servers.dropped), (3, 0));
+    }
+
+    // Every hybrid host demoted: the service's classical-first order decides, so a classical
+    // server is chosen although hybrid ones are usable. This is the bound of the preference:
+    // it is not a guarantee that a post-quantum server is used.
+    at += MAX_HOST_LIST_AGE;
+    let all_demoted = document_with_pq(&[
+        ("classic.example.org", Some(false)),
+        ("hybrid.example.org", Some(false)),
+        ("other-hybrid.example.org", Some(false)),
+    ]);
+    assert_eq!(
+        refresh(&hosts, Some(&all_demoted), at),
+        RefreshOutcome::Updated
+    );
+    assert_eq!(
+        chosen(&hosts, &offered, &all).as_deref(),
+        Some("classic.example.org")
+    );
+    // Still everything reachable, and a host the gateway does not carry never chosen.
+    assert_eq!(
+        chosen(&hosts, &offered, &["hybrid.example.org"]).as_deref(),
+        Some("hybrid.example.org")
+    );
+    assert_eq!(
+        chosen(
+            &hosts,
+            &["https://elsewhere.example.org"],
+            &["elsewhere.example.org"]
+        ),
+        None
+    );
+}

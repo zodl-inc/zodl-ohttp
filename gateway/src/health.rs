@@ -665,6 +665,26 @@ lazy_static::lazy_static! {
         &["network", "source"]
     )
     .unwrap();
+    static ref OHTTP_DYNAMIC_HOST_PQ: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_dynamic_host_pq", "Post-quantum probe result of a served dynamic host: 1 a request-like handshake with a verified certificate agreed on a hybrid (ML-KEM) group, 0 it agreed on a classical group or TLS 1.2, -1 unknown. At most 256 series per process (hosts beyond are only in ohttp_dynamic_hosts_pq); a series is removed when its host is no longer served"),
+        &["network", "source", "host"]
+    )
+    .unwrap();
+    static ref OHTTP_DYNAMIC_HOSTS_PQ: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_dynamic_hosts_pq", "Served dynamic hosts of a source by post-quantum probe result: state pq, classic, unknown"),
+        &["network", "source", "state"]
+    )
+    .unwrap();
+    static ref OHTTP_DYNAMIC_HOSTS_PQ_UNKNOWN_STALE: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_dynamic_hosts_pq_unknown_stale", "Served dynamic hosts of a source whose post-quantum probes have learned nothing for 24 hours or more (alert when above 0: probes keep failing, as dropped probes would make them)"),
+        &["network", "source"]
+    )
+    .unwrap();
+    static ref OHTTP_DYNAMIC_HOST_PQ_PROBES_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_dynamic_host_pq_probes_total", "Post-quantum probes of dynamic hosts by result: pq, classic (both from handshakes with a verified certificate), unknown (nothing authenticated learned: the result before it stays), unsupported (this build's TLS library has no hybrid group), dropped (the host's list changed or it left while probed: not recorded), not_run (no resolver slot in time: not run, nothing charged)"),
+        &["network", "source", "result"]
+    )
+    .unwrap();
     static ref OHTTP_REPLAY_STANDBY_CONNECTED: IntGaugeVec = IntGaugeVec::new(
         Opts::new("ohttp_replay_standby_connected", "Standby store (REPLAY_STANDBY_URLS) PING, per peer label; kept apart from ohttp_replay_peer_connected, which means the peers"),
         &["network", "peer"]
@@ -780,11 +800,17 @@ pub fn init_metrics() {
         &*OHTTP_DYNAMIC_HOSTS_HELD,
         &*OHTTP_DYNAMIC_HOSTS_REJECTED,
         &*OHTTP_DYNAMIC_HOSTS_LAST_SUCCESS,
+        &*OHTTP_DYNAMIC_HOST_PQ,
+        &*OHTTP_DYNAMIC_HOSTS_PQ,
+        &*OHTTP_DYNAMIC_HOSTS_PQ_UNKNOWN_STALE,
     ] {
         REGISTRY.register(Box::new(gauge.clone())).ok();
     }
     REGISTRY
         .register(Box::new(OHTTP_DYNAMIC_HOSTS_REFRESH_TOTAL.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_DYNAMIC_HOST_PQ_PROBES_TOTAL.clone()))
         .ok();
     REGISTRY
         .register(Box::new(OHTTP_QUERY_VALUE_SOURCE_REFRESH_TOTAL.clone()))
@@ -2487,6 +2513,89 @@ pub fn record_dynamic_hosts_success(network: &str, source: &str) {
     OHTTP_DYNAMIC_HOSTS_LAST_SUCCESS
         .with_label_values(&[network, source])
         .set(now);
+}
+
+/// The post-quantum probe result of a served dynamic host (`None`: unknown, -1).
+pub fn record_dynamic_host_pq(network: &str, source: &str, host: &str, pq: Option<bool>) {
+    OHTTP_DYNAMIC_HOST_PQ
+        .with_label_values(&[network, source, host])
+        .set(pq.map_or(-1, i64::from));
+}
+
+/// A source's served hosts by post-quantum probe result.
+pub fn record_dynamic_hosts_pq(
+    network: &str,
+    source: &str,
+    pq: i64,
+    classic: i64,
+    unknown: i64,
+    unknown_stale: i64,
+) {
+    for (state, n) in [("pq", pq), ("classic", classic), ("unknown", unknown)] {
+        OHTTP_DYNAMIC_HOSTS_PQ
+            .with_label_values(&[network, source, state])
+            .set(n);
+    }
+    OHTTP_DYNAMIC_HOSTS_PQ_UNKNOWN_STALE
+        .with_label_values(&[network, source])
+        .set(unknown_stale);
+}
+
+#[cfg(test)]
+pub fn dynamic_hosts_pq_unknown_stale(network: &str, source: &str) -> i64 {
+    OHTTP_DYNAMIC_HOSTS_PQ_UNKNOWN_STALE
+        .with_label_values(&[network, source])
+        .get()
+}
+
+#[cfg(test)]
+pub fn dynamic_hosts_pq(network: &str, source: &str, state: &str) -> i64 {
+    OHTTP_DYNAMIC_HOSTS_PQ
+        .with_label_values(&[network, source, state])
+        .get()
+}
+
+/// A host is no longer served (by `source`): its series goes.
+pub fn remove_dynamic_host_pq(network: &str, source: &str, host: &str) {
+    let _ = OHTTP_DYNAMIC_HOST_PQ.remove_label_values(&[network, source, host]);
+}
+
+/// One post-quantum probe of a dynamic host (`pq_tls::ProbeOutcome::as_str`).
+pub fn record_dynamic_host_pq_probe(network: &str, source: &str, result: &str) {
+    OHTTP_DYNAMIC_HOST_PQ_PROBES_TOTAL
+        .with_label_values(&[network, source, result])
+        .inc();
+}
+
+/// The `ohttp_dynamic_host_pq` series of `source` in `network`: (host, value), sorted.
+#[cfg(test)]
+pub fn dynamic_host_pq_series(network: &str, source: &str) -> Vec<(String, i64)> {
+    use prometheus::core::Collector;
+    let mut out = Vec::new();
+    for family in OHTTP_DYNAMIC_HOST_PQ.collect() {
+        for metric in family.get_metric() {
+            let label = |name: &str| {
+                metric
+                    .get_label()
+                    .iter()
+                    .find(|l| l.get_name() == name)
+                    .map(|l| l.get_value().to_string())
+                    .unwrap_or_default()
+            };
+            if label("network") == network && label("source") == source {
+                out.push((label("host"), metric.get_gauge().get_value() as i64));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+pub fn dynamic_host_pq_probes(network: &str, source: &str, result: &str) -> u64 {
+    OHTTP_DYNAMIC_HOST_PQ_PROBES_TOTAL
+        .with_label_values(&[network, source, result])
+        .get()
 }
 
 #[cfg(test)]
