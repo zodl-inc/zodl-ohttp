@@ -2,6 +2,18 @@
 
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+### Fixed
+
+- Documentation only, no change in behaviour: the 2.7.0 note on `CarriedServers::choose` says
+  that "when no confirmed server is usable the service's order decides among the rest". The
+  choice is strictly ordered: the first usable server marked `true`, else the first usable
+  unknown one, else the first usable one marked `false`, the service's order within each group.
+  The module documentation of `AntiRollback` now also says what an envelope with an older
+  validity start at an equal position can still change (the revocation floor and the signed
+  floor, through rules 1 to 4); only the time floor and the position stay as they are.
+
 ## 2.7.0
 
 No breaking change to the API (a minor release: new public items, and the behaviour changes

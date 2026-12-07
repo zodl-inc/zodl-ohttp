@@ -290,8 +290,10 @@ it is not answered.
   unknown, then `false`, keeping the service's order within each (the client crate:
   `ThirdPartyHosts::filter_servers_pq_first`, `CarriedServers::choose`). A non-boolean value
   reads as absent. It is a preference, not a guarantee: it never makes a server usable or
-  unusable, and when no `true` server is usable the service's order decides among the rest,
-  which may put a classical server first. Making the gateway's probes of a host fail moves it
+  unusable. `CarriedServers::choose` takes the first usable server marked `true`; when none is
+  usable, the first usable unknown one; only then the first usable one marked `false` (the
+  service's order within each group). A server marked `false` is chosen only when no server
+  marked `true` and no unknown one is usable. Making the gateway's probes of a host fail moves it
   to unknown (the gateway counts hosts unknown for a day for an alert); it does not make it
   unreachable.
 - Order: the hosts with `pq: true` first, then those without `pq`, then `pq: false`, each group
