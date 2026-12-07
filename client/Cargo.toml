@@ -1,6 +1,6 @@
 [package]
 name = "zodl-ohttp-client"
-version = "2.6.0"
+version = "2.7.0"
 license = "AGPL-3.0-only"
 edition = "2021"
 # hpke 0.15's AES (aes 0.9.3 and later) needs 1.89.

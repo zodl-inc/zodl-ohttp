@@ -2,10 +2,10 @@
 
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 2.7.0
 
-No breaking change (a minor release: new public items; the classic suite is byte for byte as
-before).
+No breaking change to the API (a minor release: new public items, and the behaviour changes
+listed under "Changed"; the classic suite's wire format is byte for byte as before).
 
 ### Added
 
@@ -159,8 +159,8 @@ before).
   configured a version 1 block is never taken; an exclusion is in force only while a valid object
   carries it; objects from an envelope must be valid now; the rollback floor is stored and an
   older object is refused across restarts; storage failures and unusable records are reported and
-  ignored, never a lockout. Nothing serves the field yet: the gateway side and a version 2
-  envelope that commits to the object come later.
+  ignored, never a lockout. The gateway serves the object only in the version 2 envelope
+  (policy version 2, above), never in the version 1 envelope.
 - `RelayWeights::excluded` and `RelayWeights::key_generation` (all `false` and 0 for a version 1
   block).
 - An excluded relay gets no new request: the choice (`choose_relay`, `choose_relay_where`, the
