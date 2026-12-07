@@ -59,7 +59,10 @@
 //! the clock reads more than [`TIME_SKEW_SECS`] before it (a clock moved back could otherwise
 //! revive an expired envelope). The time floor only grows. An older validity start at an equal
 //! position is accepted (the same position holds the same configurations, and an older slot of
-//! the same key set is still valid during its overlap): it changes nothing and writes nothing.
+//! the same key set is still valid during its overlap): it leaves the time floor and the position
+//! as they are. Rules 1 to 4 still apply to its other fields: its `min_signing_generation` can
+//! raise the revocation floor, and its signed floor can raise (or, from a newer signing
+//! generation, replace) the stored one. When none of them changes the state, nothing is written.
 //! The limit of the time floor: it only refuses a clock more than [`TIME_SKEW_SECS`] before the
 //! last accepted `not_before`; it cannot tell that an envelope of a key set the client never saw
 //! replaced is superseded. A first use with an empty state relies on the device clock and the
