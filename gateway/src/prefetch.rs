@@ -455,12 +455,13 @@ impl Inner {
             rpc: rpc.to_string(),
             pinned_height: None,
             tip: ttl.is_some().then(|| tip.clone()),
+            backend_tip: None,
         };
         let store = self.store.clone();
         let network = self.network.clone();
         let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
         let on_complete: crate::singleflight::OnComplete =
-            Box::new(move |resp: crate::ohttp::InnerResponse| {
+            rpc_cache::on_answer(miss, move |miss, resp: crate::ohttp::InnerResponse| {
                 tokio::spawn(async move {
                     let size = resp.body.len();
                     if let Ok(bytes) = bincode::serialize(&resp) {
@@ -592,6 +593,7 @@ mod tests {
                     status: 200,
                     headers: vec![("content-type".to_string(), CT.to_string())],
                     body: Box::pin(stream),
+                    backend_tip: None,
                 })
             })
         }

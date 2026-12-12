@@ -134,6 +134,10 @@ pub struct CacheMiss {
     pub pinned_height: Option<u64>,
     /// The tip a tip-scoped key belongs to: the answer must match it ([`matches_tip`]).
     pub tip: Option<Tip>,
+    /// The tip the instance that gave the answer was last known to have, set by the write path
+    /// once the answer is there (`lwd_endpoints::AnsweredTip`); None when it is not known. A
+    /// tip-scoped answer without a chain position is not stored when this is below [`Self::tip`].
+    pub backend_tip: Option<u64>,
 }
 
 pub enum CacheLookup {
@@ -427,6 +431,7 @@ pub async fn lookup(
             rpc: rpc.clone(),
             pinned_height: None,
             tip: key_tip.clone(),
+            backend_tip: None,
         })
     };
 
@@ -473,6 +478,20 @@ pub async fn lookup(
     }
 }
 
+/// The write path of a shared upstream call (`singleflight::OnComplete`) for the miss ticket
+/// `ticket`: sets the tip the instance that answered was known to have
+/// ([`CacheMiss::backend_tip`]) and hands the ticket and the answer to `write`.
+pub fn on_answer(
+    ticket: CacheMiss,
+    write: impl FnOnce(CacheMiss, InnerResponse) + Send + 'static,
+) -> crate::singleflight::OnComplete {
+    Box::new(move |resp: InnerResponse, backend_tip: Option<u64>| {
+        let mut ticket = ticket;
+        ticket.backend_tip = backend_tip;
+        write(ticket, resp);
+    })
+}
+
 /// Store `response` (bincode `InnerResponse`) under the miss ticket.
 pub async fn store(store: &dyn CacheStore, network: &str, miss: CacheMiss, response: &[u8]) {
     let path = miss.path.as_str();
@@ -490,6 +509,18 @@ pub async fn store(store: &dyn CacheStore, network: &str, miss: CacheMiss, respo
                 network, "not cached: the answer is not at the tip of its key"
             );
             crate::health::record_cache_tip_mismatch(network, &miss.rpc, "store");
+            return;
+        }
+        // An answer without a chain position of its own (`GetAddressUtxos`, a `GetSubtreeRoots`
+        // `subtree_cache` cannot key) reflects the tip of the instance that gave it: one known to
+        // be behind the tip of the key may miss what the last blocks changed.
+        let rpc = path.rsplit('/').next().unwrap_or("");
+        if !checks_tip(rpc) && miss.backend_tip.is_some_and(|b| b < tip.height) {
+            debug!(
+                path,
+                network, "not cached: the instance that answered is behind the tip of its key"
+            );
+            crate::health::record_cache_tip_mismatch(network, &miss.rpc, "store_behind");
             return;
         }
     }
@@ -1063,5 +1094,140 @@ mod tests {
         store(&*s, "testnet", miss, &ok_response(b"x".to_vec())).await;
         lookup_miss(&s, &p, &frame(&[])).await;
         assert!(s.data.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_position_less_answer_from_an_instance_behind_is_not_cached() {
+        let network = "testnet-behind";
+        let s = store_with_tip(500);
+        let req = frame(b"\x0a\x03t1a");
+        for rpc in [
+            "GetAddressUtxos",
+            "GetAddressUtxosStream",
+            "GetSubtreeRoots",
+        ] {
+            let p = path(rpc);
+            let before = crate::health::cache_tip_mismatches(network, rpc, "store_behind");
+            // The instance that answered is known to be a block behind the key's tip.
+            let mut miss = lookup_miss(&s, &p, &req).await;
+            miss.backend_tip = Some(499);
+            store(&*s, network, miss, &ok_response(b"behind".to_vec())).await;
+            lookup_miss(&s, &p, &req).await;
+            assert_eq!(
+                crate::health::cache_tip_mismatches(network, rpc, "store_behind"),
+                before + 1,
+                "{rpc}"
+            );
+            // At (or above) the tip: cached.
+            let mut miss = lookup_miss(&s, &p, &req).await;
+            miss.backend_tip = Some(500);
+            let at_tip = ok_response(b"at-tip".to_vec());
+            store(&*s, network, miss, &at_tip).await;
+            assert_eq!(lookup_hit(&s, &p, &req).await, at_tip, "{rpc}");
+        }
+        // The tip of the instance is not known (one address, the switch off): cached as before.
+        let p = path("GetAddressUtxos");
+        let other = frame(b"\x0a\x03t1b");
+        let miss = lookup_miss(&s, &p, &other).await;
+        assert_eq!(miss.backend_tip, None);
+        let unknown = ok_response(b"unknown".to_vec());
+        store(&*s, network, miss, &unknown).await;
+        assert_eq!(lookup_hit(&s, &p, &other).await, unknown);
+        // An answer that names its own position keeps its own check: a GetLightdInfo at the
+        // tip is cached even when the instance's last known tip is lower.
+        let info_path = path("GetLightdInfo");
+        let mut miss = lookup_miss(&s, &info_path, &frame(&[])).await;
+        miss.backend_tip = Some(499);
+        let info = ok_response(frame(&LightdInfoHead { block_height: 500 }.encode_to_vec()));
+        store(&*s, network, miss, &info).await;
+        assert_eq!(lookup_hit(&s, &info_path, &frame(&[])).await, info);
+    }
+
+    /// The write path as the gateway builds it: a shared upstream call whose answer carries the
+    /// tip of the instance that gave it, and an `on_complete` that sets it on the miss ticket.
+    async fn through_flights(s: &Arc<MemStore>, p: &str, req: &[u8], tip: Option<u64>) {
+        use crate::singleflight::{OnComplete, RpcFlights, RpcResponse, RpcSource};
+        struct Source(Option<u64>);
+        impl RpcSource for Source {
+            fn call(
+                &self,
+                _path: String,
+                _body: Vec<u8>,
+                _request_id: Option<uuid::Uuid>,
+            ) -> futures_util::future::BoxFuture<'static, anyhow::Result<RpcResponse>> {
+                use crate::chunked_stream::UpFrame;
+                let tip = self.0;
+                Box::pin(async move {
+                    let stream = async_stream::stream! {
+                        yield Ok(UpFrame::Data(Bytes::from_static(b"utxos")));
+                        yield Ok(UpFrame::Trailers(vec![("grpc-status".to_string(), "0".to_string())]));
+                    };
+                    Ok(RpcResponse {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), CT.to_string())],
+                        body: Box::pin(stream),
+                        backend_tip: tip,
+                    })
+                })
+            }
+        }
+        let flights = RpcFlights::new(Arc::new(Source(tip)), "testnet".to_string());
+        let ticket = lookup_miss(s, p, req).await;
+        let (done, wait) = tokio::sync::oneshot::channel();
+        let store_ = s.clone();
+        let on_complete: OnComplete = on_answer(ticket, move |ticket, resp| {
+            tokio::spawn(async move {
+                store(
+                    &*store_,
+                    "testnet-flights",
+                    ticket,
+                    &bincode::serialize(&resp).unwrap(),
+                )
+                .await;
+                let _ = done.send(());
+            });
+        });
+        let resp = flights
+            .call(
+                "GetAddressUtxos",
+                p,
+                req.to_vec(),
+                None,
+                MAX_CACHEABLE_SIZE,
+                Some(on_complete),
+            )
+            .await
+            .unwrap();
+        let mut body = resp.body;
+        use futures_util::StreamExt;
+        while body.next().await.is_some() {}
+        wait.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_backend_tip_of_a_shared_call_reaches_the_cache() {
+        let s = store_with_tip(500);
+        let p = path("GetAddressUtxos");
+        let req = frame(b"\x0a\x03t1c");
+        let before = crate::health::cache_tip_mismatches(
+            "testnet-flights",
+            "GetAddressUtxos",
+            "store_behind",
+        );
+        through_flights(&s, &p, &req, Some(499)).await;
+        lookup_miss(&s, &p, &req).await;
+        assert_eq!(
+            crate::health::cache_tip_mismatches(
+                "testnet-flights",
+                "GetAddressUtxos",
+                "store_behind"
+            ),
+            before + 1
+        );
+        through_flights(&s, &p, &req, Some(500)).await;
+        lookup_hit(&s, &p, &req).await;
+        let other = frame(b"\x0a\x03t1d");
+        through_flights(&s, &p, &other, None).await;
+        lookup_hit(&s, &p, &other).await;
     }
 }

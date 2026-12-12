@@ -37,7 +37,9 @@
 //!   answer ends the list (no limit, or fewer entries than asked) under an unchanged tip, the
 //!   end index is stored under `{prefix}subtree_end:{protocol}:{tip hash}` (tip-scoped, TTL
 //!   [`TIP_SCOPED_TTL_SECS`](crate::rpc_cache::TIP_SCOPED_TTL_SECS)). A request whose cached
-//!   prefix reaches that index is complete without any upstream call.
+//!   prefix reaches that index is complete without any upstream call. No marker is written
+//!   from an answer of an instance known to be behind that tip (`lwd_endpoints::AnsweredTip`;
+//!   `ohttp_cache_tip_mismatch_total{phase="store_behind"}`).
 //! - **Serving** streams the cached entries from `startIndex` as long as they are consecutive,
 //!   then, unless the end marker says the list is over, fetches the rest from lightwalletd once
 //!   (`startIndex` = first missing index, `maxEntries` = what is left of the client's limit),
@@ -513,6 +515,8 @@ impl SubtreeRootsCache {
             ));
             return;
         }
+        // The tip the instance that answered was last known to have (`lwd_endpoints`).
+        let backend_tip = resp.backend_tip;
         if grpc_status_of(&resp.headers).is_some() {
             let trailers: Vec<(String, String)> = resp
                 .headers
@@ -581,12 +585,20 @@ impl SubtreeRootsCache {
         // during the call: remember where, for this tip.
         let ended =
             grpc_status_of(&trailers) == Some("0") && (max_entries == 0 || count < max_entries);
-        let end = match (ended, index, &tip, self.store.tip_cell().get()) {
+        let mut end = match (ended, index, &tip, self.store.tip_cell().get()) {
             (true, Some(end), Some(before), Some(after)) if before.hash == after.hash => {
                 Some((subtree_end_key(prefix, protocol, &before.hash), end))
             }
             _ => None,
         };
+        // An instance known to be behind the tip may not have the subtrees the last blocks
+        // completed: its end of the list is not remembered for this tip (the roots it sent are
+        // right for their index, and are stored).
+        if end.is_some() && matches!((backend_tip, &tip), (Some(b), Some(t)) if b < t.height) {
+            debug!(network = %self.network, "subtree roots: no end marker from an instance behind the tip");
+            crate::health::record_cache_tip_mismatch(&self.network, RPC, "store_behind");
+            end = None;
+        }
         self.store_roots(protocol, prefix, epoch, writes, end);
         shared.push(FetchItem::Trailers(trailers));
     }
@@ -778,6 +790,8 @@ pub(crate) mod test_support {
         pub roots: Mutex<Vec<Vec<RootEntry>>>,
         pub calls: Mutex<Vec<(u32, u32, u32)>>,
         pub delay: Option<std::time::Duration>,
+        /// The tip its answers say the instance was known to have (`RpcResponse::backend_tip`).
+        pub backend_tip: Mutex<Option<u64>>,
     }
 
     impl FakeRoots {
@@ -786,6 +800,7 @@ pub(crate) mod test_support {
                 roots: Mutex::new(roots),
                 calls: Mutex::new(vec![]),
                 delay: None,
+                backend_tip: Mutex::new(None),
             }
         }
 
@@ -833,6 +848,7 @@ pub(crate) mod test_support {
                 .flat_map(|f| f.to_vec())
                 .collect();
             let delay = self.delay;
+            let backend_tip = *self.backend_tip.lock().unwrap();
             Box::pin(async move {
                 let body = async_stream::stream! {
                     if let Some(d) = delay {
@@ -847,6 +863,7 @@ pub(crate) mod test_support {
                     status: 200,
                     headers: vec![("content-type".to_string(), "application/grpc".to_string())],
                     body: Box::pin(body),
+                    backend_tip,
                 })
             })
         }
@@ -1126,6 +1143,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_instance_behind_the_tip_leaves_no_end_marker() {
+        let rig = Rig::new(Some(10_000), true);
+        let before = crate::health::cache_tip_mismatches("testnet", RPC, "store_behind");
+        *rig.lwd.backend_tip.lock().unwrap() = Some(9_999);
+        let (body, trailers) = collect(&rig.cache, request(0, 0, 0)).await;
+        assert_eq!(body, rig.want(0, 0, 0), "the same answer");
+        assert_eq!(trailers, ok_trailers());
+        settle().await;
+        assert!(rig.store.keys_with(":subtree_end:").is_empty());
+        assert_eq!(
+            crate::health::cache_tip_mismatches("testnet", RPC, "store_behind"),
+            before + 1
+        );
+        // The roots it sent are stored; the tail is asked for again.
+        collect(&rig.cache, request(0, 0, 0)).await;
+        assert_eq!(rig.lwd.calls(), vec![(0, 0, 0), (10, 0, 0)]);
+        settle().await;
+        // An instance at the tip: the end is remembered, no further call.
+        *rig.lwd.backend_tip.lock().unwrap() = Some(10_000);
+        collect(&rig.cache, request(0, 0, 0)).await;
+        settle().await;
+        assert_eq!(
+            rig.store.get(&rig.end_key(0)),
+            Some(Bytes::copy_from_slice(&10u32.to_be_bytes()))
+        );
+        collect(&rig.cache, request(0, 0, 0)).await;
+        assert_eq!(rig.lwd.calls().len(), 3);
+    }
+
+    #[tokio::test]
     async fn a_tip_moving_during_the_fetch_leaves_no_marker() {
         let store = Arc::new(MemStore::default());
         store.tip.set(Tip {
@@ -1136,6 +1183,7 @@ mod tests {
             roots: std::sync::Mutex::new(vec![vec![(1000, block_hash(1000, 0))], vec![]]),
             calls: std::sync::Mutex::new(vec![]),
             delay: Some(std::time::Duration::from_millis(50)),
+            backend_tip: std::sync::Mutex::new(None),
         });
         let cache = Arc::new(SubtreeRootsCache::new(
             store.clone(),
@@ -1351,6 +1399,7 @@ mod tests {
             ]),
             calls: std::sync::Mutex::new(vec![]),
             delay: Some(std::time::Duration::from_millis(50)),
+            backend_tip: std::sync::Mutex::new(None),
         });
         let cache = Arc::new(SubtreeRootsCache::new(
             store.clone(),

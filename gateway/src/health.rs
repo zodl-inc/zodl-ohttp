@@ -970,6 +970,9 @@ pub fn init_metrics() {
         &*OHTTP_REPLAY_WAIT_SATURATED_TOTAL,
         &*OHTTP_EPOCH_BUMP_SEEN_AT_PEER_TOTAL,
         &*OHTTP_LWD_HEDGES_TOTAL,
+        &*OHTTP_LWD_TIP_PICKS_TOTAL,
+        &*OHTTP_LWD_TIP_POLLS_TOTAL,
+        &*OHTTP_LWD_TIP_LEARNED_TOTAL,
         &*OHTTP_LWD_MEMPOOL_NO_HEAD_TOTAL,
         &*OHTTP_CACHE_TIP_MISMATCH_TOTAL,
         &*OHTTP_LWD_UNSENT_RETRIES_TOTAL,
@@ -985,6 +988,7 @@ pub fn init_metrics() {
         &*OHTTP_REPLAY_LOCAL_FALLBACK,
         &*OHTTP_CHAIN_TIP_AGE_SECONDS,
         &*OHTTP_CHAIN_TIP_TIME_AHEAD_SECONDS,
+        &*OHTTP_LWD_BACKEND_TIP_LAG_BLOCKS,
         &*OHTTP_PERMANENT_STORE_REPLICA,
     ] {
         REGISTRY.register(Box::new(g.clone())).ok();
@@ -2183,10 +2187,122 @@ pub fn record_lwd_timeout(network: &str, class: &str, phase: &str) {
 
 lazy_static::lazy_static! {
     static ref OHTTP_LWD_HEDGES_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_lwd_hedges_total", "Hedged lightwalletd reads (lwd_endpoints): event started (a read without a head after LWD_HEDGE_DELAY_MS was sent to another instance as well), won (the hedge's head came first), no_permit (no hedge: LWD_HEDGE_MAX_INFLIGHT hedges in flight), rate_limited (no hedge: six or more hedges in the last minute already, and one more would exceed one in ten of its hedgeable reads), loser_skipped (an instance lost its second or a later hedge in a row and is skipped for a while), loser_detached (the attempt that lost the race runs to its end in a task of its own, its answer discarded), loser_cancelled (the attempt that lost the race was cancelled: as many detached ones as LWD_HEDGE_MAX_INFLIGHT were running), loser_expired (a detached one was cut by its head deadline or by the bound on reading its body)"),
+        Opts::new("ohttp_lwd_hedges_total", "Hedged lightwalletd reads (lwd_endpoints): event started (a read without a head after LWD_HEDGE_DELAY_MS was sent to another instance as well), won (the hedge's head came first), no_permit (no hedge: LWD_HEDGE_MAX_INFLIGHT hedges in flight), rate_limited (no hedge: six or more hedges in the last minute already, and one more would exceed one in ten of its hedgeable reads), loser_skipped (an instance lost its second or a later hedge in a row and is skipped for a while), loser_detached (the attempt that lost the race runs to its end in a task of its own, its answer discarded), loser_cancelled (the attempt that lost the race was cancelled: as many detached ones as LWD_HEDGE_MAX_INFLIGHT were running), loser_expired (a detached one was cut by its head deadline or by the bound on reading its body), below_ignored (the hedge of a read of a height only the first attempt's instance is known to have, sent to an instance within LWD_TIP_READ_SLACK_BLOCKS below it, answered an error head while the first attempt still ran: ignored, the call waits for the first attempt)"),
         &["network", "event"]
     )
     .unwrap();
+}
+
+lazy_static::lazy_static! {
+    static ref OHTTP_LWD_TIP_PICKS_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_lwd_tip_picks_total", "Instances of LWD_ENDPOINTS chosen by their known tips (LWD_TIP_AWARE). attempt: first, hedge, retry. choice: at_height (among the instances known to have the height the read names; for GetLightdInfo and GetLatestTreeState, the chain follower's tip height, else above it), highest (among those with the highest known tip: a read of the tip, also to those at most LWD_TIP_READ_SLACK_BLOCKS below it, the hedge or retry of a read that names no height, a read of a height none of the instances it can go to is known to have, or the hedge of a read of one answer of a height only the first attempt's instance is known to have, to one at most LWD_TIP_READ_SLACK_BLOCKS below that height), none_at_height (attempt hedge only: not hedged, the first attempt is at an instance known to have the height, whose latest poll did not fail, and no other one is known to have it or, for a read of one answer, to be within LWD_TIP_READ_SLACK_BLOCKS below it). Choices the tips did not take part in (no known tip, the first attempt of a read that needs no height, a single candidate, every candidate qualifies) are not counted"),
+        &["network", "attempt", "choice"]
+    )
+    .unwrap();
+    static ref OHTTP_LWD_TIP_POLLS_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_lwd_tip_polls_total", "GetLatestBlock tip polls of the LWD_ENDPOINTS instances (LWD_TIP_POLL_MS), per address and round. result: ok (the instance's tip was recorded), failed (no answer in time, an error, or an answer without a height: the instance keeps its last known tip until that is older than three poll intervals, at least 5 s, and then has no known tip)"),
+        &["network", "result"]
+    )
+    .unwrap();
+    static ref OHTTP_LWD_TIP_LEARNED_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_lwd_tip_learned_total", "Answers of an LWD_ENDPOINTS instance (LWD_TIP_AWARE) that raised its known tip between tip polls: a GetLatestBlock answer or a block of GetBlock or GetBlockRange (the chain follower's fetches included) at a height above the tip its last poll, not yet aged out, found; counted when the answer has been read"),
+        &["network"]
+    )
+    .unwrap();
+    static ref OHTTP_LWD_BACKEND_TIP_LAG_BLOCKS: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_lwd_backend_tip_lag_blocks", "Blocks each LWD_ENDPOINTS instance's known tip is behind the highest known tip, after the last tip poll; -1 while its tip is not known (no answer yet, or none for three poll intervals, at least 5 s). position: the instance's index in the sorted list of resolved addresses (never the address itself). Not set while the name resolves to a single address"),
+        &["network", "position"]
+    )
+    .unwrap();
+}
+
+/// `attempt`: first | hedge | retry; `choice`: at_height | highest | none_at_height.
+pub fn record_lwd_tip_pick(network: &str, attempt: &str, choice: &str) {
+    OHTTP_LWD_TIP_PICKS_TOTAL
+        .with_label_values(&[network, attempt, choice])
+        .inc();
+}
+
+#[cfg(test)]
+pub fn lwd_tip_picks(network: &str, attempt: &str, choice: &str) -> u64 {
+    OHTTP_LWD_TIP_PICKS_TOTAL
+        .with_label_values(&[network, attempt, choice])
+        .get()
+}
+
+/// An answer raised an instance's known tip (`lwd_endpoints::TipWitness`).
+pub fn record_lwd_tip_learned(network: &str) {
+    OHTTP_LWD_TIP_LEARNED_TOTAL
+        .with_label_values(&[network])
+        .inc();
+}
+
+#[cfg(test)]
+pub fn lwd_tip_learned(network: &str) -> u64 {
+    OHTTP_LWD_TIP_LEARNED_TOTAL
+        .with_label_values(&[network])
+        .get()
+}
+
+/// `result`: ok | failed.
+pub fn record_lwd_tip_poll(network: &str, result: &str) {
+    OHTTP_LWD_TIP_POLLS_TOTAL
+        .with_label_values(&[network, result])
+        .inc();
+}
+
+#[cfg(test)]
+pub fn lwd_tip_polls(network: &str, result: &str) -> u64 {
+    OHTTP_LWD_TIP_POLLS_TOTAL
+        .with_label_values(&[network, result])
+        .get()
+}
+
+/// The lag of each instance, by position (`-1`: unknown), set in place; positions beyond `lags`
+/// of an earlier, longer list are removed.
+pub fn set_lwd_backend_tip_lag(network: &str, lags: &[i64]) {
+    let mut positions = LWD_TIP_LAG_POSITIONS.lock();
+    for (position, lag) in lags.iter().enumerate() {
+        OHTTP_LWD_BACKEND_TIP_LAG_BLOCKS
+            .with_label_values(&[network, &position.to_string()])
+            .set(*lag);
+    }
+    let before = positions
+        .insert(network.to_string(), lags.len())
+        .unwrap_or(0);
+    for position in lags.len()..before {
+        let _ =
+            OHTTP_LWD_BACKEND_TIP_LAG_BLOCKS.remove_label_values(&[network, &position.to_string()]);
+    }
+}
+
+/// The number of positions set per network in `ohttp_lwd_backend_tip_lag_blocks`.
+static LWD_TIP_LAG_POSITIONS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Remove every position of `network` from `ohttp_lwd_backend_tip_lag_blocks`.
+pub fn clear_lwd_backend_tip_lag(network: &str) {
+    set_lwd_backend_tip_lag(network, &[]);
+}
+
+#[cfg(test)]
+pub fn lwd_backend_tip_lag(network: &str, position: usize) -> Option<i64> {
+    use prometheus::core::Collector;
+    OHTTP_LWD_BACKEND_TIP_LAG_BLOCKS
+        .collect()
+        .iter()
+        .flat_map(|family| family.get_metric())
+        .find(|m| {
+            let labels = m.get_label();
+            labels
+                .iter()
+                .any(|l| l.get_name() == "network" && l.get_value() == network)
+                && labels
+                    .iter()
+                    .any(|l| l.get_name() == "position" && l.get_value() == position.to_string())
+        })
+        .map(|m| m.get_gauge().get_value() as i64)
 }
 
 lazy_static::lazy_static! {
@@ -2257,7 +2373,7 @@ lazy_static::lazy_static! {
 
 lazy_static::lazy_static! {
     static ref OHTTP_CACHE_TIP_MISMATCH_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_cache_tip_mismatch_total", "Tip-scoped answers (GetLightdInfo, GetLatestTreeState) not at the tip of their key: phase store (not cached), lookup (a stored entry deleted and fetched again; the request counts as a miss in ohttp_cache_requests_total)"),
+        Opts::new("ohttp_cache_tip_mismatch_total", "Tip-scoped answers not at the tip of their key: phase store (a GetLightdInfo or GetLatestTreeState answer that names another position: not cached), store_behind (an answer without a chain position from an instance whose known tip is below the tip of its key: not cached; for GetSubtreeRoots also an end of the per-entry list not remembered), lookup (a stored entry deleted and fetched again; the request counts as a miss in ohttp_cache_requests_total)"),
         &["network", "rpc", "phase"]
     )
     .unwrap();

@@ -172,6 +172,10 @@ pub struct RpcResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: BoxStream<'static, Result<UpFrame>>,
+    /// The tip the instance that gave this answer was last known to have
+    /// (`lwd_endpoints::AnsweredTip`); None when it is not known, and on the copies of a shared
+    /// call ([`RpcFlights`] hands it to `on_complete` instead).
+    pub backend_tip: Option<u64>,
 }
 
 /// Where RPCs are sent: lightwalletd, or a fake in tests.
@@ -207,8 +211,9 @@ pub struct RpcFlights {
     network: String,
 }
 
-/// The collected response handed to the cache on a clean end.
-pub type OnComplete = Box<dyn FnOnce(crate::ohttp::InnerResponse) + Send + 'static>;
+/// The collected response handed to the cache on a clean end, with the tip the instance that
+/// gave it was last known to have ([`RpcResponse::backend_tip`]).
+pub type OnComplete = Box<dyn FnOnce(crate::ohttp::InnerResponse, Option<u64>) + Send + 'static>;
 
 impl RpcFlights {
     pub fn new(source: Arc<dyn RpcSource>, network: String) -> Self {
@@ -286,6 +291,7 @@ impl RpcFlights {
                             }
                         };
                         let status = resp.status;
+                        let backend_tip = resp.backend_tip;
                         let headers = resp.headers.clone();
                         shared.push(RpcItem::Head(status, headers.clone()));
                         let mut body = resp.body;
@@ -322,11 +328,14 @@ impl RpcFlights {
                             if let Some(f) = on_complete {
                                 let mut all = headers;
                                 all.extend(trailers);
-                                f(crate::ohttp::InnerResponse {
-                                    status,
-                                    headers: all,
-                                    body: collected,
-                                });
+                                f(
+                                    crate::ohttp::InnerResponse {
+                                        status,
+                                        headers: all,
+                                        body: collected,
+                                    },
+                                    backend_tip,
+                                );
                             }
                         }
                     })
@@ -352,6 +361,7 @@ impl RpcFlights {
                     status,
                     headers,
                     body: Box::pin(body),
+                    backend_tip: None,
                 })
             }
             Some(RpcItem::Failed(e)) => Err(anyhow::anyhow!(e)),
@@ -398,6 +408,7 @@ mod tests {
                     status: 200,
                     headers: vec![("content-type".to_string(), "application/grpc".to_string())],
                     body: Box::pin(stream),
+                    backend_tip: None,
                 })
             })
         }
@@ -433,7 +444,7 @@ mod tests {
                     b"body".to_vec(),
                     None,
                     1024,
-                    Some(Box::new(move |r| {
+                    Some(Box::new(move |r, _| {
                         assert_eq!(r.body, b"body-tail");
                         assert_eq!(r.header("grpc-status"), Some("0"));
                         stored.fetch_add(1, Ordering::SeqCst);
@@ -527,7 +538,7 @@ mod tests {
                 vec![7u8; 100],
                 None,
                 50,
-                Some(Box::new(move |_| {
+                Some(Box::new(move |_, _| {
                     s.fetch_add(1, Ordering::SeqCst);
                 })),
             )
@@ -562,5 +573,74 @@ mod tests {
         );
         assert!(a.is_err());
         assert!(b.is_err());
+    }
+
+    /// Answers every call with `answer` and the backend tip `tip`.
+    pub struct Tipped {
+        pub tip: Option<u64>,
+        pub answer: Vec<u8>,
+        pub delay: std::time::Duration,
+    }
+
+    impl RpcSource for Tipped {
+        fn call(
+            &self,
+            _path: String,
+            _body: Vec<u8>,
+            _request_id: Option<uuid::Uuid>,
+        ) -> BoxFuture<'static, Result<RpcResponse>> {
+            let (tip, answer, delay) = (self.tip, self.answer.clone(), self.delay);
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                let stream = async_stream::stream! {
+                    yield Ok(UpFrame::Data(Bytes::from(answer)));
+                    yield Ok(UpFrame::Trailers(vec![("grpc-status".to_string(), "0".to_string())]));
+                };
+                Ok(RpcResponse {
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "application/grpc".to_string())],
+                    body: Box::pin(stream),
+                    backend_tip: tip,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_backend_tip_reaches_the_write_path_once() {
+        let src = Arc::new(Tipped {
+            tip: Some(41),
+            answer: b"answer".to_vec(),
+            delay: std::time::Duration::from_millis(50),
+        });
+        let flights = Arc::new(RpcFlights::new(src, "testnet".to_string()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let call = |f: Arc<RpcFlights>, seen: Arc<Mutex<Vec<Option<u64>>>>| async move {
+            let resp = f
+                .call(
+                    "GetAddressUtxos",
+                    "/x/GetAddressUtxos",
+                    b"q".to_vec(),
+                    None,
+                    1024,
+                    Some(Box::new(move |r, tip| {
+                        assert_eq!(r.body, b"answer");
+                        seen.lock().unwrap().push(tip);
+                    })),
+                )
+                .await
+                .unwrap();
+            // The copies a caller reads do not carry it: the write path has it.
+            assert_eq!(resp.backend_tip, None);
+            collect(resp).await
+        };
+        let (a, b) = tokio::join!(
+            call(flights.clone(), seen.clone()),
+            call(flights.clone(), seen.clone())
+        );
+        assert_eq!(a.0, b"answer");
+        assert_eq!(b.0, b"answer");
+        // Only the leader's write path runs, with the tip of the instance that answered.
+        assert_eq!(*seen.lock().unwrap(), vec![Some(41)]);
     }
 }

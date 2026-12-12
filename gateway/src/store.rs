@@ -75,13 +75,23 @@ impl TipCell {
     }
 
     /// Set `tip` as seen at `at` (not now): it goes stale [`TIP_STALE_AFTER`] after `at`.
+    /// A tip other than the last one (a new block or a reorg) also starts a round of the
+    /// lightwalletd tip poll at once (`lwd_endpoints::poll_tips_now`). Its height is what the
+    /// choice of a lightwalletd instance for a read the cache checks against its key's tip
+    /// looks for (`lwd_endpoints::note_chain_tip`), until it goes stale.
     pub fn set_at(&self, tip: Tip, at: tokio::time::Instant) {
+        let changed = self.inner.load().as_ref().is_none_or(|v| v.0 != tip);
+        crate::lwd_endpoints::note_chain_tip(Some((tip.height, (at + TIP_STALE_AFTER).into_std())));
         self.inner.store(Some(Arc::new((tip, at))));
+        if changed {
+            crate::lwd_endpoints::poll_tips_now();
+        }
     }
 
     /// Forget the tip (unknown until the next `set`).
     pub fn clear(&self) {
         self.inner.store(None);
+        crate::lwd_endpoints::note_chain_tip(None);
     }
 }
 
@@ -403,6 +413,40 @@ pub enum Validity {
     Stale,
     /// Inside the window with no index entry (cold index, evicted key): do not serve, keep it.
     Unknown,
+}
+
+#[cfg(test)]
+mod tip_cell_tests {
+    use super::*;
+
+    fn polls() -> u64 {
+        crate::lwd_endpoints::tests::POLL_TIPS_NOW.with(|n| n.get())
+    }
+
+    #[test]
+    fn a_new_tip_starts_a_poll_round_and_the_same_tip_does_not() {
+        let cell = TipCell::new();
+        let tip = |height, hash: u8| Tip {
+            height,
+            hash: vec![hash; 32],
+        };
+        let start = polls();
+        cell.set(tip(100, 1));
+        assert_eq!(polls(), start + 1, "the first tip");
+        cell.set(tip(100, 1));
+        cell.set_at(
+            tip(100, 1),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        );
+        assert_eq!(polls(), start + 1, "the same tip again (refreshed)");
+        cell.set(tip(100, 2));
+        assert_eq!(polls(), start + 2, "the same height on another chain");
+        cell.set(tip(101, 3));
+        assert_eq!(polls(), start + 3, "a new block");
+        cell.clear();
+        cell.set(tip(101, 3));
+        assert_eq!(polls(), start + 4, "after a clear");
+    }
 }
 
 #[cfg(test)]

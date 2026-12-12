@@ -187,9 +187,13 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
         connect_timeout_ms = lwd_transport.connect_timeout.as_millis() as u64,
         hedge_delay = ?lwd_transport.hedge_delay,
         hedge_max_inflight = lwd_transport.hedge_max_inflight,
-        "lightwalletd instances (LWD_ENDPOINTS, LWD_CONNECT_TIMEOUT_MS, LWD_HEDGE_DELAY_MS, LWD_HEDGE_MAX_INFLIGHT)"
+        tip_aware = lwd_transport.tip_aware,
+        tip_poll_ms = lwd_transport.tip_poll.map_or(0, |d| d.as_millis() as u64),
+        tip_read_slack_blocks = lwd_transport.tip_read_slack,
+        "lightwalletd instances (LWD_ENDPOINTS, LWD_CONNECT_TIMEOUT_MS, LWD_HEDGE_DELAY_MS, LWD_HEDGE_MAX_INFLIGHT, LWD_TIP_AWARE, LWD_TIP_POLL_MS, LWD_TIP_READ_SLACK_BLOCKS)"
     );
     lwd_endpoints::init(lwd_transport);
+    lwd_endpoints::spawn_tip_poller(&config.network);
     let lwd_error_policy = health::LwdErrorPolicy::from_env()?;
     info!(
         ratio = lwd_error_policy.ratio,
@@ -3673,14 +3677,17 @@ async fn handle_ohttp_request(
     let on_complete: Option<singleflight::OnComplete> = match (state.cache.clone(), cache_miss) {
         (Some(cache), Some(ticket)) => {
             let path = inner_request.path.clone();
-            Some(Box::new(move |resp: ohttp::InnerResponse| {
-                tokio::spawn(async move {
-                    match bincode::serialize(&resp) {
-                        Ok(bytes) => cache.store(ticket, &bytes).await,
-                        Err(e) => warn!(path, error = %e, "cache serialization error"),
-                    }
-                });
-            }))
+            Some(rpc_cache::on_answer(
+                ticket,
+                move |ticket, resp: ohttp::InnerResponse| {
+                    tokio::spawn(async move {
+                        match bincode::serialize(&resp) {
+                            Ok(bytes) => cache.store(ticket, &bytes).await,
+                            Err(e) => warn!(path, error = %e, "cache serialization error"),
+                        }
+                    });
+                },
+            ))
         }
         _ => None,
     };

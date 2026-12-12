@@ -1652,7 +1652,7 @@ async fn forward_to_backend_internal(
     // Use a TLS-capable client for https:// backends and an h2c client for http:// upstreams.
     // The client was decided with the target (`UpstreamClient`); a `require_pq` alias has only
     // the hybrid-only one.
-    let http_response = if client == UpstreamClient::Dynamic {
+    let mut http_response = if client == UpstreamClient::Dynamic {
         // Dynamic hosts: the client whose resolver hands out public addresses only.
         timeout(overall, dynamic_backend_client().request(http_request))
             .await
@@ -1686,6 +1686,9 @@ async fn forward_to_backend_internal(
         }
     };
 
+    // The heights an answer of an own lightwalletd instance names raise its known tip
+    // (`lwd_endpoints::TipWitness`; empty for every other answer).
+    let mut witness = crate::lwd_endpoints::take_tip_witness(&mut http_response);
     let mut status = http_response.status().as_u16();
     let mut headers: Vec<(String, String)> = http_response
         .headers()
@@ -1748,6 +1751,7 @@ async fn forward_to_backend_internal(
                             ));
                         }
                     }
+                    witness.observe(&data);
                     body_bytes.extend_from_slice(&data);
                 }
                 Err(frame) => {
@@ -2277,7 +2281,7 @@ pub async fn forward_to_backend_stream_in(
     // (c) A backend that takes >25s to send headers is effectively unavailable.
     // The client was decided with the target (`UpstreamClient`); a `require_pq` alias has only
     // the hybrid-only one.
-    let http_response = if client == UpstreamClient::Dynamic {
+    let mut http_response = if client == UpstreamClient::Dynamic {
         // Dynamic hosts: the client whose resolver hands out public addresses only.
         timeout(overall, dynamic_backend_client().request(http_request))
             .await
@@ -2311,6 +2315,9 @@ pub async fn forward_to_backend_stream_in(
         }
     };
 
+    // The heights an answer of an own lightwalletd instance names raise its known tip
+    // (`lwd_endpoints::TipWitness`; empty for every other answer).
+    let mut witness = crate::lwd_endpoints::take_tip_witness(&mut http_response);
     let status = http_response.status().as_u16();
     let headers: Vec<(String, String)> = http_response
         .headers()
@@ -2439,6 +2446,7 @@ pub async fn forward_to_backend_stream_in(
                                     last_bytes.drain(0..last_bytes.len() - 4);
                                 }
                             }
+                            witness.observe(&data);
                             yield Ok(UpFrame::Data(data));
                         }
                         Err(frame) => {
