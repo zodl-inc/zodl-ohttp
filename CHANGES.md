@@ -21,6 +21,41 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- Tip-aware choice of the lightwalletd instance (`lwd_tip_aware`, default on, with
+  `LWD_ENDPOINTS` only): instances that publish a new tip at different times no longer get
+  reads of a height they do not have yet. Every `lwd_tip_poll_ms` (default 250, `100` to
+  `10000`; `0`: no poll), and once more as soon as the chain follower's tip changes, each
+  resolved address is sent one `GetLatestBlock` and the height it answers is kept as its
+  known tip for three poll intervals (at least 5 s); nothing is polled, and no tip kept, while
+  the name resolves to one address. Between polls, a `GetLatestBlock` answer or a block of
+  `GetBlock` or `GetBlockRange` (the chain follower's fetches included) raises its instance's
+  known tip, when a poll found one that has not aged out (never lowers it, never makes one
+  known, never extends its age). A read that names a height goes to an instance known to have it, else to
+  one with the highest known tip; its retry to another instance known to have it, else to the
+  other one with the highest known tip, and so does its hedge, except when the first attempt
+  is at the only instance known to have the height: then, for a read of one answer (not a block
+  range), the hedge goes to the other one with the highest known tip only if that is at most
+  `lwd_tip_read_slack_blocks` (default 1, `0` to `10`) below the height, and an error head from
+  it does not win the race; no hedge is held back while the latest poll of the first
+  attempt's instance failed. `GetLightdInfo` and `GetLatestTreeState` go to an instance known
+  to be at the chain follower's tip when one is, else to one above it. Other reads of the tip
+  and answers that reflect the instance's tip go to an instance at most
+  `lwd_tip_read_slack_blocks` below the highest known tip, their retry and (where they are
+  hedged) their hedge likewise among the others; other reads are sent at random as before,
+  their hedge and retry to the other one with the highest known tip. Where the tips leave more
+  than one instance, the one with fewer attempts in flight (the mempool long poll not counted)
+  of two drawn at random takes the read. Calls that are not reads keep the random choice. With no tip known the choice is
+  random, as with the switch off; ejection after a failure and the hedge caps are unchanged. A
+  tip-scoped answer without a chain position from an instance known to be behind the tip of
+  its cache key (when the call was sent or when it answered) is not cached, nor is the end of
+  a per-entry `GetSubtreeRoots` list remembered for that tip
+  (`ohttp_cache_tip_mismatch_total{phase="store_behind"}`). With `lwd_tip_aware` on and
+  `LWD_ENDPOINTS` set, a fixed `lwd_hedge_delay_ms` below `lwd_tip_poll_ms` is refused at
+  startup (a configuration that sets one below 250 ms needs a change). New metrics
+  `ohttp_lwd_tip_picks_total{network, attempt, choice}`,
+  `ohttp_lwd_tip_polls_total{network, result}`, `ohttp_lwd_tip_learned_total{network}` and
+  `ohttp_lwd_backend_tip_lag_blocks{network, position}` (by position in the address list,
+  never by address), and the event `below_ignored` of `ohttp_lwd_hedges_total`.
 - The version 2 envelope can carry the version 2 relay weights object: with
   `configs_v2_relay_weights_file` (a deployment setting, only with the version 2 key pair) the
   object that file holds goes into the envelope of every slot signed while it is read and its

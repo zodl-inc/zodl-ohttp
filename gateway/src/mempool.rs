@@ -377,6 +377,7 @@ mod tests {
                     status: 200,
                     headers: vec![("content-type".to_string(), "application/grpc".to_string())],
                     body: Box::pin(body),
+                    backend_tip: None,
                 })
             })
         }

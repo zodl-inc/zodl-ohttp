@@ -302,6 +302,17 @@ pub fn lwd_uri(addr: &str, path: &str) -> Result<hyper::Uri> {
 }
 
 async fn call_lwd(config: &Config, path: &str, body: Vec<u8>) -> Result<InnerResponse> {
+    call_lwd_via(config, path, body, None).await
+}
+
+/// [`call_lwd`], sent through `via` when given (an own lightwalletd call to those instances)
+/// instead of `lwd_endpoints::request`.
+async fn call_lwd_via(
+    config: &Config,
+    path: &str,
+    body: Vec<u8>,
+    via: Via<'_>,
+) -> Result<InnerResponse> {
     use axum::body::Bytes;
     // The gateway's own call: a fresh request id for lightwalletd's logs.
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -326,11 +337,20 @@ async fn call_lwd(config: &Config, path: &str, body: Vec<u8>) -> Result<InnerRes
         pooled: pooled().is_some(),
         may_hedge: true,
     };
-    let resp = match crate::lwd_endpoints::request(req, opts).await {
+    let sent = match via {
+        None => crate::lwd_endpoints::request(req, opts).await,
+        Some((set, hedging)) => {
+            crate::lwd_endpoints::request_with(req, opts, true, Some(set), hedging).await
+        }
+    };
+    let mut resp = match sent {
         Ok(r) => r,
         Err(crate::lwd_endpoints::RequestError::Timeout) => return Err(anyhow!("LWD timeout")),
         Err(e) => return Err(anyhow!("HTTP: {e}")),
     };
+    // The height the answer names raises its instance's known tip (the chain follower's
+    // `GetLatestBlock` among them) once the body is read.
+    let mut witness = crate::lwd_endpoints::take_tip_witness(&mut resp);
 
     let status = resp.status().as_u16();
     let mut headers: Vec<(String, String)> = resp
@@ -353,7 +373,10 @@ async fn call_lwd(config: &Config, path: &str, body: Vec<u8>) -> Result<InnerRes
         }
         match timeout(remaining, body_out.frame()).await {
             Ok(Some(Ok(frame))) => match frame.into_data() {
-                Ok(data) => body_bytes.extend_from_slice(&data),
+                Ok(data) => {
+                    witness.observe(&data);
+                    body_bytes.extend_from_slice(&data)
+                }
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
                         for (k, v) in trailers.iter() {
@@ -382,6 +405,11 @@ async fn call_lwd(config: &Config, path: &str, body: Vec<u8>) -> Result<InnerRes
 
 /// Call `GetLatestBlock` and return the current chain-tip (height, hash).
 pub async fn fetch_latest_block(config: &Config) -> Result<(u64, Vec<u8>)> {
+    fetch_latest_block_via(config, None).await
+}
+
+/// [`fetch_latest_block`], sent through `via` when given ([`call_lwd_via`]).
+async fn fetch_latest_block_via(config: &Config, via: Via<'_>) -> Result<(u64, Vec<u8>)> {
     use prost::Message;
 
     // BlockID proto definition (matches cache.rs)
@@ -393,10 +421,11 @@ pub async fn fetch_latest_block(config: &Config) -> Result<(u64, Vec<u8>)> {
         hash: Vec<u8>,
     }
 
-    let resp = call_lwd(
+    let resp = call_lwd_via(
         config,
         "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock",
         grpc_wrap(&[]),
+        via,
     )
     .await?;
 
@@ -1254,6 +1283,139 @@ mod tests {
         assert!(start.elapsed() >= std::time::Duration::from_millis(2900));
     }
 
+    #[tokio::test]
+    async fn an_answer_names_the_tip_of_the_instance_that_gave_it() {
+        use crate::lwd_endpoints::{tests as endpoints, EndpointSet};
+        let config = test_config();
+        let utxos = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxos";
+        let (a, _) = endpoints::answering().await;
+        let (b, _) = endpoints::answering().await;
+        let now = std::time::Instant::now();
+        async fn call(
+            config: &crate::config::Config,
+            set: &EndpointSet,
+            path: &str,
+            opts: super::StreamOpts,
+        ) -> (u16, Option<u64>) {
+            let (status, _, _, tip) = super::call_lwd_stream_via(
+                config,
+                path,
+                super::grpc_wrap(&[]),
+                None,
+                Vec::new(),
+                opts,
+                Some((set, None)),
+            )
+            .await
+            .unwrap();
+            (status, tip)
+        }
+        // The switch on, both tips known: the answer carries the tip.
+        let set = EndpointSet::fixed(vec![a, b])
+            .with_tip_aware(true)
+            .with_tip_max_age(std::time::Duration::from_secs(3600));
+        set.record_tip(a, 499, now);
+        set.record_tip(b, 499, now);
+        let (_, tip) = call(&config, &set, utxos, opts_for(utxos)).await;
+        assert_eq!(tip, Some(499));
+        // The switch off: none.
+        let off = EndpointSet::fixed(vec![a, b]);
+        off.record_tip(a, 499, now);
+        off.record_tip(b, 499, now);
+        let (_, tip) = call(&config, &off, utxos, opts_for(utxos)).await;
+        assert_eq!(tip, None);
+        // A mempool stream without a head in time (answered as an empty mempool): none.
+        let mempool = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetMempoolStream";
+        let (h1, _) = endpoints::hanging().await;
+        let (h2, _) = endpoints::hanging().await;
+        let hung = EndpointSet::fixed(vec![h1, h2])
+            .with_tip_aware(true)
+            .with_tip_max_age(std::time::Duration::from_secs(3600));
+        hung.record_tip(h1, 499, now);
+        hung.record_tip(h2, 499, now);
+        let opts = super::StreamOpts {
+            head: Some(std::time::Duration::from_millis(300)),
+            ..opts_for(mempool)
+        };
+        let (status, tip) = call(&config, &hung, mempool, opts).await;
+        assert_eq!(status, 200);
+        assert_eq!(tip, None);
+    }
+
+    #[tokio::test]
+    async fn the_follower_s_fetches_raise_the_tip_of_the_instance_that_served_them() {
+        use crate::lwd_endpoints::{tests as endpoints, EndpointSet};
+        use futures_util::StreamExt;
+        let mut config = test_config();
+        // A label of its own: the counter below is read as a difference.
+        config.network = "test-tip-follower".to_string();
+        let network = config.network.clone();
+        let now = std::time::Instant::now();
+        let pair = |a, b| {
+            let set = EndpointSet::fixed(vec![a, b])
+                .with_tip_aware(true)
+                .with_tip_max_age(std::time::Duration::from_secs(3600));
+            set.record_tip(a, 100, now);
+            set.record_tip(b, 100, now);
+            set
+        };
+        let one_at = |set: &EndpointSet, a, b, height| {
+            let tips = (set.known_tip(a), set.known_tip(b));
+            tips == (Some(height), Some(100)) || tips == (Some(100), Some(height))
+        };
+        let before = crate::health::lwd_tip_learned(&network);
+        // The follower's GetLatestBlock (`ChainSource::latest`): the instance that answered
+        // is known at the new tip at once, without waiting for the next tip poll.
+        let latest = crate::rpc_cache::grpc_block_id(101, &[0xaa; 32]);
+        let (a, _) = endpoints::body_server(latest.clone()).await;
+        let (b, _) = endpoints::body_server(latest).await;
+        let set = pair(a, b);
+        let (height, _) = super::fetch_latest_block_via(&config, Some((&set, None)))
+            .await
+            .unwrap();
+        assert_eq!(height, 101);
+        assert!(one_at(&set, a, b, 101));
+        // Its GetBlockRange of the new blocks (`ChainSource::blocks`), read as a stream: once
+        // the stream has been read.
+        let path = crate::block_cache::GET_BLOCK_RANGE_PATH;
+        let mut blocks = endpoints::compact_block(101, 0);
+        blocks.extend(endpoints::compact_block(102, 0));
+        let (a, _) = endpoints::body_server(blocks.clone()).await;
+        let (b, _) = endpoints::body_server(blocks).await;
+        let set = pair(a, b);
+        let (status, _, stream, _) = super::call_lwd_stream_via(
+            &config,
+            path,
+            crate::block_cache::BlockRangeRequest::grpc_body(101, 102, &[]),
+            None,
+            Vec::new(),
+            opts_for(path),
+            Some((&set, None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        let frames: Vec<_> = stream.collect().await;
+        assert!(frames.iter().all(|f| f.is_ok()));
+        assert!(one_at(&set, a, b, 102));
+        assert_eq!(crate::health::lwd_tip_learned(&network), before + 2);
+        // The switch off: nothing is learned.
+        let off = EndpointSet::fixed(vec![a, b]);
+        let (_, _, stream, _) = super::call_lwd_stream_via(
+            &config,
+            path,
+            crate::block_cache::BlockRangeRequest::grpc_body(101, 102, &[]),
+            None,
+            Vec::new(),
+            opts_for(path),
+            Some((&off, None)),
+        )
+        .await
+        .unwrap();
+        let _: Vec<_> = stream.collect().await;
+        assert_eq!(crate::health::lwd_tip_learned(&network), before + 2);
+    }
+
     fn test_config() -> crate::config::Config {
         crate::config::Config {
             port: 8080,
@@ -1430,7 +1592,9 @@ pub const BUSY_HEAVY: &str = "lightwalletd concurrency limit reached (heavy call
 ///
 /// `request_id` is forwarded as `X-Request-Id` and `grpc-request-id` so gateway and lightwalletd
 /// logs can be matched (a fresh one for the gateway's own calls); `client_headers` are the
-/// Client's gRPC request metadata ([`client_grpc_headers`]).
+/// Client's gRPC request metadata ([`client_grpc_headers`]). The gateway itself uses
+/// [`call_lwd_stream_answered`].
+#[cfg(test)]
 pub async fn call_lwd_stream_with(
     config: &Config,
     path: &str,
@@ -1442,6 +1606,52 @@ pub async fn call_lwd_stream_with(
     u16,
     Vec<(String, String)>,
     impl futures_util::Stream<Item = Result<crate::chunked_stream::UpFrame>> + Send + 'static,
+)> {
+    let (status, headers, stream, _) =
+        call_lwd_stream_answered(config, path, body, request_id, client_headers, opts).await?;
+    Ok((status, headers, stream))
+}
+
+/// [`call_lwd_stream_with`], and the tip the instance that answered was last known to have
+/// (`lwd_endpoints::AnsweredTip`; None when it is not known).
+pub async fn call_lwd_stream_answered(
+    config: &Config,
+    path: &str,
+    body: Vec<u8>,
+    request_id: Option<uuid::Uuid>,
+    client_headers: Vec<(String, String)>,
+    opts: StreamOpts,
+) -> Result<(
+    u16,
+    Vec<(String, String)>,
+    impl futures_util::Stream<Item = Result<crate::chunked_stream::UpFrame>> + Send + 'static,
+    Option<u64>,
+)> {
+    call_lwd_stream_via(config, path, body, request_id, client_headers, opts, None).await
+}
+
+/// The instances a call is sent to in [`call_lwd_stream_via`] and [`call_lwd_via`] instead of
+/// the process's own transport (`lwd_endpoints::init`): for tests (None otherwise).
+type Via<'a> = Option<(
+    &'a crate::lwd_endpoints::EndpointSet,
+    Option<&'a crate::lwd_endpoints::Hedging>,
+)>;
+
+/// [`call_lwd_stream_answered`], sent through `via` when given (an own lightwalletd call to
+/// those instances) instead of `lwd_endpoints::request`.
+async fn call_lwd_stream_via(
+    config: &Config,
+    path: &str,
+    body: Vec<u8>,
+    request_id: Option<uuid::Uuid>,
+    client_headers: Vec<(String, String)>,
+    opts: StreamOpts,
+    via: Via<'_>,
+) -> Result<(
+    u16,
+    Vec<(String, String)>,
+    impl futures_util::Stream<Item = Result<crate::chunked_stream::UpFrame>> + Send + 'static,
+    Option<u64>,
 )> {
     use axum::body::Bytes;
     use http_body_util::BodyExt;
@@ -1488,7 +1698,13 @@ pub async fn call_lwd_stream_with(
     };
     // The mempool stream sends its head with its first message: no head in time is an empty
     // mempool, answered as a clean end (grpc-status 0), not as an error.
-    let resp = match crate::lwd_endpoints::request(req, call).await {
+    let sent = match via {
+        None => crate::lwd_endpoints::request(req, call).await,
+        Some((set, hedging)) => {
+            crate::lwd_endpoints::request_with(req, call, true, Some(set), hedging).await
+        }
+    };
+    let mut resp = match sent {
         Ok(resp) => Some(resp),
         Err(crate::lwd_endpoints::RequestError::Timeout) if path.ends_with("/GetMempoolStream") => {
             crate::health::record_lwd_mempool_no_head(&network);
@@ -1514,6 +1730,16 @@ pub async fn call_lwd_stream_with(
         ),
     };
 
+    let backend_tip = resp
+        .as_ref()
+        .and_then(|r| r.extensions().get::<crate::lwd_endpoints::AnsweredTip>())
+        .map(|t| t.0);
+    // The heights the answer names raise its instance's known tip (the chain follower's blocks
+    // among them) once the stream ends or is dropped.
+    let mut witness = resp
+        .as_mut()
+        .map(crate::lwd_endpoints::take_tip_witness)
+        .unwrap_or_default();
     let body_stream = resp.map(|r| r.into_body());
 
     let frame_stream = async_stream::stream! {
@@ -1560,6 +1786,7 @@ pub async fn call_lwd_stream_with(
                             if !seen_data {
                                 seen_data = first_message.push(&data);
                             }
+                            witness.observe(&data);
                             yield Ok(UpFrame::Data(data));
                         }
                         Err(frame) => {
@@ -1598,7 +1825,7 @@ pub async fn call_lwd_stream_with(
         }
     };
 
-    Ok((status, headers, frame_stream))
+    Ok((status, headers, frame_stream, backend_tip))
 }
 
 /// The Client's gRPC request metadata that goes to lightwalletd (ZIP "Gateway behaviour" rule 5):
@@ -1809,8 +2036,8 @@ impl LwdSources {
                 heavy: is_heavy,
                 ..opts
             };
-            let (status, headers, stream) =
-                call_lwd_stream_with(&config, &path, body, request_id, client_headers, opts)
+            let (status, headers, stream, backend_tip) =
+                call_lwd_stream_answered(&config, &path, body, request_id, client_headers, opts)
                     .await?;
             use futures_util::StreamExt as _;
             let body = crate::chunked_stream::hold_permit(stream, general_permit).boxed();
@@ -1822,6 +2049,7 @@ impl LwdSources {
                 status,
                 headers,
                 body,
+                backend_tip,
             })
         })
     }
