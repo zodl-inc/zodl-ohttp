@@ -56,6 +56,7 @@ mod audit_fixes_tests;
 pub mod backfill;
 pub mod chain;
 pub mod chunked_stream;
+pub mod final_repair;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;

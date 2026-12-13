@@ -834,6 +834,92 @@ mod tests {
         );
     }
 
+    /// With every general permit of the request path taken, its own call is shed, while the
+    /// repair's call to one instance runs on its reserved permit.
+    #[tokio::test]
+    async fn the_repair_calls_have_permits_the_request_load_cannot_take() {
+        use crate::block_cache::BlockSource;
+        use futures_util::StreamExt;
+        let addr = trickling_lwd(1, std::time::Duration::from_millis(1)).await;
+        let mut config = test_config();
+        config.lwd_addr = addr.clone();
+        config.lwd_permit_wait_ms = 0;
+        let sources =
+            super::LwdSources::new(config, std::sync::Arc::new(tokio::sync::Semaphore::new(0)))
+                .with_reserved_permits(1);
+        let body = crate::block_cache::BlockRangeRequest::grpc_body(1, 1, &[]);
+        assert!(
+            sources.fetch(body.clone()).await.is_err(),
+            "the request path's call is shed"
+        );
+        let resp = sources
+            .fetch_at(addr.parse().unwrap(), body.clone())
+            .await
+            .expect("the repair's call is not shed");
+        assert_eq!(resp.status, 200);
+        let frames: Vec<_> = resp.body.collect().await;
+        assert!(frames.iter().all(|f| f.is_ok()));
+        // Its permit came back with the end of the answer: a second call runs too (a leaked
+        // permit would make it wait for good).
+        let again = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sources.fetch_at(addr.parse().unwrap(), body),
+        )
+        .await;
+        assert!(again.is_ok_and(|r| r.is_ok()));
+    }
+
+    /// A listener that holds every connection and counts them.
+    async fn counting_lwd() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        (addr, count)
+    }
+
+    /// A call sent to one instance reaches that instance only, also while a call with the same
+    /// body goes to another one: no retry, no hedge, no other address, nothing shared.
+    #[tokio::test]
+    async fn a_call_to_one_instance_reaches_that_instance_only() {
+        use std::sync::atomic::Ordering;
+        let (a, a_seen) = counting_lwd().await;
+        let (b, b_seen) = counting_lwd().await;
+        let mut config = test_config();
+        config.lwd_addr = b.to_string();
+        let opts = |instance| super::StreamOpts {
+            overall: Some(std::time::Duration::from_secs(1)),
+            head: Some(std::time::Duration::from_millis(500)),
+            instance: Some(instance),
+            ..super::StreamOpts::default()
+        };
+        let body = super::grpc_wrap(&[]);
+        let path = crate::block_cache::GET_BLOCK_RANGE_PATH;
+        let r = super::call_lwd_stream_with(&config, path, body.clone(), None, Vec::new(), opts(a))
+            .await;
+        assert!(r.is_err(), "no head in time");
+        assert_eq!(a_seen.load(Ordering::SeqCst), 1, "one call, no retry");
+        assert_eq!(b_seen.load(Ordering::SeqCst), 0, "not the logical address");
+        let (ra, rb) = futures_util::future::join(
+            super::call_lwd_stream_with(&config, path, body.clone(), None, Vec::new(), opts(a)),
+            super::call_lwd_stream_with(&config, path, body, None, Vec::new(), opts(b)),
+        )
+        .await;
+        assert!(ra.is_err() && rb.is_err());
+        assert_eq!(a_seen.load(Ordering::SeqCst), 2);
+        assert_eq!(b_seen.load(Ordering::SeqCst), 1);
+    }
+
     /// A lightwalletd that accepts connections and never answers (a stopped process: the
     /// kernel still completes the handshake).
     async fn hung_lwd() -> String {
@@ -1489,6 +1575,8 @@ pub struct StreamOpts {
     pub class: Option<&'static str>,
     /// A heavy call (`enforcement::is_heavy_lwd_call`): never hedged.
     pub heavy: bool,
+    /// Sent to this instance address only (`lwd_endpoints::request_at`): no hedge, no retry.
+    pub instance: Option<std::net::SocketAddr>,
 }
 
 impl StreamOpts {
@@ -1631,14 +1719,16 @@ pub async fn call_lwd_stream_answered(
 }
 
 /// The instances a call is sent to in [`call_lwd_stream_via`] and [`call_lwd_via`] instead of
-/// the process's own transport (`lwd_endpoints::init`): for tests (None otherwise).
+/// the process's own transport (`lwd_endpoints::init`): for tests (None otherwise). Not used
+/// for a call to one instance (`StreamOpts::instance`).
 type Via<'a> = Option<(
     &'a crate::lwd_endpoints::EndpointSet,
     Option<&'a crate::lwd_endpoints::Hedging>,
 )>;
 
-/// [`call_lwd_stream_answered`], sent through `via` when given (an own lightwalletd call to
-/// those instances) instead of `lwd_endpoints::request`.
+/// [`call_lwd_stream_answered`]: with `opts.instance`, sent to that address only
+/// (`lwd_endpoints::request_at`, `via` not used); else through `via` when given (an own
+/// lightwalletd call to those instances); else `lwd_endpoints::request`.
 async fn call_lwd_stream_via(
     config: &Config,
     path: &str,
@@ -1698,9 +1788,11 @@ async fn call_lwd_stream_via(
     };
     // The mempool stream sends its head with its first message: no head in time is an empty
     // mempool, answered as a clean end (grpc-status 0), not as an error.
-    let sent = match via {
-        None => crate::lwd_endpoints::request(req, call).await,
-        Some((set, hedging)) => {
+    // A call to one instance (the final-entry repair's confirmation) goes there only.
+    let sent = match (opts.instance, via) {
+        (Some(addr), _) => crate::lwd_endpoints::request_at(req, addr, call).await,
+        (None, None) => crate::lwd_endpoints::request(req, call).await,
+        (None, Some((set, hedging))) => {
             crate::lwd_endpoints::request_with(req, call, true, Some(set), hedging).await
         }
     };
@@ -1735,7 +1827,8 @@ async fn call_lwd_stream_via(
         .and_then(|r| r.extensions().get::<crate::lwd_endpoints::AnsweredTip>())
         .map(|t| t.0);
     // The heights the answer names raise its instance's known tip (the chain follower's blocks
-    // among them) once the stream ends or is dropped.
+    // among them) once the stream ends or is dropped. A call to one instance carries no
+    // answered tip and no witness.
     let mut witness = resp
         .as_mut()
         .map(crate::lwd_endpoints::take_tip_witness)
@@ -1861,6 +1954,9 @@ pub struct LwdSources {
     config: Config,
     semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     heavy: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The final-entry repair's own permits for its calls to one instance
+    /// (`FINAL_REPAIR_CONFIRM_PERMITS`): the request load neither takes nor sheds them.
+    reserved: std::sync::Arc<tokio::sync::Semaphore>,
     general_waiters: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     heavy_waiters: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -1874,6 +1970,9 @@ impl LwdSources {
             config,
             semaphore,
             heavy,
+            reserved: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::final_repair::DEFAULT_CONFIRM_PERMITS,
+            )),
             general_waiters: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             heavy_waiters: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -1890,9 +1989,18 @@ impl LwdSources {
             config,
             semaphore,
             heavy,
+            reserved: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::final_repair::DEFAULT_CONFIRM_PERMITS,
+            )),
             general_waiters: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             heavy_waiters: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    /// `FINAL_REPAIR_CONFIRM_PERMITS`: the permits of the repair's confirmation calls.
+    pub fn with_reserved_permits(mut self, permits: usize) -> Self {
+        self.reserved = std::sync::Arc::new(tokio::sync::Semaphore::new(permits.max(1)));
+        self
     }
 
     /// Wait for a permit with bounds: reject immediately if the waiter count is at its cap, else
@@ -2087,15 +2195,29 @@ impl crate::singleflight::RpcSource for LwdSources {
     }
 }
 
-impl crate::block_cache::BlockSource for LwdSources {
-    fn fetch(
+impl LwdSources {
+    fn block_range(
         &self,
         body: Vec<u8>,
+        instance: Option<std::net::SocketAddr>,
+        reserved: bool,
     ) -> futures_util::future::BoxFuture<'static, Result<crate::block_cache::UpstreamResponse>>
     {
         let path = crate::block_cache::GET_BLOCK_RANGE_PATH.to_string();
-        let opts = self.default_opts(&path);
-        let fut = self.stream(path, body, None, Vec::new(), opts);
+        let opts = StreamOpts {
+            instance,
+            heavy: crate::enforcement::is_heavy_lwd_call(
+                &path,
+                &body,
+                self.config.lwd_heavy_block_range,
+            ),
+            ..self.default_opts(&path)
+        };
+        let fut = if reserved {
+            self.stream_reserved(path, body, opts)
+        } else {
+            self.stream(path, body, None, Vec::new(), opts)
+        };
         Box::pin(async move {
             let r = fut.await?;
             Ok(crate::block_cache::UpstreamResponse {
@@ -2104,6 +2226,69 @@ impl crate::block_cache::BlockSource for LwdSources {
                 body: r.body,
             })
         })
+    }
+
+    /// A call of the repair's confirmation (to one instance, or to `LWD_ADDR`) on its reserved
+    /// permits: it waits for one (its caller
+    /// bounds the wait) and holds it until its answer ends; the request path's general and
+    /// heavy permits are neither taken nor able to shed it.
+    fn stream_reserved(
+        &self,
+        path: String,
+        body: Vec<u8>,
+        opts: StreamOpts,
+    ) -> futures_util::future::BoxFuture<'static, Result<crate::singleflight::RpcResponse>> {
+        let config = self.config.clone();
+        let reserved = self.reserved.clone();
+        Box::pin(async move {
+            let permit = reserved
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow!("the repair's permits are closed"))?;
+            let (status, headers, stream, backend_tip) =
+                call_lwd_stream_answered(&config, &path, body, None, Vec::new(), opts).await?;
+            use futures_util::StreamExt as _;
+            let body = crate::chunked_stream::hold_permit(stream, permit).boxed();
+            Ok(crate::singleflight::RpcResponse {
+                status,
+                headers,
+                body,
+                backend_tip,
+            })
+        })
+    }
+}
+
+impl crate::block_cache::BlockSource for LwdSources {
+    fn instance_addrs(
+        &self,
+    ) -> futures_util::future::BoxFuture<'static, Option<Vec<std::net::SocketAddr>>> {
+        Box::pin(crate::lwd_endpoints::instance_addrs())
+    }
+
+    fn fetch(
+        &self,
+        body: Vec<u8>,
+    ) -> futures_util::future::BoxFuture<'static, Result<crate::block_cache::UpstreamResponse>>
+    {
+        self.block_range(body, None, false)
+    }
+
+    fn fetch_reserved(
+        &self,
+        body: Vec<u8>,
+    ) -> futures_util::future::BoxFuture<'static, Result<crate::block_cache::UpstreamResponse>>
+    {
+        self.block_range(body, None, true)
+    }
+
+    fn fetch_at(
+        &self,
+        addr: std::net::SocketAddr,
+        body: Vec<u8>,
+    ) -> futures_util::future::BoxFuture<'static, Result<crate::block_cache::UpstreamResponse>>
+    {
+        self.block_range(body, Some(addr), true)
     }
 }
 

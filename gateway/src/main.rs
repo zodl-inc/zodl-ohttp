@@ -53,6 +53,7 @@ mod config;
 mod config_source;
 mod dynamic_hosts;
 mod enforcement;
+mod final_repair;
 mod freshness;
 mod health;
 mod host_list;
@@ -824,7 +825,13 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
     }
 
     // Every upstream the caches use: the gateway's own lightwalletd under the lwd concurrency limit.
-    let sources = Arc::new(lwd::LwdSources::new(config.clone(), lwd_semaphore.clone()));
+    // FINAL_REPAIR_CONFIRM_PERMITS (default 4): the repair's own permits for its calls to one
+    // instance, and its confirmation chunk.
+    let final_repair_confirm_permits = settings::final_repair_confirm_permits()?;
+    let sources = Arc::new(
+        lwd::LwdSources::new(config.clone(), lwd_semaphore.clone())
+            .with_reserved_permits(final_repair_confirm_permits),
+    );
 
     // Singleflight for every RPC except SendTransaction, and the mempool fan-out (one upstream stream per process).
     let flights = Arc::new(singleflight::RpcFlights::new(
@@ -907,6 +914,12 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
         _ => None,
     };
 
+    // FINAL_REPAIR (default on): the follower's leader repairs stored final entries of another
+    // chain; request paths never delete or overwrite a final entry (final_repair.rs).
+    let final_repair = settings::final_repair()?;
+    // FINAL_REPAIR_MIN_BACKENDS (default 2) and FINAL_REPAIR_AUDIT_HOURS (default 6, 0 off).
+    let final_repair_min_backends = settings::final_repair_min_backends()?;
+    let final_repair_audit_every = settings::final_repair_audit_every()?;
     // Per-block cache for GetBlockRange and the chain follower that validates it, both on the
     // same Redis; the follower tells the mempool fan-out about new blocks.
     let pools = Arc::new(block_cache::PoolKeys::default());
@@ -921,7 +934,7 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
         if let Some(p) = &permanent_store {
             bc = bc.with_permanent(p.clone(), permanent_min_height);
         }
-        Arc::new(bc)
+        Arc::new(bc.with_final_repair(final_repair))
     });
     // Per-entry cache for GetSubtreeRoots: final roots in the permanent tier, the rest
     // validated against the follower's index.
@@ -952,7 +965,16 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
         if let Some(p) = &permanent_store {
             f = f.with_permanent(p.clone(), permanent_min_height);
         }
-        f = f.with_stale_after(chain_tip_stale_after);
+        if c.pinned_range().is_some() {
+            f = f.with_pinned(Arc::new(c.clone()));
+        }
+        f = f.with_block_source(sources.clone());
+        f = f.with_stale_after(chain_tip_stale_after).with_repair(
+            crate::final_repair::FinalRepair::new(final_repair)
+                .with_min_backends(final_repair_min_backends)
+                .with_audit_every(final_repair_audit_every)
+                .with_confirm_chunk(final_repair_confirm_permits),
+        );
         let f = Arc::new(f);
         f.add_listener(mempool_fanout.clone());
         if !prefetch_config.is_off() {

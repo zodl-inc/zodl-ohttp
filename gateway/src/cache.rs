@@ -6467,6 +6467,19 @@ impl ResponseCache {
         value: &[u8],
         ttl: Option<u64>,
     ) -> redis::RedisResult<bool> {
+        self.write_if_epoch_current_nx(cache_key, epoch_at_read, value, ttl, false)
+            .await
+    }
+
+    /// [`Self::write_if_epoch_current`], with `nx` only where no entry is (`SET NX`).
+    async fn write_if_epoch_current_nx(
+        &self,
+        cache_key: &str,
+        epoch_at_read: u64,
+        value: &[u8],
+        ttl: Option<u64>,
+        nx: bool,
+    ) -> redis::RedisResult<bool> {
         let epoch_key = format!("epoch:{}", self.network);
         let mut cache_conn = match self.cache_conn.load_full().map(|c| (*c).clone()) {
             Some(c) => c,
@@ -6488,7 +6501,11 @@ impl ResponseCache {
             if let Some(t) = ttl {
                 cmd.arg("EX").arg(t);
             }
-            cmd.query_async::<_, ()>(&mut cache_conn).await?;
+            if nx {
+                cmd.arg("NX");
+            }
+            cmd.query_async::<_, Option<String>>(&mut cache_conn)
+                .await?;
             return Ok(true);
         }
 
@@ -6498,9 +6515,13 @@ impl ResponseCache {
             local expected_epoch = tonumber(ARGV[1])
             local value = ARGV[2]
             local ttl = tonumber(ARGV[3])
+            local nx = ARGV[4] == '1'
 
             local current_epoch = tonumber(redis.call('GET', epoch_key) or '0')
             if current_epoch == expected_epoch then
+                if nx and redis.call('EXISTS', cache_key) == 1 then
+                    return 1
+                end
                 if ttl > 0 then
                     redis.call('SET', cache_key, value, 'EX', ttl)
                 else
@@ -6517,6 +6538,7 @@ impl ResponseCache {
             .arg(epoch_at_read)
             .arg(value)
             .arg(ttl.unwrap_or(0))
+            .arg(if nx { "1" } else { "0" })
             .invoke_async(&mut cache_conn)
             .await?;
         Ok(written == 1)
@@ -6669,6 +6691,149 @@ impl ResponseCache {
     }
 }
 
+/// The block a pinned `GetTreeState` answer of `height` belongs to (`TreeState.hash`, decoded
+/// from hex), if it is one.
+fn pinned_tree_state_block(response: &[u8], height: u64) -> Option<Vec<u8>> {
+    let resp = bincode::deserialize::<crate::ohttp::InnerResponse>(response).ok()?;
+    let ts: TreeStateHead = prost::Message::decode(grpc_message(&resp.body)?).ok()?;
+    if ts.height != height {
+        return None;
+    }
+    hex::decode(ts.hash.trim()).ok().filter(|h| !h.is_empty())
+}
+
+/// The repair of final entries on the pinned tier (`final_repair`): entries are read from and
+/// deleted on the store they are written to (`pinned_writer_bound`), never on a read replica;
+/// while there is none that takes writes they are read from the pinned store and only counted.
+/// A pinned entry is written with `SET NX`, so nothing replaces one between its read and its
+/// deletion here.
+impl crate::store::PinnedTier for ResponseCache {
+    fn stale(
+        &self,
+        blocks: Vec<(u64, Vec<u8>)>,
+    ) -> BoxFuture<'_, Option<crate::store::PinnedStale>> {
+        Box::pin(async move {
+            let mut out = crate::store::PinnedStale::default();
+            let (Some((lo, hi)), Some(read)) = (self.pinned_range, self.pinned_conn.clone()) else {
+                return Some(out);
+            };
+            let blocks: Vec<(u64, Vec<u8>)> = blocks
+                .into_iter()
+                .filter(|(h, _)| *h >= lo && *h <= hi)
+                .collect();
+            if blocks.is_empty() {
+                return Some(out);
+            }
+            let (conn, op_timeout) = match self.pinned_writer_bound().await {
+                Some(w) => {
+                    out.writer = Some(w.generation);
+                    (w.conn, self.pinned_write_timeout())
+                }
+                None => {
+                    // No writer now: only a write target (the pinned store itself or a separate
+                    // write store) known to be a read replica lets the entries be counted, read
+                    // through the pinned store with no writer (`delete` then sends nothing);
+                    // anything else (no answer, a primary under a pause) is decided later.
+                    let target = self.pinned_write_target()?;
+                    let role = timeout(
+                        self.pinned_write_timeout(),
+                        redis::cmd("ROLE").query_async::<_, redis::Value>(&mut target.get()),
+                    )
+                    .await;
+                    target.observe_timed(&role);
+                    match role {
+                        Ok(Ok(v)) if crate::store_conn::parse_role(&v) == Some(false) => {
+                            (read, self.redis_timeout)
+                        }
+                        _ => return None,
+                    }
+                }
+            };
+            let keys: Vec<String> = blocks.iter().map(|(h, _)| self.pinned_key(*h)).collect();
+            let r = timeout(
+                op_timeout,
+                redis::cmd("MGET")
+                    .arg(&keys)
+                    .query_async::<_, Vec<Option<Vec<u8>>>>(&mut conn.get()),
+            )
+            .await;
+            conn.observe_timed(&r);
+            let values = match r {
+                Ok(Ok(values)) if values.len() == keys.len() => values,
+                _ => {
+                    crate::health::record_cache_redis_timeout(&self.network, "pinned_repair_read");
+                    return None;
+                }
+            };
+            for (i, (height, block)) in blocks.iter().enumerate() {
+                let Some(value) = values.get(i).cloned().flatten().filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                out.present += 1;
+                // An entry that does not decode is not judged here (it was admitted as a tree
+                // state of its height, see `pinned_admissible`).
+                if let Some(named) = pinned_tree_state_block(&value, *height) {
+                    if !crate::store::names_block(&named, block) {
+                        out.heights.push(*height);
+                    }
+                }
+            }
+            Some(out)
+        })
+    }
+
+    fn delete(&self, found: crate::store::PinnedStale) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async move {
+            if found.heights.is_empty() {
+                return Some(true);
+            }
+            let Some(generation) = found.writer else {
+                return Some(false);
+            };
+            let writer = self.pinned_writer_bound().await?;
+            if writer.generation != generation || !self.pinned_writer_current(&writer) {
+                return None;
+            }
+            let keys: Vec<String> = found.heights.iter().map(|h| self.pinned_key(*h)).collect();
+            let res = timeout(
+                self.pinned_write_timeout(),
+                redis::cmd("DEL")
+                    .arg(&keys)
+                    .query_async::<_, i64>(&mut writer.conn.get()),
+            )
+            .await;
+            writer.conn.observe_timed(&res);
+            match res {
+                Ok(Ok(_)) => Some(true),
+                Ok(Err(e)) if e.kind() == redis::ErrorKind::ReadOnly => {
+                    if self.mark_pinned_read_only_of(
+                        &writer.conn,
+                        writer.generation,
+                        PINNED_READ_ONLY_RECHECK,
+                    ) {
+                        info!(network = %self.network, "pinned store is a read replica, pinned entries are not written");
+                    }
+                    Some(false)
+                }
+                Ok(Err(e)) => {
+                    if crate::health::warn_due(&self.network, "pinned_repair") {
+                        warn!(network = %self.network, error = %store_error(&e), "pinned repair delete error");
+                    }
+                    crate::health::record_cache_redis_timeout(&self.network, "pinned_repair_error");
+                    None
+                }
+                Err(_) => {
+                    crate::health::record_cache_redis_timeout(
+                        &self.network,
+                        "pinned_repair_timeout",
+                    );
+                    None
+                }
+            }
+        })
+    }
+}
+
 /// The chain-validated cache's store, on the cache Redis (allkeys-lru, fail-open).
 impl CacheStore for ResponseCache {
     fn epoch(&self) -> BoxFuture<'_, u64> {
@@ -6690,34 +6855,41 @@ impl CacheStore for ResponseCache {
     fn mget(&self, keys: Vec<String>) -> BoxFuture<'_, Vec<Option<Bytes>>> {
         Box::pin(async move {
             let n = keys.len();
+            self.mget_checked(keys)
+                .await
+                .unwrap_or_else(|| vec![None; n])
+        })
+    }
+
+    fn mget_checked(&self, keys: Vec<String>) -> BoxFuture<'_, Option<Vec<Option<Bytes>>>> {
+        Box::pin(async move {
+            let n = keys.len();
             if n == 0 {
-                return Vec::new();
+                return Some(Vec::new());
             }
-            let Some(conn) = self.cache_conn.load_full() else {
-                return vec![None; n];
-            };
+            let conn = self.cache_conn.load_full()?;
             let mut conn = (*conn).clone();
             let mut cmd = redis::cmd("MGET");
             cmd.arg(&keys);
             let fut = cmd.query_async::<_, Vec<Option<Vec<u8>>>>(&mut conn);
             match timeout(self.redis_timeout, fut).await {
                 Ok(Ok(values)) if values.len() == n => {
-                    values.into_iter().map(|v| v.map(Bytes::from)).collect()
+                    Some(values.into_iter().map(|v| v.map(Bytes::from)).collect())
                 }
-                Ok(Ok(_)) => vec![None; n],
+                Ok(Ok(_)) => None,
                 Ok(Err(e)) => {
                     if crate::health::warn_due(&self.network, "cache_mget") {
                         warn!(network = %self.network, error = %store_error(&e), "cache mget error");
                     }
                     crate::health::record_cache_redis_timeout(&self.network, "mget_error");
-                    vec![None; n]
+                    None
                 }
                 Err(_) => {
                     if crate::health::warn_due(&self.network, "cache_mget_timeout") {
                         warn!(network = %self.network, timeout_ms = self.redis_timeout.as_millis(), "cache mget timeout");
                     }
                     crate::health::record_cache_redis_timeout(&self.network, "mget_timeout");
-                    vec![None; n]
+                    None
                 }
             }
         })
@@ -6766,6 +6938,95 @@ impl CacheStore for ResponseCache {
                 Err(_) => {
                     crate::health::record_cache_redis_timeout(&self.network, "set_timeout");
                 }
+            }
+        })
+    }
+
+    fn set_many_nx(&self, entries: Vec<(String, Bytes)>, epoch: u64) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            if entries.is_empty() {
+                return true;
+            }
+            let Some(conn) = self.cache_conn.load_full() else {
+                return false;
+            };
+            let mut conn = (*conn).clone();
+            let epoch_key = format!("epoch:{}", self.network);
+            let r = if let Some(sec) = self.security_conn.as_ref() {
+                // The epoch lives in the security Redis: checked there, then one pipeline.
+                let current = timeout(
+                    self.redis_timeout,
+                    redis::cmd("GET")
+                        .arg(&epoch_key)
+                        .query_async::<_, Option<u64>>(&mut sec.get()),
+                )
+                .await;
+                sec.observe_timed(&current);
+                // An absent epoch key reads as 0, as in the script below.
+                match current {
+                    Ok(Ok(e)) if e.unwrap_or(0) == epoch => {
+                        let mut pipe = redis::pipe();
+                        for (k, v) in &entries {
+                            pipe.cmd("SET").arg(k).arg(&v[..]).arg("NX").ignore();
+                        }
+                        timeout(self.redis_timeout, pipe.query_async::<_, ()>(&mut conn)).await
+                    }
+                    Ok(Ok(_)) => return true,
+                    _ => return false,
+                }
+            } else {
+                let script = redis::Script::new(
+                    r"local e = tonumber(redis.call('GET', KEYS[1]) or '0')
+                      if e ~= tonumber(ARGV[1]) then return 0 end
+                      for i = 2, #KEYS do
+                        if redis.call('EXISTS', KEYS[i]) == 0 then
+                          redis.call('SET', KEYS[i], ARGV[i])
+                        end
+                      end
+                      return 1",
+                );
+                let mut inv = script.key(&epoch_key);
+                inv.arg(epoch);
+                for (k, v) in &entries {
+                    inv.key(k).arg(&v[..]);
+                }
+                timeout(self.redis_timeout, inv.invoke_async::<_, i64>(&mut conn))
+                    .await
+                    .map(|r| r.map(|_| ()))
+            };
+            match r {
+                Ok(Ok(())) => true,
+                Ok(Err(e)) => {
+                    if crate::health::warn_due(&self.network, "cache_set") {
+                        warn!(network = %self.network, error = %store_error(&e), "cache set error");
+                    }
+                    crate::health::record_cache_redis_timeout(&self.network, "set_error");
+                    false
+                }
+                Err(_) => {
+                    crate::health::record_cache_redis_timeout(&self.network, "set_timeout");
+                    false
+                }
+            }
+        })
+    }
+
+    fn set_nx(&self, key: String, value: Bytes, epoch: u64) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let r = timeout(
+                self.redis_timeout,
+                self.write_if_epoch_current_nx(&key, epoch, &value, None, true),
+            )
+            .await;
+            match r {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    if crate::health::warn_due(&self.network, "cache_set") {
+                        warn!(network = %self.network, error = %store_error(&e), "cache set error");
+                    }
+                    crate::health::record_cache_redis_timeout(&self.network, "set_error");
+                }
+                Err(_) => crate::health::record_cache_redis_timeout(&self.network, "set_timeout"),
             }
         })
     }
@@ -7102,6 +7363,51 @@ impl CacheStore for ResponseCache {
         })
     }
 
+    fn swap_lock(
+        &self,
+        key: String,
+        held: Option<String>,
+        value: String,
+        ttl_ms: u64,
+    ) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async move {
+            let conn = self.cache_conn.load_full()?;
+            let mut conn = (*conn).clone();
+            // ARGV[3] = the value the caller read, '' = absent (a held value is never empty).
+            let script = r#"
+                local current = redis.call('GET', KEYS[1])
+                if ARGV[3] == '' then
+                    if current then
+                        return 0
+                    end
+                elseif current ~= ARGV[3] then
+                    return 0
+                end
+                redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+                return 1
+            "#;
+            let script = redis::Script::new(script);
+            let mut invocation = script.key(&key);
+            invocation
+                .arg(&value)
+                .arg(ttl_ms)
+                .arg(held.as_deref().unwrap_or(""));
+            let fut = invocation.invoke_async::<_, i64>(&mut conn);
+            match timeout(self.redis_timeout, fut).await {
+                Ok(Ok(v)) => Some(v == 1),
+                Ok(Err(e)) => {
+                    warn!(network = %self.network, error = %store_error(&e), "lock-style record swap error");
+                    crate::health::record_cache_redis_timeout(&self.network, "lock_error");
+                    None
+                }
+                Err(_) => {
+                    crate::health::record_cache_redis_timeout(&self.network, "lock_timeout");
+                    None
+                }
+            }
+        })
+    }
+
     fn release_lock(&self, key: String, value: String) -> BoxFuture<'_, Option<bool>> {
         Box::pin(async move {
             let conn = self.cache_conn.load_full()?;
@@ -7224,10 +7530,30 @@ impl PermanentRedis {
         matches!(r, Ok(Ok(p)) if p == "PONG")
     }
 
+    /// [`Self::run`] for a pipeline.
+    async fn run_pipe<T: redis::FromRedisValue + Send>(
+        &self,
+        op: &str,
+        pipe: redis::Pipeline,
+    ) -> Option<T> {
+        let mut c = self.conn.get();
+        let r = timeout(self.timeout, pipe.query_async::<_, T>(&mut c)).await;
+        self.settle_run(op, r)
+    }
+
     /// Run `cmd`, mapping errors and timeouts to `None` and counting them.
     async fn run<T: redis::FromRedisValue + Send>(&self, op: &str, cmd: redis::Cmd) -> Option<T> {
         let mut c = self.conn.get();
         let r = timeout(self.timeout, cmd.query_async::<_, T>(&mut c)).await;
+        self.settle_run(op, r)
+    }
+
+    /// The outcome of one command or pipeline of [`Self::run`] / [`Self::run_pipe`].
+    fn settle_run<T>(
+        &self,
+        op: &str,
+        r: Result<redis::RedisResult<T>, tokio::time::error::Elapsed>,
+    ) -> Option<T> {
         self.conn.observe_timed(&r);
         match r {
             Ok(Ok(v)) => Some(v),
@@ -7287,6 +7613,49 @@ impl PermanentStore for PermanentRedis {
         })
     }
 
+    fn set_nx(&self, key: String, value: Bytes) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async move {
+            if self.skip_write("set") {
+                return None;
+            }
+            let mut cmd = redis::cmd("SET");
+            cmd.arg(&key).arg(&value[..]).arg("NX");
+            self.run::<Option<String>>("set", cmd)
+                .await
+                .map(|r| r.is_some())
+        })
+    }
+
+    /// `SET NX` pipelined in chunks, flushed at 64 entries or once ~8 MiB is reached (as
+    /// `set_many`'s `MSET`).
+    fn set_many_nx(&self, entries: Vec<(String, Bytes)>) -> BoxFuture<'_, Option<Vec<bool>>> {
+        Box::pin(async move {
+            if self.skip_write("set") {
+                return None;
+            }
+            let mut out = Vec::with_capacity(entries.len());
+            let mut start = 0usize;
+            while start < entries.len() {
+                let mut end = start;
+                let mut bytes = 0usize;
+                let mut pipe = redis::pipe();
+                while end < entries.len() && end - start < 64 && bytes < 8 * 1024 * 1024 {
+                    let (k, v) = &entries[end];
+                    pipe.cmd("SET").arg(k).arg(&v[..]).arg("NX");
+                    bytes += v.len();
+                    end += 1;
+                }
+                let written = self.run_pipe::<Vec<Option<String>>>("set", pipe).await?;
+                if written.len() != end - start {
+                    return None;
+                }
+                out.extend(written.into_iter().map(|r| r.is_some()));
+                start = end;
+            }
+            Some(out)
+        })
+    }
+
     /// `MSET` in chunks, flushed at 64 entries or once ~8 MiB is reached.
     fn set_many(&self, entries: Vec<(String, Bytes)>) -> BoxFuture<'_, bool> {
         Box::pin(async move {
@@ -7323,12 +7692,38 @@ impl PermanentStore for PermanentRedis {
 
     fn del(&self, keys: Vec<String>) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            if keys.is_empty() || self.skip_write("del") {
-                return;
+            self.del_checked(keys).await;
+        })
+    }
+
+    fn mget_checked(&self, keys: Vec<String>) -> BoxFuture<'_, Option<Vec<Option<Bytes>>>> {
+        Box::pin(async move {
+            let n = keys.len();
+            if n == 0 {
+                return Some(Vec::new());
+            }
+            let mut cmd = redis::cmd("MGET");
+            cmd.arg(&keys);
+            match self.run::<Vec<Option<Vec<u8>>>>("mget", cmd).await {
+                Some(values) if values.len() == n => {
+                    Some(values.into_iter().map(|v| v.map(Bytes::from)).collect())
+                }
+                _ => None,
+            }
+        })
+    }
+
+    fn del_checked(&self, keys: Vec<String>) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            if keys.is_empty() {
+                return true;
+            }
+            if self.skip_write("del") {
+                return false;
             }
             let mut cmd = redis::cmd("DEL");
             cmd.arg(&keys);
-            self.run::<i64>("del", cmd).await;
+            self.run::<i64>("del", cmd).await.is_some()
         })
     }
 
@@ -13735,6 +14130,324 @@ mod tests {
             .query_async(&mut p)
             .await
             .unwrap();
+    }
+
+    /// A `GetTreeState` answer of `height` naming the block whose CompactBlock hash is `block`.
+    fn tree_state_of(height: u64, block: &[u8]) -> Vec<u8> {
+        let mut display = block.to_vec();
+        display.reverse();
+        let msg = prost::Message::encode_to_vec(&rpc_cache::TreeStateHead {
+            height,
+            hash: hex::encode(display),
+        });
+        let mut body = vec![0u8];
+        body.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+        body.extend_from_slice(&msg);
+        bincode::serialize(&crate::ohttp::InnerResponse {
+            status: 200,
+            headers: vec![("grpc-status".to_string(), "0".to_string())],
+            body,
+        })
+        .unwrap()
+    }
+
+    /// The repair's pinned tier on a real store: a tree state of another block is deleted, the
+    /// right one and an undecodable one are kept; while the store is read-only nothing is
+    /// deleted.
+    #[tokio::test]
+    async fn pinned_repair_deletes_only_tree_states_of_another_block() {
+        use crate::store::PinnedTier;
+        let Some(conn) = required_redis().await else {
+            return;
+        };
+        let network = unique_network("pinned-repair");
+        let mut cache = test_cache(conn.clone(), None, &network);
+        cache.pinned_conn = Some(StoreConn::from_parts(
+            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+            conn.clone(),
+            "pinned",
+            network.clone(),
+            Role::Any,
+        ));
+        cache.pinned_range = Some((1, u64::MAX));
+        let (right, wrong) = (vec![0x11u8; 32], vec![0x22u8; 32]);
+        let mut c = conn.clone();
+        for (h, v) in [
+            (500u64, tree_state_of(500, &right)),
+            (501, tree_state_of(501, &wrong)),
+            (502, b"not a tree state".to_vec()),
+        ] {
+            let _: () = redis::cmd("SET")
+                .arg(cache.pinned_key(h))
+                .arg(v)
+                .query_async(&mut c)
+                .await
+                .unwrap();
+        }
+        let blocks = vec![
+            (500, right.clone()),
+            (501, right.clone()),
+            (502, right.clone()),
+            (503, right.clone()),
+        ];
+
+        let found = cache.stale(blocks.clone()).await.unwrap();
+        assert_eq!((found.present, found.heights.clone()), (3, vec![501]));
+        assert!(found.writer.is_some(), "read through the writer");
+
+        // Writes paused on a store that is a primary: nothing decided now.
+        assert!(cache.mark_pinned_read_only());
+        assert_eq!(cache.stale(blocks.clone()).await, None);
+        // A delete through a writer that is no longer the one chosen sends nothing.
+        assert_eq!(cache.delete(found.clone()).await, None);
+        // Entries read from a read-only replica are only counted.
+        let from_replica = crate::store::PinnedStale {
+            writer: None,
+            ..found.clone()
+        };
+        assert_eq!(cache.delete(from_replica).await, Some(false));
+        assert!(cache.pinned_exists(501).await);
+
+        // Writes resume (the store is asked again): read and deleted through the same writer.
+        cache.pinned_read_only_until.store(1, Ordering::Relaxed);
+        let found = cache.stale(blocks.clone()).await.unwrap();
+        assert_eq!(found.heights, vec![501]);
+        assert_eq!(cache.delete(found).await, Some(true));
+        assert!(cache.pinned_exists(500).await);
+        assert!(!cache.pinned_exists(501).await);
+        assert!(cache.pinned_exists(502).await);
+        // A separate write store that is a primary under a pause: nothing decided now either.
+        cache.pinned_write_conn.store(Some(StoreConn::from_parts(
+            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+            conn.clone(),
+            "pinned_write",
+            network.clone(),
+            Role::Any,
+        )));
+        assert!(cache.mark_pinned_read_only());
+        assert_eq!(cache.stale(blocks.clone()).await, None);
+        assert!(cache.pinned_exists(500).await);
+        cache.pinned_read_only_until.store(1, Ordering::Relaxed);
+        // Outside the range: not looked at.
+        cache.pinned_range = Some((600, 700));
+        assert_eq!(
+            cache.stale(blocks).await,
+            Some(crate::store::PinnedStale::default())
+        );
+
+        let _: () = redis::cmd("DEL")
+            .arg(cache.pinned_key(500))
+            .arg(cache.pinned_key(502))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+    }
+
+    /// The cache tier's write where no entry is, on a real store: an entry stays, and nothing is
+    /// written under another epoch.
+    #[tokio::test]
+    async fn the_cache_tiers_set_nx_keeps_an_entry_and_checks_the_epoch() {
+        let Some(conn) = required_redis().await else {
+            return;
+        };
+        let network = unique_network("cache-set-nx");
+        let cache = test_cache(conn.clone(), None, &network);
+        let epoch = cache.epoch().await;
+        let (a, b, c) = (
+            format!("{network}:a"),
+            format!("{network}:b"),
+            format!("{network}:c"),
+        );
+        cache
+            .set(a.clone(), Bytes::from_static(b"there"), None, None)
+            .await;
+        cache
+            .set_nx(a.clone(), Bytes::from_static(b"new"), epoch)
+            .await;
+        cache
+            .set_nx(b.clone(), Bytes::from_static(b"new"), epoch)
+            .await;
+        cache
+            .set_nx(c.clone(), Bytes::from_static(b"new"), epoch + 1)
+            .await;
+        assert!(
+            cache
+                .set_many_nx(
+                    vec![
+                        (a.clone(), Bytes::from_static(b"again")),
+                        (c.clone(), Bytes::from_static(b"many")),
+                    ],
+                    epoch
+                )
+                .await
+        );
+        let got = cache.mget(vec![a.clone(), b.clone(), c.clone()]).await;
+        assert_eq!(got[0].as_deref(), Some(&b"there"[..]));
+        assert_eq!(got[1].as_deref(), Some(&b"new"[..]));
+        assert_eq!(
+            got[2].as_deref(),
+            Some(&b"many"[..]),
+            "the stale epoch wrote nothing"
+        );
+        cache.del(vec![a, b, c]).await;
+    }
+
+    /// The same with the epoch in a security store: an absent epoch reads as 0, as in the
+    /// script.
+    #[tokio::test]
+    async fn the_cache_tiers_set_many_nx_with_a_security_store() {
+        let Some(conn) = required_redis().await else {
+            return;
+        };
+        let network = unique_network("cache-set-nx-security");
+        let cache = test_cache(conn.clone(), Some(conn.clone()), &network);
+        let (a, b) = (format!("{network}:a"), format!("{network}:b"));
+        cache
+            .set(a.clone(), Bytes::from_static(b"there"), None, None)
+            .await;
+        assert!(
+            cache
+                .set_many_nx(
+                    vec![
+                        (a.clone(), Bytes::from_static(b"again")),
+                        (b.clone(), Bytes::from_static(b"new")),
+                    ],
+                    0
+                )
+                .await
+        );
+        let got = cache.mget(vec![a.clone(), b.clone()]).await;
+        assert_eq!(got[0].as_deref(), Some(&b"there"[..]));
+        assert_eq!(got[1].as_deref(), Some(&b"new"[..]));
+        cache.del(vec![a, b]).await;
+    }
+
+    /// Delete every key of `network` on `conn` (the repair test's keys).
+    async fn drop_network_keys(conn: &mut ConnectionManager, network: &str) {
+        let mut cursor = 0u64;
+        loop {
+            let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(format!("*{network}*"))
+                .arg("COUNT")
+                .arg(1000)
+                .query_async(conn)
+                .await
+                .unwrap();
+            if !keys.is_empty() {
+                let _: i64 = redis::cmd("DEL")
+                    .arg(&keys)
+                    .query_async(conn)
+                    .await
+                    .unwrap();
+            }
+            if next == 0 {
+                return;
+            }
+            cursor = next;
+        }
+    }
+
+    /// The whole repair against real stores: the chain follower on a cache Redis, the
+    /// permanent tier on a Redis-protocol store (`OHTTP_TEST_PERMANENT_URL`, default the test
+    /// Redis; a disk-backed Redis-protocol store is used the same way). The
+    /// backends followed another chain from 700 long enough for its blocks to reach the
+    /// permanent tier, then moved back: after the reorg the walk replaces every entry of the
+    /// old chain and removes its index entries, under the real fence script.
+    #[tokio::test]
+    async fn a_chain_switch_is_repaired_on_real_stores() {
+        use crate::block_cache::test_support::{block_msg, FakeChain};
+        use crate::block_cache::PoolKeys;
+        use crate::chain::test_support::FakeChainSource;
+        use crate::chain::{ChainFollower, Outcome};
+        use crate::store::{index_key, permanent_block_key};
+        let Some(conn) = required_redis().await else {
+            return;
+        };
+        let perm_url = std::env::var("OHTTP_TEST_PERMANENT_URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let network = unique_network("final-repair");
+        let perm = PermanentRedis::connect(&perm_url, 5_000, network.clone())
+            .await
+            .expect("the permanent test store");
+        assert!(perm.writable(), "a primary");
+        let cache = test_cache(conn.clone(), None, &network);
+        let chain = Arc::new(FakeChain::new(990));
+        chain.reorg_from(700, 1);
+        let f = ChainFollower::new(
+            Arc::new(cache.clone()),
+            Arc::new(FakeChainSource(chain.clone())),
+            None,
+            Arc::new(PoolKeys::default()),
+            network.clone(),
+        )
+        .with_permanent(Arc::new(perm.clone()), 500)
+        .with_block_source(Arc::new(crate::block_cache::test_support::FakeLwd::new(
+            chain.clone(),
+        )))
+        .with_final_repair(true);
+        assert_eq!(f.tick().await, Outcome::Cold { tip: 990 });
+        for _ in 0..12 {
+            assert_eq!(f.tick().await, Outcome::Idle);
+        }
+        chain.set_tip(1000);
+        assert!(matches!(f.tick().await, Outcome::Advanced { .. }));
+        let key = |h: u64| permanent_block_key(&network, "", h);
+        let stored = |keys: Vec<String>| {
+            let perm = perm.clone();
+            async move { perm.mget(keys).await }
+        };
+        assert_eq!(
+            stored(vec![key(750)]).await,
+            vec![Some(Bytes::from(block_msg(750, 1)))]
+        );
+        chain.reorg_from(700, 0);
+        assert!(matches!(f.tick().await, Outcome::Reorg { fork: 799, .. }));
+        chain.set_tip(1000 + crate::final_repair::SETTLE_BLOCKS);
+        assert!(matches!(f.tick().await, Outcome::Advanced { .. }));
+        let mut ended = false;
+        for _ in 0..20 {
+            assert_eq!(f.tick().await, Outcome::Idle);
+            if !f.repair().walking()
+                && cache
+                    .lock_holder(crate::final_repair::suspect_key(&cache.chain_prefix()))
+                    .await
+                    == Some(None)
+            {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "the walk ended");
+        let values = stored((500..=900).map(key).collect()).await;
+        for (i, v) in values.into_iter().enumerate() {
+            let h = 500 + i as u64;
+            assert_eq!(v, Some(Bytes::from(chain.msg(h))), "{h}");
+        }
+        let index = cache
+            .mget(
+                (699..=800)
+                    .map(|h| index_key(&cache.chain_prefix(), h))
+                    .collect(),
+            )
+            .await;
+        for (i, v) in index.iter().enumerate() {
+            let h = 699 + i as u64;
+            assert_eq!(
+                v.as_deref(),
+                Some(&chain.hash_at(h)[..]),
+                "index {h} rewritten"
+            );
+        }
+
+        let mut c = conn;
+        drop_network_keys(&mut c, &network).await;
+        if perm_url != "redis://127.0.0.1:6379" {
+            let client = redis::Client::open(perm_url.as_str()).unwrap();
+            let mut p = ConnectionManager::new(client).await.unwrap();
+            drop_network_keys(&mut p, &network).await;
+        }
     }
 }
 

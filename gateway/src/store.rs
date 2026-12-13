@@ -49,6 +49,10 @@ pub const TIP_STALE_AFTER: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct TipCell {
     inner: arc_swap::ArcSwapOption<(Tip, tokio::time::Instant)>,
+    /// The highest tip height this process has seen (or been told of, see `final_repair`):
+    /// never lowered, not by a lower tip nor by `clear`. A height once final against it stays
+    /// final (`FINAL_REPAIR`).
+    highest: std::sync::atomic::AtomicU64,
 }
 
 impl TipCell {
@@ -80,12 +84,41 @@ impl TipCell {
     /// choice of a lightwalletd instance for a read the cache checks against its key's tip
     /// looks for (`lwd_endpoints::note_chain_tip`), until it goes stale.
     pub fn set_at(&self, tip: Tip, at: tokio::time::Instant) {
+        self.raise(tip.height);
+        self.store_at(tip, at);
+    }
+
+    /// [`Self::set_at`] of a tip that is only a backend's word (a follower serving its own
+    /// lightwalletd's tip): served, and told to the instance choice, the same way, but the
+    /// highest tip seen stays.
+    pub fn set_held_at(&self, tip: Tip, at: tokio::time::Instant) {
+        self.store_at(tip, at);
+    }
+
+    fn store_at(&self, tip: Tip, at: tokio::time::Instant) {
         let changed = self.inner.load().as_ref().is_none_or(|v| v.0 != tip);
         crate::lwd_endpoints::note_chain_tip(Some((tip.height, (at + TIP_STALE_AFTER).into_std())));
         self.inner.store(Some(Arc::new((tip, at))));
         if changed {
             crate::lwd_endpoints::poll_tips_now();
         }
+    }
+
+    /// Raise the highest tip height seen to `height` (never lowers it).
+    pub fn raise(&self, height: u64) {
+        self.highest
+            .fetch_max(height, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The highest tip height seen (0: none).
+    pub fn highest(&self) -> u64 {
+        self.highest.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Forget the highest tip height seen, as a process started afresh (tests).
+    #[cfg(test)]
+    pub fn forget_highest(&self) {
+        self.highest.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Forget the tip (unknown until the next `set`).
@@ -133,6 +166,21 @@ pub trait PermanentStore: Send + Sync {
     fn mget(&self, keys: Vec<String>) -> BoxFuture<'_, Vec<Option<Bytes>>>;
     /// Store `value` under `key` with no expiry; true when written.
     fn set(&self, key: String, value: Bytes) -> BoxFuture<'_, bool>;
+    /// Store `value` under `key` only where no entry is (`SET NX`), so that an entry once
+    /// stored is never replaced: Some(true) when written, Some(false) when an entry was there,
+    /// None when not answered (or a read-only replica).
+    fn set_nx(&self, key: String, value: Bytes) -> BoxFuture<'_, Option<bool>>;
+    /// [`Self::set_nx`] for every entry: whether each was written, None when any was not
+    /// answered.
+    fn set_many_nx(&self, entries: Vec<(String, Bytes)>) -> BoxFuture<'_, Option<Vec<bool>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.push(self.set_nx(k, v).await?);
+            }
+            Some(out)
+        })
+    }
     /// Store every entry (the backfill's bulk path); true when all were written.
     fn set_many(&self, entries: Vec<(String, Bytes)>) -> BoxFuture<'_, bool> {
         Box::pin(async move {
@@ -145,11 +193,54 @@ pub trait PermanentStore: Send + Sync {
         })
     }
     fn del(&self, keys: Vec<String>) -> BoxFuture<'_, ()>;
+    /// [`Self::mget`] that tells an error from misses: None when the store did not answer.
+    fn mget_checked(&self, keys: Vec<String>) -> BoxFuture<'_, Option<Vec<Option<Bytes>>>> {
+        Box::pin(async move { Some(self.mget(keys).await) })
+    }
+    /// [`Self::del`] that reports whether the store confirmed it.
+    fn del_checked(&self, keys: Vec<String>) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            self.del(keys).await;
+            true
+        })
+    }
     /// Whether writes can go to this store now (false while it is a read-only replica: the
     /// callers keep such data in the cache tier instead).
     fn writable(&self) -> bool {
         true
     }
+}
+
+/// What [`PinnedTier::stale`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinnedStale {
+    /// Pinned entries found at the heights given.
+    pub present: u64,
+    /// The heights whose entry names another block than the one given.
+    pub heights: Vec<u64>,
+    /// The writer the entries were read through (its generation); None when they were read
+    /// from a store that is a read-only replica (they can only be counted).
+    pub writer: Option<u64>,
+}
+
+/// The pinned tree-state tier as the repair of final entries uses it (`final_repair`).
+pub trait PinnedTier: Send + Sync {
+    /// The pinned entries at the heights of `blocks` (height, CompactBlock hash) whose tree
+    /// state names another block, read through the store pinned entries are written to, or
+    /// from the pinned store when that one is a read-only replica. None when a store did not
+    /// answer (or its role is not known): nothing can be decided.
+    fn stale(&self, blocks: Vec<(u64, Vec<u8>)>) -> BoxFuture<'_, Option<PinnedStale>>;
+    /// Delete the entries `found` names, through the writer they were read through: Some(true)
+    /// when deleted, Some(false) when they were read from a read-only replica or the writer
+    /// answers read-only (nothing deleted), None when that writer is no longer the one chosen
+    /// or did not answer.
+    fn delete(&self, found: PinnedStale) -> BoxFuture<'_, Option<bool>>;
+}
+
+/// Whether `named` (a hash as an answer carries it, in either byte order) names the block
+/// whose CompactBlock hash is `block`.
+pub fn names_block(named: &[u8], block: &[u8]) -> bool {
+    named == block || named.iter().rev().eq(block.iter())
 }
 
 /// Key-value operations the cache needs. Every method is fail-open: an error reads as a miss
@@ -166,6 +257,10 @@ pub trait CacheStore: Send + Sync {
     fn tip_cell(&self) -> &TipCell;
     /// Values for `keys`, in order.
     fn mget(&self, keys: Vec<String>) -> BoxFuture<'_, Vec<Option<Bytes>>>;
+    /// [`Self::mget`] that tells an error from misses: None when the store did not answer.
+    fn mget_checked(&self, keys: Vec<String>) -> BoxFuture<'_, Option<Vec<Option<Bytes>>>> {
+        Box::pin(async move { Some(self.mget(keys).await) })
+    }
     /// Store `value`; `ttl_secs` None = no expiry (LRU only); `epoch` Some = write only while
     /// the shared epoch still equals it.
     fn set(
@@ -176,6 +271,18 @@ pub trait CacheStore: Send + Sync {
         epoch: Option<u64>,
     ) -> BoxFuture<'_, ()>;
     fn del(&self, keys: Vec<String>) -> BoxFuture<'_, ()>;
+    /// Store `value` under `key` with no expiry, only where no entry is and only while the
+    /// shared epoch still equals `epoch` (an epoch-checked `set` with `NX`).
+    fn set_nx(&self, key: String, value: Bytes, epoch: u64) -> BoxFuture<'_, ()>;
+    /// [`Self::set_nx`] of several entries in one round trip; false on an error.
+    fn set_many_nx(&self, entries: Vec<(String, Bytes)>, epoch: u64) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            for (k, v) in entries {
+                self.set_nx(k, v, epoch).await;
+            }
+            true
+        })
+    }
     /// `SET key value NX PX ttl_ms`: Some(true) when acquired, Some(false) when held by
     /// another value, None on error.
     fn set_nx_px(&self, key: String, value: String, ttl_ms: u64) -> BoxFuture<'_, Option<bool>>;
@@ -240,6 +347,16 @@ pub trait CacheStore: Send + Sync {
     ) -> BoxFuture<'_, Option<bool>>;
     /// Delete `key` only if it still holds `value` (one atomic script).
     fn release_lock(&self, key: String, value: String) -> BoxFuture<'_, Option<bool>>;
+    /// `SET key value PX ttl_ms` only while `key` holds `held` (`None`: absent), in one atomic
+    /// script: Some(true) when set, Some(false) when it holds something else, None on error.
+    /// A value is never removed without its replacement being written.
+    fn swap_lock(
+        &self,
+        key: String,
+        held: Option<String>,
+        value: String,
+        ttl_ms: u64,
+    ) -> BoxFuture<'_, Option<bool>>;
 }
 
 /// The index key of `height`.
@@ -472,6 +589,29 @@ pub(crate) mod test_support {
         pub down: std::sync::atomic::AtomicBool,
         /// `Some((part, delay))`: an `mget` of a key containing `part` takes `delay`.
         pub slow_mget: Mutex<Option<(String, Duration)>>,
+        /// Reads answer "nothing" (fail-open, as on an error) while writes still work.
+        pub fail_reads: std::sync::atomic::AtomicBool,
+        /// Every `mget_checked` fails (the other operations work).
+        pub fail_checked_reads: std::sync::atomic::AtomicBool,
+        /// `set` drops writes of keys containing this.
+        pub drop_sets_with: Mutex<Option<String>>,
+        /// `set_nx_px` fails (no answer) for keys containing this.
+        pub fail_lock_writes_with: Mutex<Option<String>>,
+        /// `set_nx_px` or `swap_lock` fails (no answer) once for a key containing this.
+        pub fail_lock_write_once: Mutex<Option<String>>,
+        /// `swap_lock` of a key containing this is applied once and gives no answer.
+        pub swap_unanswered_once: Mutex<Option<String>>,
+        /// `Some(n)`: the next n `del_if_lock_held` work, the ones after fail (no answer).
+        pub fenced_dels_before_failing: Mutex<Option<usize>>,
+        /// `del_if_lock_held` calls made.
+        pub fenced_dels: std::sync::atomic::AtomicUsize,
+        /// `del_if_lock_held` answers this much later (after deleting).
+        pub fenced_del_delay: Mutex<Option<Duration>>,
+        /// The next `set_if_lock_held` with a key containing this fails (no answer, nothing
+        /// written).
+        pub fail_fenced_write_once: Mutex<Option<String>>,
+        /// `epoch_current` answers that the epoch moved on.
+        pub epoch_moved: std::sync::atomic::AtomicBool,
     }
 
     impl Default for MemStore {
@@ -486,6 +626,17 @@ pub(crate) mod test_support {
                 epoch: 42,
                 down: std::sync::atomic::AtomicBool::new(false),
                 slow_mget: Mutex::new(None),
+                fail_reads: std::sync::atomic::AtomicBool::new(false),
+                fail_checked_reads: std::sync::atomic::AtomicBool::new(false),
+                drop_sets_with: Mutex::new(None),
+                fail_lock_writes_with: Mutex::new(None),
+                fail_lock_write_once: Mutex::new(None),
+                swap_unanswered_once: Mutex::new(None),
+                fenced_dels_before_failing: Mutex::new(None),
+                fenced_dels: std::sync::atomic::AtomicUsize::new(0),
+                fenced_del_delay: Mutex::new(None),
+                fail_fenced_write_once: Mutex::new(None),
+                epoch_moved: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -524,6 +675,18 @@ pub(crate) mod test_support {
         fn epoch(&self) -> BoxFuture<'_, u64> {
             Box::pin(async move { self.epoch })
         }
+        fn mget_checked(&self, keys: Vec<String>) -> BoxFuture<'_, Option<Vec<Option<Bytes>>>> {
+            Box::pin(async move {
+                if self.is_down()
+                    || self
+                        .fail_checked_reads
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return None;
+                }
+                Some(self.mget(keys).await)
+            })
+        }
         fn key_prefix(&self, epoch: u64) -> String {
             format!("ohttp:testnet:lwd:{epoch}:v3:deadbeef:")
         }
@@ -545,7 +708,7 @@ pub(crate) mod test_support {
                 if let Some((_, delay)) = slow {
                     tokio::time::sleep(delay).await;
                 }
-                if self.is_down() {
+                if self.is_down() || self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
                     return vec![None; keys.len()];
                 }
                 let data = self.data.lock().unwrap();
@@ -568,7 +731,27 @@ pub(crate) mod test_support {
                 if let Some(e) = epoch {
                     assert_eq!(e, self.epoch, "epoch-checked write with a stale epoch");
                 }
-                self.data.lock().unwrap().insert(key, (value, ttl_secs));
+                let dropped = self
+                    .drop_sets_with
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|part| key.contains(part.as_str()));
+                if !dropped {
+                    self.data.lock().unwrap().insert(key, (value, ttl_secs));
+                }
+            })
+        }
+        fn set_nx(&self, key: String, value: Bytes, epoch: u64) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                if self.is_down() || epoch != self.epoch {
+                    return;
+                }
+                self.data
+                    .lock()
+                    .unwrap()
+                    .entry(key)
+                    .or_insert((value, None));
             })
         }
         fn del(&self, keys: Vec<String>) -> BoxFuture<'_, ()> {
@@ -589,7 +772,23 @@ pub(crate) mod test_support {
             ttl_ms: u64,
         ) -> BoxFuture<'_, Option<bool>> {
             Box::pin(async move {
-                if self.is_down() {
+                let failing = self
+                    .fail_lock_writes_with
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|part| key.contains(part.as_str()));
+                let once = {
+                    let mut once = self.fail_lock_write_once.lock().unwrap();
+                    let hit = once
+                        .as_ref()
+                        .is_some_and(|part| key.contains(part.as_str()));
+                    if hit {
+                        *once = None;
+                    }
+                    hit
+                };
+                if self.is_down() || failing || once {
                     return None;
                 }
                 let now = tokio::time::Instant::now();
@@ -661,6 +860,16 @@ pub(crate) mod test_support {
             keys: Vec<String>,
         ) -> BoxFuture<'_, Option<bool>> {
             Box::pin(async move {
+                self.fenced_dels
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                {
+                    let mut left = self.fenced_dels_before_failing.lock().unwrap();
+                    match left.as_mut() {
+                        Some(0) => return None,
+                        Some(n) => *n -= 1,
+                        None => {}
+                    }
+                }
                 if self.is_down() {
                     return None;
                 }
@@ -674,9 +883,15 @@ pub(crate) mod test_support {
                 if !held {
                     return Some(false);
                 }
-                let mut data = self.data.lock().unwrap();
-                for k in keys {
-                    data.remove(&k);
+                {
+                    let mut data = self.data.lock().unwrap();
+                    for k in keys {
+                        data.remove(&k);
+                    }
+                }
+                let delay = *self.fenced_del_delay.lock().unwrap();
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
                 }
                 Some(true)
             })
@@ -715,6 +930,9 @@ pub(crate) mod test_support {
                 if self.is_down() {
                     return None;
                 }
+                if self.epoch_moved.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Some(false);
+                }
                 Some(epoch == self.epoch)
             })
         }
@@ -744,6 +962,16 @@ pub(crate) mod test_support {
             Box::pin(async move {
                 if self.is_down() {
                     return None;
+                }
+                {
+                    let mut once = self.fail_fenced_write_once.lock().unwrap();
+                    let hit = once.as_ref().is_some_and(|part| {
+                        entries.iter().any(|(k, _, _)| k.contains(part.as_str()))
+                    });
+                    if hit {
+                        *once = None;
+                        return None;
+                    }
                 }
                 let now = tokio::time::Instant::now();
                 let mut locks = self.locks.lock().unwrap();
@@ -775,6 +1003,60 @@ pub(crate) mod test_support {
                 Some(true)
             })
         }
+        fn swap_lock(
+            &self,
+            key: String,
+            held: Option<String>,
+            value: String,
+            ttl_ms: u64,
+        ) -> BoxFuture<'_, Option<bool>> {
+            Box::pin(async move {
+                let failing = self
+                    .fail_lock_writes_with
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|part| key.contains(part.as_str()));
+                let once = {
+                    let mut once = self.fail_lock_write_once.lock().unwrap();
+                    let hit = once
+                        .as_ref()
+                        .is_some_and(|part| key.contains(part.as_str()));
+                    if hit {
+                        *once = None;
+                    }
+                    hit
+                };
+                if self.is_down() || failing || once {
+                    return None;
+                }
+                let unanswered = {
+                    let mut once = self.swap_unanswered_once.lock().unwrap();
+                    let hit = once
+                        .as_ref()
+                        .is_some_and(|part| key.contains(part.as_str()));
+                    if hit {
+                        *once = None;
+                    }
+                    hit
+                };
+                let now = tokio::time::Instant::now();
+                let mut locks = self.locks.lock().unwrap();
+                let current = locks
+                    .get(&key)
+                    .filter(|(_, exp)| *exp > now)
+                    .map(|(v, _)| v.clone());
+                if current != held {
+                    return Some(false);
+                }
+                locks.insert(key, (value, now + Duration::from_millis(ttl_ms)));
+                if unanswered {
+                    None
+                } else {
+                    Some(true)
+                }
+            })
+        }
         fn release_lock(&self, key: String, value: String) -> BoxFuture<'_, Option<bool>> {
             Box::pin(async move {
                 if self.is_down() {
@@ -800,6 +1082,16 @@ pub(crate) mod test_support {
         pub replica: std::sync::atomic::AtomicBool,
         /// Writes attempted (refused ones included).
         pub writes: std::sync::atomic::AtomicUsize,
+        /// Reads answer "nothing" (fail-open, as on an error) while writes still work.
+        pub fail_reads: std::sync::atomic::AtomicBool,
+        /// The number of keys of every `del` sent.
+        pub del_sizes: Mutex<Vec<usize>>,
+        /// Every `mget` takes this long.
+        pub slow_mget: Mutex<Option<Duration>>,
+        /// `Some(n)`: the next n `del_checked` work, the ones after fail (nothing deleted).
+        pub dels_before_failing: Mutex<Option<usize>>,
+        /// Runs once after the next `del_checked` (another process takes a lock, say).
+        pub after_del: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl MemPermanent {
@@ -815,16 +1107,50 @@ pub(crate) mod test_support {
                 .unwrap()
                 .insert(key.to_string(), value.into());
         }
+        pub fn remove(&self, key: &str) {
+            self.data.lock().unwrap().remove(key);
+        }
         pub fn len(&self) -> usize {
             self.data.lock().unwrap().len()
         }
     }
 
     impl PermanentStore for MemPermanent {
+        fn mget_checked(&self, keys: Vec<String>) -> BoxFuture<'_, Option<Vec<Option<Bytes>>>> {
+            Box::pin(async move {
+                if self.is_down() {
+                    return None;
+                }
+                Some(self.mget(keys).await)
+            })
+        }
+        fn del_checked(&self, keys: Vec<String>) -> BoxFuture<'_, bool> {
+            Box::pin(async move {
+                {
+                    let mut left = self.dels_before_failing.lock().unwrap();
+                    match left.as_mut() {
+                        Some(0) => return false,
+                        Some(n) => *n -= 1,
+                        None => {}
+                    }
+                }
+                let ok = !self.is_down() && self.writable();
+                self.del(keys).await;
+                let hook = self.after_del.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                ok
+            })
+        }
         fn mget(&self, keys: Vec<String>) -> BoxFuture<'_, Vec<Option<Bytes>>> {
             Box::pin(async move {
                 self.mgets.lock().unwrap().push(keys.clone());
-                if self.is_down() {
+                let slow = *self.slow_mget.lock().unwrap();
+                if let Some(delay) = slow {
+                    tokio::time::sleep(delay).await;
+                }
+                if self.is_down() || self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
                     return vec![None; keys.len()];
                 }
                 let data = self.data.lock().unwrap();
@@ -842,8 +1168,24 @@ pub(crate) mod test_support {
                 true
             })
         }
+        fn set_nx(&self, key: String, value: Bytes) -> BoxFuture<'_, Option<bool>> {
+            Box::pin(async move {
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.is_down() || !self.writable() {
+                    return None;
+                }
+                let mut data = self.data.lock().unwrap();
+                if data.contains_key(&key) {
+                    return Some(false);
+                }
+                data.insert(key, value);
+                Some(true)
+            })
+        }
         fn del(&self, keys: Vec<String>) -> BoxFuture<'_, ()> {
             Box::pin(async move {
+                self.del_sizes.lock().unwrap().push(keys.len());
                 self.writes
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if self.is_down() || !self.writable() {
@@ -930,6 +1272,51 @@ pub(crate) mod test_support {
                 "reachable {reachable}, CI {ci}, opt-out {allowed}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_held_tip_does_not_raise_the_highest_tip_seen() {
+        let cell = TipCell::new();
+        cell.set(Tip {
+            height: 100,
+            hash: vec![1],
+        });
+        cell.set_held_at(
+            Tip {
+                height: 500,
+                hash: vec![2],
+            },
+            tokio::time::Instant::now(),
+        );
+        assert_eq!(cell.get().map(|t| t.height), Some(500), "served");
+        assert_eq!(cell.highest(), 100);
+        // Told to the instance choice as any tip: a new held tip starts a poll round, the
+        // same one again does not.
+        let polls = || crate::lwd_endpoints::tests::POLL_TIPS_NOW.with(|n| n.get());
+        let before = polls();
+        cell.set_held_at(
+            Tip {
+                height: 501,
+                hash: vec![4],
+            },
+            tokio::time::Instant::now(),
+        );
+        assert_eq!(polls(), before + 1, "a new held tip");
+        cell.set_held_at(
+            Tip {
+                height: 501,
+                hash: vec![4],
+            },
+            tokio::time::Instant::now(),
+        );
+        assert_eq!(polls(), before + 1, "the same held tip again");
+        assert_eq!(cell.highest(), 100, "still not raised");
+        cell.clear();
+        cell.set(Tip {
+            height: 90,
+            hash: vec![3],
+        });
+        assert_eq!(cell.highest(), 100, "never lowered");
     }
 
     #[test]

@@ -48,7 +48,14 @@
 //!   mismatch the cached entries involved are deleted and the rest of the range is fetched from
 //!   lightwalletd without consulting the cache again. Blocks with unknown hashes are not a
 //!   mismatch, and two upstream blocks that do not chain are passed through as lightwalletd sent
-//!   them.
+//!   them. With `FINAL_REPAIR`, an entry involved that is final (a permanent entry, or a cache
+//!   entry at least `PERMANENT_DEPTH` below the tip) is not deleted: one fetch cannot tell
+//!   whether the entry or the backend is on another chain. It is dropped from the local LRU and
+//!   the lower height of the pair is reported to the chain follower, whose repair checks the
+//!   stored final entries against its index (`final_repair`). After any mismatch the rest of
+//!   the range stores none of its final blocks, permanent entries are written only where none
+//!   is (`SET NX`: only the repair replaces one), and a fetched final block is not put in the
+//!   LRU.
 //! - **Singleflight**: identical gap fetches share one upstream call (`singleflight::Flights`).
 
 use crate::chunked_stream::UpFrame;
@@ -65,6 +72,7 @@ use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 use prost::Message;
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -318,6 +326,30 @@ pub struct UpstreamResponse {
 pub trait BlockSource: Send + Sync {
     /// Send a `GetBlockRange` gRPC request body.
     fn fetch(&self, body: Vec<u8>) -> BoxFuture<'static, Result<UpstreamResponse>>;
+
+    /// The instance addresses these requests can reach, each to be asked on its own with
+    /// [`Self::fetch_at`]: an empty list for one address that is not resolved into instances
+    /// (asked with [`Self::fetch_reserved`]); None when unknown.
+    fn instance_addrs(&self) -> BoxFuture<'static, Option<Vec<std::net::SocketAddr>>> {
+        Box::pin(async { None })
+    }
+
+    /// [`Self::fetch`] for the final-entry repair's confirmation: on permits of its own where
+    /// the source has them (the request load does not shed it).
+    fn fetch_reserved(&self, body: Vec<u8>) -> BoxFuture<'static, Result<UpstreamResponse>> {
+        self.fetch(body)
+    }
+
+    /// [`Self::fetch`] sent to the instance at `addr` only: no hedge, no retry, no other
+    /// address (on the repair's permits, as [`Self::fetch_reserved`]).
+    fn fetch_at(
+        &self,
+        addr: std::net::SocketAddr,
+        body: Vec<u8>,
+    ) -> BoxFuture<'static, Result<UpstreamResponse>> {
+        let _ = (addr, body);
+        Box::pin(async { Err(anyhow::anyhow!("no per-instance calls on this source")) })
+    }
 }
 
 /// One block as fetched or cached.
@@ -359,6 +391,18 @@ impl FetchedBlock {
         self.frame.slice(5..)
     }
 }
+
+/// Whether `height` is known not to be final: both known, and not final against `tip` nor
+/// against the highest tip seen before (`highest`): a height once final stays so when the tip
+/// goes back (a backend behind on another chain).
+fn known_not_final_since(height: Option<u64>, tip: Option<&Tip>, highest: u64) -> bool {
+    matches!((height, tip), (Some(h), Some(t))
+        if h.saturating_add(crate::store::PERMANENT_DEPTH) > t.height.max(highest))
+}
+
+/// A block for the fetch's writer: its tier, key, value, height, and whether its height was
+/// final, or not known not to be, when it was queued.
+type StoreItem = (Tier, String, Bytes, u64, bool);
 
 /// Whether `next` chains to `prev` in the given direction. Unknown hashes are not a mismatch.
 fn chains(prev: &FetchedBlock, next: &FetchedBlock, ascending: bool) -> bool {
@@ -410,6 +454,11 @@ pub struct BlockRangeCache {
     /// The permanent tier and its lowest height.
     permanent: Option<Arc<dyn PermanentStore>>,
     permanent_min_height: u64,
+    /// `FINAL_REPAIR`: final entries are never deleted or overwritten here; a final entry that
+    /// does not chain is reported to the chain follower's repair (`final_repair`).
+    final_repair: bool,
+    /// Unix milliseconds of the last report of a height to the repair (0: none).
+    suspect_reported_ms: AtomicU64,
 }
 
 /// Which store a block entry lives in.
@@ -424,6 +473,9 @@ struct Found {
     block: Arc<FetchedBlock>,
     key: String,
     tier: Tier,
+    /// A permanent entry, or a cache tier entry whose height was final (or not known not to
+    /// be: no tip) when it was read.
+    final_entry: bool,
 }
 
 /// A block in the assembly, with where it came from.
@@ -434,6 +486,8 @@ struct Blk {
     idx: usize,
     key: String,
     tier: Tier,
+    /// See [`Found::final_entry`] (false for a fetched block).
+    final_entry: bool,
 }
 
 enum Segment {
@@ -458,7 +512,21 @@ impl BlockRangeCache {
             network,
             permanent: None,
             permanent_min_height: 0,
+            final_repair: false,
+            suspect_reported_ms: AtomicU64::new(0),
         }
+    }
+
+    /// `FINAL_REPAIR` (see the field).
+    pub fn with_final_repair(mut self, on: bool) -> Self {
+        self.final_repair = on;
+        self
+    }
+
+    /// Whether `height` is known not to be final against `tip` and the highest tip this
+    /// process has seen (see [`known_not_final_since`]).
+    fn known_not_final(&self, height: Option<u64>, tip: Option<&Tip>) -> bool {
+        known_not_final_since(height, tip, self.store.tip_cell().highest())
     }
 
     /// Attach the permanent tier for heights `>= min_height`.
@@ -504,10 +572,16 @@ impl BlockRangeCache {
             return;
         }
         let network = self.network.clone();
+        let nx = self.final_repair;
         tokio::spawn(async move {
             let mut n = 0u64;
             for (key, value) in entries {
-                if perm.set(key, value).await {
+                let written = if nx {
+                    perm.set_nx(key, value).await == Some(true)
+                } else {
+                    perm.set(key, value).await
+                };
+                if written {
                     n += 1;
                 }
             }
@@ -528,6 +602,8 @@ impl BlockRangeCache {
     ) -> Vec<Option<Found>> {
         let n = heights.len();
         let tip = self.store.tip_cell().get();
+        // Values read from a store are admitted to the LRU only if no clear came in between.
+        let generation = self.local.as_ref().map_or(0, |l| l.generation());
         let mut out: Vec<Option<Found>> = (0..n).map(|_| None).collect();
 
         // 1. Permanent tier.
@@ -545,6 +621,7 @@ impl BlockRangeCache {
                                 block: Arc::new(block),
                                 key,
                                 tier: Tier::Permanent,
+                                final_entry: true,
                             })
                         }
                         None => {
@@ -573,12 +650,13 @@ impl BlockRangeCache {
                         Some(block) => {
                             hits += 1;
                             if let Some(l) = &self.local {
-                                l.insert(keys[j].clone(), bytes);
+                                l.insert_at(generation, keys[j].clone(), bytes);
                             }
                             out[i] = Some(Found {
                                 block: Arc::new(block),
                                 key: keys[j].clone(),
                                 tier: Tier::Permanent,
+                                final_entry: true,
                             });
                         }
                         None => bad.push(keys[j].clone()),
@@ -641,7 +719,7 @@ impl BlockRangeCache {
                 Validity::Current => {
                     if !from_local {
                         if let Some(l) = &self.local {
-                            l.insert(block_keys[j].clone(), bytes.clone());
+                            l.insert_at(generation, block_keys[j].clone(), bytes.clone());
                         }
                     }
                     if self.permanent_write(heights[i], tip.as_ref()) {
@@ -654,11 +732,21 @@ impl BlockRangeCache {
                         block: Arc::new(block),
                         key: block_keys[j].clone(),
                         tier: Tier::Cache,
+                        final_entry: !self.known_not_final(Some(heights[i]), tip.as_ref()),
                     });
                 }
                 Validity::Stale => {
                     crate::health::record_block_cache_stale(&self.network);
-                    stale_keys.push(block_keys[j].clone());
+                    if self.final_repair && !self.known_not_final(Some(heights[i]), tip.as_ref()) {
+                        // A final entry the index does not name: either may be on another
+                        // chain. Not served, not deleted: left to the repair.
+                        if let Some(l) = &self.local {
+                            l.invalidate(&block_keys[j]);
+                        }
+                        self.report_suspect(Some(heights[i]), pool);
+                    } else {
+                        stale_keys.push(block_keys[j].clone());
+                    }
                 }
                 Validity::Unknown => {
                     crate::health::record_block_cache_unvalidated(&self.network);
@@ -683,7 +771,9 @@ impl BlockRangeCache {
         out
     }
 
-    /// Start or join the upstream fetch of `[start, end]` (request order) with `extra` fields.
+    /// Start or join the upstream fetch of `[start, end]` (request order) with `extra` fields;
+    /// its final blocks are stored only with `store_final`.
+    #[allow(clippy::too_many_arguments)]
     fn fetch_blocks(
         self: &Arc<Self>,
         start: u64,
@@ -692,8 +782,13 @@ impl BlockRangeCache {
         prefix: &str,
         pool: &str,
         epoch: u64,
+        store_final: bool,
     ) -> Reader<FetchItem> {
-        let flight_key = format!("{start}-{end}:{pool}:{}", hex::encode(extra));
+        let flight_key = format!(
+            "{start}-{end}:{pool}:{}:{}",
+            hex::encode(extra),
+            u8::from(store_final)
+        );
         let this = self.clone();
         let body = BlockRangeRequest::grpc_body(start, end, extra);
         let prefix = prefix.to_string();
@@ -702,7 +797,8 @@ impl BlockRangeCache {
             self.flights
                 .join_or_start(flight_key, move |shared| -> BoxFuture<'static, ()> {
                     Box::pin(async move {
-                        this.run_fetch(&shared, body, &prefix, &pool, epoch).await;
+                        this.run_fetch(&shared, body, &prefix, &pool, epoch, store_final)
+                            .await;
                     })
                 });
         if joined {
@@ -713,7 +809,7 @@ impl BlockRangeCache {
     }
 
     /// The upstream call behind one singleflight entry: forwards every frame to the replay
-    /// buffer and stores each decoded block.
+    /// buffer and stores each decoded block (none at a final height unless `store_final`).
     async fn run_fetch(
         self: &Arc<Self>,
         shared: &Arc<crate::singleflight::Shared<FetchItem>>,
@@ -721,6 +817,7 @@ impl BlockRangeCache {
         prefix: &str,
         pool: &str,
         epoch: u64,
+        store_final: bool,
     ) {
         crate::health::record_upstream_call(&self.network, "GetBlockRange");
         let resp = match self.source.fetch(body).await {
@@ -751,18 +848,34 @@ impl BlockRangeCache {
 
         // One writer per fetch stores the blocks in order behind the response; the fetch never
         // waits on Redis. Final blocks go to the permanent tier, the rest to the cache Redis.
-        let (store_tx, mut store_rx) = mpsc::channel::<(Tier, String, Bytes)>(STORE_QUEUE);
+        let (store_tx, mut store_rx) = mpsc::channel::<StoreItem>(STORE_QUEUE);
         let store = self.store.clone();
         let permanent = self.permanent.clone();
         let network = self.network.clone();
+        // With FINAL_REPAIR an entry once stored is replaced only by the repair.
+        let nx = self.final_repair;
         tokio::spawn(async move {
-            while let Some((tier, key, value)) = store_rx.recv().await {
+            while let Some((tier, key, value, height, queued_final)) = store_rx.recv().await {
+                // Classified again when written: the height may have become final meanwhile.
+                let final_or_unknown = queued_final
+                    || !known_not_final_since(
+                        Some(height),
+                        store.tip_cell().get().as_ref(),
+                        store.tip_cell().highest(),
+                    );
                 match (tier, &permanent) {
                     (Tier::Permanent, Some(p)) => {
-                        if p.set(key, value).await {
+                        let written = if nx {
+                            p.set_nx(key, value).await == Some(true)
+                        } else {
+                            p.set(key, value).await
+                        };
+                        if written {
                             crate::health::record_block_permanent(&network, "stored", 1);
                         }
                     }
+                    // A final (or unknown) height in the cache tier: also only where none is.
+                    _ if nx && final_or_unknown => store.set_nx(key, value, epoch).await,
                     _ => store.set(key, value, None, Some(epoch)).await,
                 }
             }
@@ -779,7 +892,9 @@ impl BlockRangeCache {
                     for frame in splitter.push(&data) {
                         let block = Arc::new(FetchedBlock::from_frame(frame));
                         blocks += 1;
-                        self.maybe_store(&store_tx, &block, prefix, pool, tip.as_ref());
+                        if store_final || self.known_not_final(block.height, tip.as_ref()) {
+                            self.maybe_store(&store_tx, &block, prefix, pool, tip.as_ref());
+                        }
                         shared.push(FetchItem::Block(block));
                     }
                 }
@@ -814,7 +929,7 @@ impl BlockRangeCache {
     /// cache Redis) and put it in the local LRU under that tier's key.
     fn maybe_store(
         &self,
-        store_tx: &mpsc::Sender<(Tier, String, Bytes)>,
+        store_tx: &mpsc::Sender<StoreItem>,
         block: &Arc<FetchedBlock>,
         prefix: &str,
         pool: &str,
@@ -832,10 +947,21 @@ impl BlockRangeCache {
         } else {
             (Tier::Cache, block_key(prefix, pool, height))
         };
-        if let Some(l) = &self.local {
+        // With FINAL_REPAIR a block whose height is final, or not known not to be (no tip), is
+        // written only where no entry is and not put in the LRU from a fetch: the stored entry
+        // may be another one, and is read from its tier.
+        let final_or_unknown = !self.known_not_final(Some(height), tip);
+        if let Some(l) = self
+            .local
+            .as_ref()
+            .filter(|_| !(self.final_repair && final_or_unknown))
+        {
             l.insert(key.clone(), block.message());
         }
-        if store_tx.try_send((tier, key, block.message())).is_err() {
+        if store_tx
+            .try_send((tier, key, block.message(), height, final_or_unknown))
+            .is_err()
+        {
             debug!(network = %self.network, height, "block cache write skipped (store queue full)");
         }
     }
@@ -861,6 +987,9 @@ impl BlockRangeCache {
 
             let mut idx = 0usize;
             let mut use_cache = true;
+            // False once a stored final entry did not chain (`FINAL_REPAIR`): the rest of the
+            // range is served from upstream without storing its final blocks.
+            let mut store_final = true;
             let mut held: Option<Blk> = None;
             let mut lookahead: VecDeque<(usize, Option<Found>)> = VecDeque::new();
             let mut hits = 0u64;
@@ -888,6 +1017,7 @@ impl BlockRangeCache {
                                 idx,
                                 key: found.key,
                                 tier: found.tier,
+                                final_entry: found.final_entry,
                             })
                         }
                         None => {
@@ -928,17 +1058,26 @@ impl BlockRangeCache {
                             }
                             Some(prev) => {
                                 crate::health::record_block_cache_continuity_mismatch(&this.network);
-                                warn!(
-                                    network = %this.network,
-                                    prev_height = ?prev.block.height,
-                                    next_height = ?blk.block.height,
-                                    "block cache continuity mismatch; refetching the rest of the range"
-                                );
-                                let mut stale = vec![(blk.key.clone(), blk.tier)];
+                                let mut stale = vec![&blk];
                                 if prev.from_cache {
-                                    stale.push((prev.key.clone(), prev.tier));
+                                    stale.push(&prev);
                                 }
-                                this.drop_entries(stale).await;
+                                let pair = [prev.block.height, blk.block.height];
+                                // A kept final entry is met again by every request until the
+                                // repair replaces it: logged at most once a minute (counted
+                                // every time).
+                                let kept = this.drop_or_report(&stale, pair, &pool).await;
+                                if kept {
+                                    store_final = false;
+                                }
+                                if !kept || crate::health::warn_due(&this.network, "final_mismatch") {
+                                    warn!(
+                                        network = %this.network,
+                                        prev_height = ?prev.block.height,
+                                        next_height = ?blk.block.height,
+                                        "block cache continuity mismatch; refetching the rest of the range"
+                                    );
+                                }
                                 use_cache = false;
                                 lookahead.clear();
                                 if prev.from_cache {
@@ -953,7 +1092,10 @@ impl BlockRangeCache {
                         idx += 1;
                     }
                     Segment::Fetch { from, to } => {
-                        let mut reader = this.fetch_blocks(heights[from], heights[to], &extra, &prefix, &pool, epoch);
+                        // With FINAL_REPAIR, once a range left the cache after a mismatch, its
+                        // final blocks are not stored.
+                        let fetch_store_final = store_final && (use_cache || !this.final_repair);
+                        let mut reader = this.fetch_blocks(heights[from], heights[to], &extra, &prefix, &pool, epoch, fetch_store_final);
                         let mut restart: Option<usize> = None;
                         let mut pos = from;
                         while let Some(item) = reader.next().await {
@@ -965,6 +1107,7 @@ impl BlockRangeCache {
                                         idx: pos.min(to),
                                         key: String::new(),
                                         tier: Tier::Cache,
+                                        final_entry: false,
                                     };
                                     pos += 1;
                                     match held.take() {
@@ -977,13 +1120,19 @@ impl BlockRangeCache {
                                             // The cached block we were holding is stale: drop it,
                                             // refetch from its height without the cache.
                                             crate::health::record_block_cache_continuity_mismatch(&this.network);
-                                            warn!(
-                                                network = %this.network,
-                                                prev_height = ?prev.block.height,
-                                                next_height = ?blk.block.height,
-                                                "cached block does not chain to upstream; refetching"
-                                            );
-                                            this.drop_entries(vec![(prev.key.clone(), prev.tier)]).await;
+                                            let pair = [prev.block.height, blk.block.height];
+                                            let kept = this.drop_or_report(&[&prev], pair, &pool).await;
+                                            if kept {
+                                                store_final = false;
+                                            }
+                                            if !kept || crate::health::warn_due(&this.network, "final_mismatch") {
+                                                warn!(
+                                                    network = %this.network,
+                                                    prev_height = ?prev.block.height,
+                                                    next_height = ?blk.block.height,
+                                                    "cached block does not chain to upstream; refetching"
+                                                );
+                                            }
                                             use_cache = false;
                                             lookahead.clear();
                                             restart = Some(prev.idx);
@@ -1025,8 +1174,80 @@ impl BlockRangeCache {
         }
     }
 
+    /// The stored entries `stale` of the pair of heights `pair` did not chain. Without
+    /// `FINAL_REPAIR`, or when none of them is final (as classified when it was read: a
+    /// permanent entry, or a cache tier entry whose height was not known not to be final),
+    /// they are deleted from the local LRU and from their tier, as always. With it, a final one
+    /// is only dropped from the local LRU: one fetch is no proof that it is the stored entry and
+    /// not the backend that is on another chain, so the chain follower's repair is asked to
+    /// check it, with the lower height of the pair and the request's pool filter (at most once
+    /// every `SUSPECT_REPORT_EVERY` per process); the others are deleted. Returns whether a
+    /// final entry was involved.
+    async fn drop_or_report(&self, stale: &[&Blk], pair: [Option<u64>; 2], pool: &str) -> bool {
+        let final_involved = self.final_repair && stale.iter().any(|b| b.final_entry);
+        let mut drop = Vec::new();
+        for b in stale {
+            if final_involved && b.final_entry {
+                if let Some(l) = &self.local {
+                    l.invalidate(&b.key);
+                }
+            } else {
+                drop.push((b.key.clone(), b.tier));
+            }
+        }
+        self.drop_entries(drop).await;
+        if final_involved {
+            // The lower height of the pair: the repair walks down to it and below.
+            self.report_suspect(pair.into_iter().flatten().min(), pool);
+        }
+        final_involved
+    }
+
+    /// Ask the repair to check the stored final entries down from `height`: the suspect key is
+    /// written only when absent, at most once every `SUSPECT_REPORT_EVERY` per process, off the
+    /// request path.
+    fn report_suspect(&self, height: Option<u64>, pool: &str) {
+        use crate::final_repair::{
+            encode_mismatch, suspect_key, SUSPECT_REPORT_EVERY, SUSPECT_TTL_SECS,
+        };
+        crate::health::record_final_suspect(&self.network);
+        let Some(height) = height else { return };
+        // Deeper than the repair walks: counted, not written (it would only hold the key).
+        if self.store.tip_cell().get().is_some_and(|t| {
+            t.height.saturating_sub(height) > crate::final_repair::MAX_REPAIR_DEPTH
+        }) {
+            return;
+        }
+        let now = crate::store::unix_ms_now().max(1);
+        let last = self.suspect_reported_ms.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < SUSPECT_REPORT_EVERY.as_millis() as u64 {
+            return;
+        }
+        if self
+            .suspect_reported_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let store = self.store.clone();
+        let value = encode_mismatch(height, pool);
+        tokio::spawn(async move {
+            store
+                .set_nx_px(
+                    suspect_key(&store.chain_prefix()),
+                    value,
+                    SUSPECT_TTL_SECS * 1000,
+                )
+                .await;
+        });
+    }
+
     /// Delete entries from the local LRU and from the tier each lives in.
     async fn drop_entries(&self, keys: Vec<(String, Tier)>) {
+        if keys.is_empty() {
+            return;
+        }
         if let Some(l) = &self.local {
             for (k, _) in &keys {
                 l.invalidate(k);
@@ -1083,6 +1304,11 @@ pub(crate) mod test_support {
             header: vec![0xab; 40 + (height % 7) as usize],
         }
         .encode_to_vec()
+    }
+
+    /// A block of `height` with the given hashes.
+    pub fn block_with(height: u64, hash: Vec<u8>, prev_hash: Vec<u8>) -> Vec<u8> {
+        full_block(height, hash, prev_hash)
     }
 
     /// A block of `fork` whose parent is also of `fork` (a stale entry for tests).
@@ -1316,6 +1542,22 @@ mod tests {
 
         fn perm(&self) -> &Arc<MemPermanent> {
             self.permanent.as_ref().expect("permanent tier")
+        }
+
+        /// The same rig with `FINAL_REPAIR` on.
+        fn repairing(mut self) -> Self {
+            let cache = Arc::try_unwrap(self.cache).ok().expect("one owner");
+            self.cache = Arc::new(cache.with_final_repair(true));
+            self
+        }
+
+        /// The height reported to the repair, if any.
+        async fn suspect(&self) -> Option<String> {
+            settle().await;
+            self.store
+                .lock_holder(crate::final_repair::suspect_key(&self.store.chain_prefix()))
+                .await
+                .flatten()
         }
 
         /// Put the canonical block at `height` in the store (and the index when `indexed`).
@@ -1837,6 +2079,458 @@ mod tests {
             local.get(&rig.perm_key(6002)).is_some(),
             "small fetched block is admitted"
         );
+    }
+
+    #[tokio::test]
+    async fn with_repair_a_stale_permanent_entry_is_reported_and_left_to_the_repair() {
+        // 3000..=3004 hold blocks of another chain in the permanent tier; their neighbours are
+        // canonical. The first broken link (2999 -> 3000) is found between two final entries.
+        // 3007..=3008 are not stored at all.
+        let rig = Rig::with_permanent(10_000, Some(10_000), true, 1000).repairing();
+        for h in 2998..=3006 {
+            let msg = if (3000..=3004).contains(&h) {
+                block_msg(h, 1)
+            } else {
+                rig.chain.msg(h)
+            };
+            rig.perm().put(&rig.perm_key(h), msg);
+        }
+        let local = rig.local.clone().unwrap();
+        let (body, trailers) = collect(&rig.cache, request(2998, 3008)).await;
+        assert_eq!(body, concat(&rig.chain.frames_for(2998, 3008)));
+        assert_eq!(trailers, vec![("grpc-status".to_string(), "0".to_string())]);
+        // The rest of the range came from upstream, from the held block on.
+        assert_eq!(rig.calls(), vec![(2999, 3008)]);
+        assert_eq!(rig.suspect().await.as_deref(), Some("mismatch:2999"));
+        // Nothing was deleted from the permanent tier, nor overwritten by the refetch: one
+        // fetch is no proof; the follower's repair checks it against the index.
+        for h in 3000..=3004 {
+            assert_eq!(
+                rig.perm().get(&rig.perm_key(h)),
+                Some(Bytes::from(block_msg(h, 1))),
+                "{h} left to the repair"
+            );
+        }
+        // The refetched final blocks were stored nowhere, not even where nothing was, and the
+        // pair that did not chain was dropped from the LRU.
+        for h in 3007..=3008 {
+            assert_eq!(rig.perm().get(&rig.perm_key(h)), None, "{h}");
+            assert_eq!(rig.store.get(&rig.key(h)), None, "{h}");
+            assert_eq!(local.get(&rig.perm_key(h)), None, "{h}");
+        }
+        assert_eq!(local.get(&rig.perm_key(3000)), None);
+        assert_eq!(local.get(&rig.perm_key(2999)), None);
+    }
+
+    #[tokio::test]
+    async fn without_repair_a_stale_permanent_entry_is_dropped_and_refetched_as_before() {
+        let rig = Rig::with_permanent(10_000, Some(10_000), false, 1000);
+        for h in 2998..=3006 {
+            let msg = if (3000..=3004).contains(&h) {
+                block_msg(h, 1)
+            } else {
+                rig.chain.msg(h)
+            };
+            rig.perm().put(&rig.perm_key(h), msg);
+        }
+        let (body, _) = collect(&rig.cache, request(2998, 3006)).await;
+        assert_eq!(body, concat(&rig.chain.frames_for(2998, 3006)));
+        assert_eq!(rig.calls(), vec![(2999, 3006)]);
+        settle().await;
+        assert_eq!(rig.suspect().await, None, "nothing reported");
+        for h in 2999..=3006 {
+            assert_eq!(
+                rig.perm().get(&rig.perm_key(h)),
+                Some(Bytes::from(rig.chain.msg(h))),
+                "{h} replaced by the refetch"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn with_repair_a_backend_on_another_chain_does_not_replace_correct_final_entries() {
+        // 4000..=4010 are stored and correct. The backend answering the gap 4011..=4012 is on
+        // another chain from 4005: its 4011 does not chain to the stored 4010.
+        let rig = Rig::with_permanent(10_000, Some(10_000), false, 1000).repairing();
+        for h in 4000..=4010 {
+            rig.perm().put(&rig.perm_key(h), rig.chain.msg(h));
+        }
+        let correct: Vec<Vec<u8>> = (4000..=4010).map(|h| rig.chain.msg(h)).collect();
+        rig.chain.reorg_from(4005, 2);
+        let (body, _) = collect(&rig.cache, request(4000, 4012)).await;
+        // The client gets what the backend answers from the held block on, as before.
+        let mut want = Vec::new();
+        for msg in &correct[..10] {
+            want.extend_from_slice(&grpc_frame(msg));
+        }
+        want.extend_from_slice(&concat(&rig.chain.frames_for(4010, 4012)));
+        assert_eq!(body, want);
+        assert_eq!(rig.calls(), vec![(4011, 4012), (4010, 4012)]);
+        assert_eq!(rig.suspect().await.as_deref(), Some("mismatch:4010"));
+        settle().await;
+        // The stored entries stay as they were: the refetch from 4010 stored nothing final.
+        // (The first gap's blocks were written through, as before, where nothing was stored;
+        // the repair checks them against the index like any other final entry.)
+        for h in 4000..=4010 {
+            assert_eq!(
+                rig.perm().get(&rig.perm_key(h)),
+                Some(Bytes::from(correct[(h - 4000) as usize].clone())),
+                "{h} untouched"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn with_repair_a_non_final_entry_that_does_not_chain_is_dropped_as_before() {
+        // Inside the finality depth: 2095's hash is the index's, but its parent link is wrong.
+        let rig = Rig::new(2100, Some(2100), false).repairing();
+        for h in 2090..=2099 {
+            rig.cache_block(h, true);
+        }
+        rig.store.put(
+            &rig.key(2095),
+            block_with(2095, rig.chain.hash_at(2095), vec![0xee; 32]),
+        );
+        let (body, _) = collect(&rig.cache, request(2090, 2099)).await;
+        assert_eq!(body, concat(&rig.chain.frames_for(2090, 2099)));
+        assert_eq!(rig.calls(), vec![(2094, 2099)]);
+        assert_eq!(rig.suspect().await, None, "not a final entry");
+        settle().await;
+        assert_eq!(
+            rig.store.get(&rig.key(2095)),
+            Some(Bytes::from(rig.chain.msg(2095))),
+            "dropped and replaced by the refetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn suspects_are_reported_once_per_interval_and_never_over_a_pending_one() {
+        let rig = Rig::with_permanent(10_000, Some(10_000), false, 1000).repairing();
+        let key = crate::final_repair::suspect_key(&rig.store.chain_prefix());
+        rig.store
+            .set_nx_px(key.clone(), "reorg:2500:3000".to_string(), 60_000)
+            .await;
+        rig.perm().put(&rig.perm_key(3000), block_msg(3000, 1));
+        rig.perm().put(&rig.perm_key(2999), rig.chain.msg(2999));
+        let _ = collect(&rig.cache, request(2999, 3000)).await;
+        assert_eq!(
+            rig.suspect().await.as_deref(),
+            Some("reorg:2500:3000"),
+            "kept"
+        );
+        rig.store
+            .release_lock(key.clone(), "reorg:2500:3000".to_string())
+            .await;
+        let _ = collect(&rig.cache, request(2999, 3000)).await;
+        assert_eq!(rig.suspect().await, None, "within the interval");
+    }
+
+    #[tokio::test]
+    async fn with_repair_a_refetch_after_any_mismatch_stores_no_final_block() {
+        // Descending from the tip zone: 5060..=5050 cached (not final, indexed), 5049..=5001
+        // missing, 5000..=4990 stored final and correct. The backend answering the gap left the
+        // chain at 4995: its 5049 does not chain to the held 5050, a non-final entry.
+        let rig = Rig::with_permanent(5100, Some(5100), false, 1000).repairing();
+        for h in 5050..=5060 {
+            rig.cache_block(h, true);
+        }
+        let correct: Vec<Vec<u8>> = (4990..=5000).map(|h| rig.chain.msg(h)).collect();
+        // 4997 is not stored at all.
+        for h in (4990..=5000).filter(|h| *h != 4997) {
+            rig.perm().put(&rig.perm_key(h), rig.chain.msg(h));
+        }
+        rig.chain.reorg_from(4995, 2);
+        let _ = collect(&rig.cache, request(5060, 4990)).await;
+        settle().await;
+        for h in (4990..=5000).filter(|h| *h != 4997) {
+            assert_eq!(
+                rig.perm().get(&rig.perm_key(h)),
+                Some(Bytes::from(correct[(h - 4990) as usize].clone())),
+                "{h} untouched"
+            );
+        }
+        assert_eq!(rig.perm().get(&rig.perm_key(4997)), None, "not stored");
+        assert_eq!(rig.store.get(&rig.key(4997)), None, "not stored");
+    }
+
+    #[tokio::test]
+    async fn with_repair_a_failed_permanent_read_overwrites_nothing() {
+        // The permanent tier answers nothing (as on an error) while it takes writes; the
+        // backend answering is on another chain from 6000.
+        let rig = Rig::with_permanent(10_000, Some(10_000), false, 1000).repairing();
+        let correct: Vec<Vec<u8>> = (6000..=6005).map(|h| rig.chain.msg(h)).collect();
+        for h in 6000..=6005 {
+            rig.perm().put(&rig.perm_key(h), rig.chain.msg(h));
+        }
+        rig.chain.reorg_from(6000, 2);
+        rig.perm()
+            .fail_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (body, _) = collect(&rig.cache, request(6000, 6005)).await;
+        assert_eq!(
+            body,
+            concat(&rig.chain.frames_for(6000, 6005)),
+            "served from upstream"
+        );
+        settle().await;
+        for h in 6000..=6005 {
+            assert_eq!(
+                rig.perm().get(&rig.perm_key(h)),
+                Some(Bytes::from(correct[(h - 6000) as usize].clone())),
+                "{h} untouched"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn with_repair_a_final_cache_tier_entry_is_reported_not_deleted() {
+        // No permanent tier: final blocks live in the cache tier, trusted below the window.
+        let rig = Rig::new(10_000, Some(10_000), false).repairing();
+        for h in 2000..=2010 {
+            if h == 2005 {
+                rig.store.put(&rig.key(h), block_msg(h, 1));
+            } else {
+                rig.cache_block(h, false);
+            }
+        }
+        let (body, _) = collect(&rig.cache, request(2000, 2010)).await;
+        assert_eq!(body, concat(&rig.chain.frames_for(2000, 2010)));
+        assert_eq!(rig.suspect().await.as_deref(), Some("mismatch:2004"));
+        settle().await;
+        assert_eq!(
+            rig.store.get(&rig.key(2005)),
+            Some(Bytes::from(block_msg(2005, 1))),
+            "left to the repair"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_repair_a_failed_cache_read_overwrites_no_final_cache_entry() {
+        // No permanent tier; the cache Redis answers nothing (as on an error) while it takes
+        // writes; the backend answering is on another chain from 7000.
+        let rig = Rig::new(10_000, Some(10_000), true).repairing();
+        let correct: Vec<Vec<u8>> = (7000..=7005).map(|h| rig.chain.msg(h)).collect();
+        for h in 7000..=7005 {
+            rig.cache_block(h, false);
+        }
+        rig.chain.reorg_from(7000, 2);
+        rig.store
+            .fail_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (body, _) = collect(&rig.cache, request(7000, 7005)).await;
+        assert_eq!(
+            body,
+            concat(&rig.chain.frames_for(7000, 7005)),
+            "served from upstream"
+        );
+        settle().await;
+        for h in 7000..=7005 {
+            assert_eq!(
+                rig.store.get(&rig.key(h)),
+                Some(Bytes::from(correct[(h - 7000) as usize].clone())),
+                "{h} untouched"
+            );
+            assert_eq!(
+                rig.local.as_ref().unwrap().get(&rig.key(h)),
+                None,
+                "{h} not in the LRU"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn with_repair_a_fetched_final_block_is_stored_but_not_put_in_the_lru() {
+        let rig = Rig::with_permanent(10_000, Some(10_000), true, 1000).repairing();
+        let local = rig.local.clone().unwrap();
+        let (_, _) = collect(&rig.cache, request(3000, 3003)).await;
+        settle().await;
+        for h in 3000..=3003 {
+            assert_eq!(
+                rig.perm().get(&rig.perm_key(h)),
+                Some(Bytes::from(rig.chain.msg(h)))
+            );
+            assert_eq!(local.get(&rig.perm_key(h)), None, "{h}");
+        }
+        // A block above the finality depth is put in the LRU as before.
+        let (_, _) = collect(&rig.cache, request(9_990, 9_991)).await;
+        assert!(local.get(&rig.key(9_990)).is_some());
+    }
+
+    #[tokio::test]
+    async fn with_repair_an_entry_read_without_a_tip_is_not_deleted() {
+        // No tip known: an indexed cache tier entry is served, and a backend on another chain
+        // answering the next gap does not make it go.
+        let rig = Rig::new(10_000, None, false).repairing();
+        rig.cache_block(5000, true);
+        let correct = rig.chain.msg(5000);
+        rig.chain.reorg_from(5000, 2);
+        let (_, _) = collect(&rig.cache, request(5000, 5002)).await;
+        settle().await;
+        assert_eq!(rig.store.get(&rig.key(5000)), Some(Bytes::from(correct)));
+        assert_eq!(rig.suspect().await.as_deref(), Some("mismatch:5000"));
+    }
+
+    #[tokio::test]
+    async fn with_repair_the_lower_height_of_a_mixed_pair_is_reported() {
+        // Descending: the held stored final 3001 (another chain) does not chain to the
+        // upstream 3000: the lower height of the pair, 3000, is reported.
+        let rig = Rig::with_permanent(10_000, Some(10_000), false, 1000).repairing();
+        rig.perm().put(&rig.perm_key(3001), block_msg(3001, 1));
+        let _ = collect(&rig.cache, request(3001, 3000)).await;
+        assert_eq!(rig.suspect().await.as_deref(), Some("mismatch:3000"));
+        // Ascending: the held upstream 3010 does not chain to the stored final 3011: 3010.
+        let rig = Rig::with_permanent(10_000, Some(10_000), false, 1000).repairing();
+        rig.perm().put(&rig.perm_key(3011), block_msg(3011, 1));
+        let _ = collect(&rig.cache, request(3010, 3011)).await;
+        assert_eq!(rig.suspect().await.as_deref(), Some("mismatch:3010"));
+    }
+
+    #[tokio::test]
+    async fn with_repair_a_final_entry_the_index_does_not_name_is_reported_not_deleted() {
+        // Inside the index window but final: the index names other blocks at 1900..=1905.
+        let rig = Rig::new(2100, Some(2100), false).repairing();
+        for h in 1900..=1905 {
+            rig.cache_block(h, false);
+            rig.index(h, hash_at(h, 1));
+        }
+        let (body, _) = collect(&rig.cache, request(1900, 1905)).await;
+        assert_eq!(
+            body,
+            concat(&rig.chain.frames_for(1900, 1905)),
+            "from upstream"
+        );
+        assert_eq!(rig.suspect().await.as_deref(), Some("mismatch:1900"));
+        for h in 1900..=1905 {
+            assert_eq!(
+                rig.store.get(&rig.key(h)),
+                Some(Bytes::from(rig.chain.msg(h))),
+                "{h} kept"
+            );
+        }
+        // Not final (within 100 of the tip): dropped and replaced as before.
+        rig.store.put(&rig.key(2050), block_msg(2050, 3));
+        rig.index(2050, rig.chain.hash_at(2050));
+        let _ = collect(&rig.cache, request(2050, 2050)).await;
+        settle().await;
+        assert_eq!(
+            rig.store.get(&rig.key(2050)),
+            Some(Bytes::from(rig.chain.msg(2050))),
+            "replaced by the refetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_repair_an_entry_read_as_final_stays_when_the_tip_goes_during_the_fetch() {
+        let store = Arc::new(MemStore::default());
+        let chain = Arc::new(FakeChain::new(10_000));
+        store.tip.set(Tip {
+            height: 10_000,
+            hash: chain.hash_at(10_000),
+        });
+        let lwd = Arc::new(FakeLwd {
+            chain: chain.clone(),
+            calls: std::sync::Mutex::new(vec![]),
+            delay: Some(std::time::Duration::from_millis(100)),
+        });
+        let cache = Arc::new(
+            BlockRangeCache::new(
+                store.clone(),
+                lwd,
+                None,
+                Arc::new(PoolKeys::default()),
+                "testnet".to_string(),
+            )
+            .with_final_repair(true),
+        );
+        let key = block_key(&store.key_prefix(42), "", 5000);
+        store.put(&key, chain.msg(5000));
+        let correct = chain.msg(5000);
+        chain.reorg_from(5000, 2);
+        let served = tokio::spawn({
+            let cache = cache.clone();
+            async move { collect(&cache, request(5000, 5002)).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        store.tip.clear();
+        served.await.unwrap();
+        settle().await;
+        assert_eq!(store.get(&key), Some(Bytes::from(correct)));
+        assert_eq!(
+            store
+                .lock_holder(crate::final_repair::suspect_key(&store.chain_prefix()))
+                .await
+                .flatten()
+                .as_deref(),
+            Some("mismatch:5000"),
+            "reported"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_repair_a_value_read_before_a_flush_is_not_put_in_the_lru_after_it() {
+        let rig = Rig::with_permanent(10_000, Some(10_000), true, 1000).repairing();
+        let local = rig.local.clone().unwrap();
+        rig.perm().put(&rig.perm_key(3000), rig.chain.msg(3000));
+        *rig.perm().slow_mget.lock().unwrap() = Some(std::time::Duration::from_millis(100));
+        let served = tokio::spawn({
+            let cache = rig.cache.clone();
+            async move { collect(&cache, request(3000, 3000)).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        local.clear();
+        served.await.unwrap();
+        assert_eq!(local.get(&rig.perm_key(3000)), None);
+    }
+
+    #[tokio::test]
+    async fn with_repair_the_copy_of_a_final_cache_block_keeps_a_permanent_entry() {
+        // The permanent read answers nothing (as on an error); the cache tier has the block, the
+        // permanent tier another entry: the copy writes only where none is.
+        let rig = Rig::with_permanent(10_000, Some(10_000), false, 1000).repairing();
+        rig.cache_block(3000, false);
+        rig.perm()
+            .put(&rig.perm_key(3000), b"entry already there".to_vec());
+        rig.perm()
+            .fail_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (body, _) = collect(&rig.cache, request(3000, 3000)).await;
+        assert_eq!(body, concat(&rig.chain.frames_for(3000, 3000)));
+        settle().await;
+        assert_eq!(
+            rig.perm().get(&rig.perm_key(3000)),
+            Some(Bytes::from_static(b"entry already there"))
+        );
+        assert!(
+            rig.store.get(&rig.key(3000)).is_some(),
+            "the cache copy stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_repair_a_final_entry_stays_final_when_the_tip_goes_back() {
+        // No permanent tier; 2000 was final against the tip seen first (10000); then the tip
+        // goes back to 2050 (a backend behind on another chain).
+        let rig = Rig::new(10_000, Some(10_000), false).repairing();
+        rig.cache_block(2000, true);
+        let (_, _) = collect(&rig.cache, request(2000, 2000)).await;
+        rig.store.tip.set(Tip {
+            height: 2050,
+            hash: rig.chain.hash_at(2050),
+        });
+        let correct = rig.chain.msg(2000);
+        rig.chain.reorg_from(2000, 2);
+        let (_, _) = collect(&rig.cache, request(2000, 2002)).await;
+        settle().await;
+        assert_eq!(rig.store.get(&rig.key(2000)), Some(Bytes::from(correct)));
+    }
+
+    #[tokio::test]
+    async fn with_repair_a_report_deeper_than_the_repair_walks_is_not_written() {
+        let rig = Rig::with_permanent(30_000, Some(30_000), false, 1000).repairing();
+        rig.perm().put(&rig.perm_key(5000), block_msg(5000, 1));
+        rig.perm().put(&rig.perm_key(4999), rig.chain.msg(4999));
+        let _ = collect(&rig.cache, request(4999, 5000)).await;
+        assert_eq!(rig.suspect().await, None);
     }
 
     #[test]
