@@ -824,7 +824,7 @@ impl BlockRangeCache {
             Ok(r) => r,
             Err(e) => {
                 warn!(network = %self.network, error = %e, "block range upstream call failed");
-                shared.push(grpc_failure("14", format!("upstream unavailable: {e}")));
+                shared.push(grpc_failure("14", "upstream unavailable".to_string()));
                 return;
             }
         };
@@ -840,7 +840,7 @@ impl BlockRangeCache {
             let trailers: Vec<(String, String)> = resp
                 .headers
                 .into_iter()
-                .filter(|(k, _)| k.to_ascii_lowercase().starts_with("grpc-"))
+                .filter(|(k, _)| crate::upstream_meta::is_returned_trailer(k))
                 .collect();
             shared.push(FetchItem::Trailers(trailers));
             return;
@@ -902,7 +902,7 @@ impl BlockRangeCache {
                 Err(e) => {
                     warn!(network = %self.network, error = %e, "block range upstream stream failed");
                     crate::health::record_upstream_blocks(&self.network, blocks);
-                    shared.push(grpc_failure("13", format!("upstream stream failed: {e}")));
+                    shared.push(grpc_failure("13", "upstream stream failed".to_string()));
                     return;
                 }
             }
@@ -1903,6 +1903,78 @@ mod tests {
                 ("grpc-message".to_string(), "unavailable".to_string()),
             ]
         );
+    }
+
+    /// The Client never gets an upstream call's error text, and a trailers-only answer ends
+    /// with its trailer fields only.
+    #[tokio::test]
+    async fn upstream_failures_end_with_fixed_texts_and_trailer_fields_only() {
+        /// 0: the call fails, 1: a trailers-only error, 2: the stream breaks after the head.
+        struct Broken(u8);
+        impl BlockSource for Broken {
+            fn fetch(&self, _body: Vec<u8>) -> BoxFuture<'static, Result<UpstreamResponse>> {
+                let mode = self.0;
+                Box::pin(async move {
+                    if mode == 0 {
+                        return Err(anyhow::anyhow!("connect 10.1.2.3:9067: /srv/lwd refused"));
+                    }
+                    if mode == 2 {
+                        return Ok(UpstreamResponse {
+                            status: 200,
+                            headers: vec![(
+                                "content-type".to_string(),
+                                "application/grpc".to_string(),
+                            )],
+                            body: Box::pin(futures_util::stream::iter(vec![Err(anyhow::anyhow!(
+                                "connect 10.1.2.3:9067 /srv/lwd: cut"
+                            ))])),
+                        });
+                    }
+                    Ok(UpstreamResponse {
+                        status: 200,
+                        headers: vec![
+                            ("content-type".to_string(), "application/grpc".to_string()),
+                            ("grpc-encoding".to_string(), "identity".to_string()),
+                            ("grpc-status".to_string(), "5".to_string()),
+                            ("grpc-message".to_string(), "not found".to_string()),
+                        ],
+                        body: Box::pin(futures_util::stream::empty()),
+                    })
+                })
+            }
+        }
+        for (mode, want) in [
+            (
+                0,
+                [
+                    ("grpc-status", "14"),
+                    ("grpc-message", "upstream unavailable"),
+                ],
+            ),
+            (1, [("grpc-status", "5"), ("grpc-message", "not found")]),
+            (
+                2,
+                [
+                    ("grpc-status", "13"),
+                    ("grpc-message", "upstream stream failed"),
+                ],
+            ),
+        ] {
+            let cache = Arc::new(BlockRangeCache::new(
+                Arc::new(MemStore::default()),
+                Arc::new(Broken(mode)),
+                None,
+                Arc::new(PoolKeys::default()),
+                "testnet".to_string(),
+            ));
+            let (body, trailers) = collect(&cache, request(1, 3)).await;
+            assert!(body.is_empty());
+            let want: Vec<(String, String)> = want
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect();
+            assert_eq!(trailers, want);
+        }
     }
 
     #[tokio::test]

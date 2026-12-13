@@ -498,6 +498,13 @@ mod tests {
     fn errors_and_unreadable_answers() {
         // A gRPC error, in the head or the trailers: no SendResponse.
         assert_eq!(classify_answer(&[], Some("3")), SendOutcome::NoAnswer);
+        // A status with a leading zero is not a success (the gateway returns it as it came).
+        let accepted = answer(0, &format!("\"{}\"", "ab".repeat(32)));
+        assert_eq!(classify_answer(&accepted, Some("0")), SendOutcome::Accepted);
+        assert_eq!(
+            classify_answer(&accepted, Some("00")),
+            SendOutcome::NoAnswer
+        );
         assert_eq!(
             classify_answer(&answer(0, "\"00\""), Some("13")),
             SendOutcome::NoAnswer

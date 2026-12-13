@@ -776,10 +776,12 @@ where
                 }
                 Ok(frame) => yield Ok(frame),
                 Err(e) => {
+                    // The error's text stays in the gateway's log: the Client gets a fixed one.
+                    tracing::warn!(error = %e, status_sent = has_status, "lightwalletd stream failed");
                     if !has_status {
                         yield Ok(UpFrame::Trailers(grpc_status_trailers(
                             "13",
-                            format!("upstream stream failed: {e}"),
+                            "upstream stream failed".to_string(),
                         )));
                     }
                     return;
@@ -1758,7 +1760,7 @@ mod tests {
     async fn ensure_grpc_status_turns_an_upstream_error_into_13_trailers() {
         let upstream = async_stream::stream! {
             yield Ok(UpFrame::Data(Bytes::from(vec![1u8; 10])));
-            yield Err(anyhow!("cut"));
+            yield Err(anyhow!("connect 10.1.2.3:9067 /srv/lwd: cut"));
             yield Ok(UpFrame::Data(Bytes::from(vec![2u8; 10])));
         };
         let out = frames(ensure_grpc_status(false, upstream)).await;
@@ -1767,7 +1769,14 @@ mod tests {
             panic!("{out:?}")
         };
         assert_eq!(t[0], ("grpc-status".to_string(), "13".to_string()));
-        assert!(t[1].1.contains("cut"));
+        // A fixed text: the upstream error's own stays in the gateway's log.
+        assert_eq!(
+            t[1],
+            (
+                "grpc-message".to_string(),
+                "upstream stream failed".to_string()
+            )
+        );
     }
 
     #[tokio::test]

@@ -21,6 +21,38 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- Backend response metadata is no longer forwarded to Clients. Of a backend's response head
+  only `content-type`, `grpc-encoding`, `grpc-accept-encoding`, `grpc-status`, `grpc-message`
+  and `grpc-status-details-bin` are returned (by exact name; before: `content-type`, `date`
+  and every `grpc-*` field), of its trailers only `grpc-status`, `grpc-message` and
+  `grpc-status-details-bin` (before: every trailer on the lightwalletd routes). This holds
+  where an answer comes in, so the caches store nothing else, and for answers the response
+  and third-party caches stored before.
+  A backend's `grpc-message` is replaced by fixed text. Wallets tell an unknown transaction
+  from a failure by phrases of the message (lightwalletd answers an unknown txid with UNKNOWN
+  or INTERNAL and the node's text), so the phrases they match are kept and nothing else of the
+  message: `No such mempool or blockchain transaction. Use gettransaction for wallet
+  transactions.`, `No such mempool or blockchain transaction`, `No such mempool or main chain
+  transaction`, `Transaction not found`, and for UNKNOWN and INTERNAL also `not found` and
+  `no such transaction` (matched on the percent-decoded text, ignoring case, each returned
+  as listed when the message has it in that case, else in lowercase, joined by `; `); every wallet then decides as it did on the backend's text.
+  A message with none of these phrases gets the text of its status code (`unavailable` for 14,
+  `not found` for 5, `internal` for 13, ...); a non-empty one with status 0 is dropped, and
+  so is one without a `grpc-status` in the same section; a message whose escapes do not decode
+  to valid UTF-8 (which a strict client reads as UNKNOWN with a text of its own) gets the fixed
+  marker `%FF` appended (alone with status 0), so it still fails to decode there, and no other
+  `%` is returned; a backend's
+  `grpc-status-details-bin`, which repeats its message, is dropped; a `grpc-status` of one or
+  two digits is returned as it is (one that is not a canonical code, with a leading zero or
+  above 16, is read as UNKNOWN for the message rules: the gateway never treats `00` as a
+  success, its message is replaced, not dropped; clients read the value as before) and any
+  other value (spaces around it included) becomes 2 (UNKNOWN). The
+  backend's text is logged at debug level, percent-decoded, with long tokens redacted. The Client's clock reference stays `ohttp-server-time`. The
+  gateway's own error texts no longer include internal error details (`upstream unavailable`,
+  `upstream stream failed`; the plaintext proxy mode answers `Bad Gateway` and
+  `Internal Server Error`); the details are logged. HTTP status codes and other `grpc-status`
+  values are unchanged.
+
 - Tip-aware choice of the lightwalletd instance (`lwd_tip_aware`, default on, with
   `LWD_ENDPOINTS` only): instances that publish a new tip at different times no longer get
   reads of a height they do not have yet. Every `lwd_tip_poll_ms` (default 250, `100` to

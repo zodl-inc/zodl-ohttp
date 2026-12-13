@@ -74,5 +74,6 @@ pub mod store;
 pub mod store_conn;
 pub mod subtree_cache;
 pub mod third_party_cache;
+pub mod upstream_meta;
 pub mod write_fallback;
 pub mod write_forward;

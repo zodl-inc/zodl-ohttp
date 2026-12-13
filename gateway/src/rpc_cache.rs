@@ -608,6 +608,23 @@ mod tests {
         crate::block_cache::grpc_frame(msg).to_vec()
     }
 
+    /// Only a 200 with `grpc-status` exactly `0` is a success worth storing: `00` (returned to
+    /// the Client as it came) is not.
+    #[test]
+    fn only_grpc_status_0_is_admitted() {
+        let answer = |status: &str| {
+            bincode::serialize(&InnerResponse {
+                status: 200,
+                headers: vec![("grpc-status".to_string(), status.to_string())],
+                body: frame(b"x"),
+            })
+            .unwrap()
+        };
+        assert!(should_admit(&answer("0"), true));
+        assert!(!should_admit(&answer("00"), true));
+        assert!(!should_admit(&answer("05"), true));
+    }
+
     fn ok_response(body: Vec<u8>) -> Vec<u8> {
         bincode::serialize(&InnerResponse {
             status: 200,
