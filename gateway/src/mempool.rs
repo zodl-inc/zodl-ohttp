@@ -174,7 +174,7 @@ impl MempoolFanout {
             Ok(r) => r,
             Err(e) => {
                 warn!(network = %self.network, error = %e, "mempool upstream call failed");
-                buffer.push(end_err("14", format!("upstream unavailable: {e}")));
+                buffer.push(end_err("14", "upstream unavailable".to_string()));
                 return "error";
             }
         };
@@ -195,7 +195,7 @@ impl MempoolFanout {
             let trailers: Vec<(String, String)> = resp
                 .headers
                 .into_iter()
-                .filter(|(k, _)| k.to_ascii_lowercase().starts_with("grpc-"))
+                .filter(|(k, _)| crate::upstream_meta::is_returned_trailer(k))
                 .collect();
             buffer.push(Item::End(trailers));
             return if status == "0" {
@@ -217,7 +217,7 @@ impl MempoolFanout {
                 Ok(UpFrame::Trailers(t)) => trailers.extend(t),
                 Err(e) => {
                     warn!(network = %self.network, error = %e, "mempool upstream stream failed");
-                    buffer.push(end_err("13", format!("upstream stream failed: {e}")));
+                    buffer.push(end_err("13", "upstream stream failed".to_string()));
                     return "stream_error";
                 }
             }
@@ -527,14 +527,55 @@ mod tests {
         struct Failing;
         impl MempoolSource for Failing {
             fn open(&self) -> BoxFuture<'static, Result<RpcResponse>> {
-                Box::pin(async { Err(anyhow::anyhow!("lwd down")) })
+                Box::pin(async { Err(anyhow::anyhow!("connect 10.1.2.3:9067: lwd down")) })
             }
         }
         let fan = Arc::new(MempoolFanout::new(Arc::new(Failing), "testnet".to_string()));
         let (frames, trailers) = drain(fan.subscribe()).await;
         assert!(frames.is_empty());
         assert_eq!(trailers[0], ("grpc-status".to_string(), "14".to_string()));
+        // A fixed text: the upstream error's own stays in the gateway's log.
+        assert_eq!(
+            trailers[1],
+            (
+                "grpc-message".to_string(),
+                "upstream unavailable".to_string()
+            )
+        );
         settle().await;
         assert!(!fan.has_session());
+    }
+
+    /// A stream that breaks after its head ends with a fixed text, not the error's own.
+    #[tokio::test]
+    async fn a_broken_upstream_stream_ends_with_a_fixed_text() {
+        struct Cut;
+        impl MempoolSource for Cut {
+            fn open(&self) -> BoxFuture<'static, Result<RpcResponse>> {
+                Box::pin(async {
+                    Ok(RpcResponse {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "application/grpc".to_string())],
+                        body: Box::pin(futures_util::stream::iter(vec![Err(anyhow::anyhow!(
+                            "connect 10.1.2.3:9067 /srv/lwd: cut"
+                        ))])),
+                        backend_tip: None,
+                    })
+                })
+            }
+        }
+        let fan = Arc::new(MempoolFanout::new(Arc::new(Cut), "testnet".to_string()));
+        let (frames, trailers) = drain(fan.subscribe()).await;
+        assert!(frames.is_empty());
+        assert_eq!(
+            trailers,
+            vec![
+                ("grpc-status".to_string(), "13".to_string()),
+                (
+                    "grpc-message".to_string(),
+                    "upstream stream failed".to_string()
+                ),
+            ]
+        );
     }
 }

@@ -504,7 +504,7 @@ impl SubtreeRootsCache {
             Ok(r) => r,
             Err(e) => {
                 warn!(network = %self.network, error = %e, "subtree roots upstream call failed");
-                shared.push(grpc_failure("14", format!("upstream unavailable: {e}")));
+                shared.push(grpc_failure("14", "upstream unavailable".to_string()));
                 return;
             }
         };
@@ -521,7 +521,7 @@ impl SubtreeRootsCache {
             let trailers: Vec<(String, String)> = resp
                 .headers
                 .into_iter()
-                .filter(|(k, _)| k.to_ascii_lowercase().starts_with("grpc-"))
+                .filter(|(k, _)| crate::upstream_meta::is_returned_trailer(k))
                 .collect();
             shared.push(FetchItem::Trailers(trailers));
             return;
@@ -556,7 +556,7 @@ impl SubtreeRootsCache {
                 Ok(UpFrame::Trailers(t)) => trailers.extend(t),
                 Err(e) => {
                     warn!(network = %self.network, error = %e, "subtree roots upstream stream failed");
-                    outcome = Some(grpc_failure("13", format!("upstream stream failed: {e}")));
+                    outcome = Some(grpc_failure("13", "upstream stream failed".to_string()));
                     break;
                 }
             }
@@ -1463,6 +1463,48 @@ mod tests {
         assert_eq!(lwd.calls().len(), 1);
     }
 
+    /// A stream that breaks after its head ends with a fixed text, not the error's own.
+    #[tokio::test]
+    async fn a_broken_upstream_stream_ends_with_a_fixed_text() {
+        struct Cut;
+        impl RpcSource for Cut {
+            fn call(
+                &self,
+                _: String,
+                _: Vec<u8>,
+                _: Option<uuid::Uuid>,
+            ) -> BoxFuture<'static, Result<crate::singleflight::RpcResponse>> {
+                Box::pin(async {
+                    Ok(crate::singleflight::RpcResponse {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "application/grpc".to_string())],
+                        body: Box::pin(futures_util::stream::iter(vec![Err(anyhow::anyhow!(
+                            "connect 10.1.2.3:9067 /srv/lwd: cut"
+                        ))])),
+                        backend_tip: None,
+                    })
+                })
+            }
+        }
+        let cache = Arc::new(SubtreeRootsCache::new(
+            Arc::new(MemStore::default()),
+            Arc::new(Cut),
+            "testnet".to_string(),
+        ));
+        let (body, trailers) = collect(&cache, request(0, 0, 0)).await;
+        assert!(body.is_empty());
+        assert_eq!(
+            trailers,
+            vec![
+                ("grpc-status".to_string(), "13".to_string()),
+                (
+                    "grpc-message".to_string(),
+                    "upstream stream failed".to_string()
+                ),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn upstream_failure_is_forwarded_after_the_cached_prefix() {
         struct Failing;
@@ -1473,7 +1515,7 @@ mod tests {
                 _: Vec<u8>,
                 _: Option<uuid::Uuid>,
             ) -> BoxFuture<'static, Result<crate::singleflight::RpcResponse>> {
-                Box::pin(async { Err(anyhow::anyhow!("down")) })
+                Box::pin(async { Err(anyhow::anyhow!("connect 10.1.2.3:9067: down")) })
             }
         }
         let store = Arc::new(MemStore::default());
@@ -1492,6 +1534,14 @@ mod tests {
             grpc_frame(&root_msg(0, 0, 1000, block_hash(1000, 0))).to_vec()
         );
         assert_eq!(trailers[0], ("grpc-status".to_string(), "14".to_string()));
+        // A fixed text: the upstream error's own stays in the gateway's log.
+        assert_eq!(
+            trailers[1],
+            (
+                "grpc-message".to_string(),
+                "upstream unavailable".to_string()
+            )
+        );
     }
 
     #[tokio::test]

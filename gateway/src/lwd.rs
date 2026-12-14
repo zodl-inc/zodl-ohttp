@@ -353,15 +353,7 @@ async fn call_lwd_via(
     let mut witness = crate::lwd_endpoints::take_tip_witness(&mut resp);
 
     let status = resp.status().as_u16();
-    let mut headers: Vec<(String, String)> = resp
-        .headers()
-        .iter()
-        .filter(|(k, _)| {
-            let l = k.as_str().to_ascii_lowercase();
-            l == "content-type" || l == "date" || l.starts_with("grpc-")
-        })
-        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
+    let mut headers = crate::upstream_meta::head_fields(resp.headers());
 
     let mut body_out = resp.into_body();
     let mut body_bytes: Vec<u8> = Vec::new();
@@ -379,9 +371,7 @@ async fn call_lwd_via(
                 }
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
-                        for (k, v) in trailers.iter() {
-                            headers.push((k.to_string(), v.to_str().unwrap_or("").to_string()));
-                        }
+                        headers.extend(crate::upstream_meta::trailer_fields(&trailers));
                     }
                 }
             },
@@ -1673,10 +1663,10 @@ pub const BUSY: &str = "lightwalletd concurrency limit reached";
 /// Contains BUSY, so callers that match on BUSY answer it the same way (inner UNAVAILABLE).
 pub const BUSY_HEAVY: &str = "lightwalletd concurrency limit reached (heavy calls)";
 
-/// Call lightwalletd and return the response status, the response headers (content-type, date
-/// and `grpc-*`) and a stream of body frames and trailers, under the deadlines `opts` gives
-/// (each frame waits at most the remaining overall deadline; a long poll is closed cleanly after
-/// the idle time without data).
+/// Call lightwalletd and return the response status, the response headers and a stream of body
+/// frames and trailers (only the fields `upstream_meta` returns to the Client), under the
+/// deadlines `opts` gives (each frame waits at most the remaining overall deadline; a long poll
+/// is closed cleanly after the idle time without data).
 ///
 /// `request_id` is forwarded as `X-Request-Id` and `grpc-request-id` so gateway and lightwalletd
 /// logs can be matched (a fresh one for the gateway's own calls); `client_headers` are the
@@ -1807,14 +1797,7 @@ async fn call_lwd_stream_via(
     let (status, headers): (u16, Vec<(String, String)>) = match &resp {
         Some(resp) => (
             resp.status().as_u16(),
-            resp.headers()
-                .iter()
-                .filter(|(k, _)| {
-                    let l = k.as_str().to_ascii_lowercase();
-                    l == "content-type" || l == "date" || l.starts_with("grpc-")
-                })
-                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect(),
+            crate::upstream_meta::head_fields(resp.headers()),
         ),
         None => (
             200,
@@ -1884,10 +1867,7 @@ async fn call_lwd_stream_via(
                         }
                         Err(frame) => {
                             if let Ok(trailers) = frame.into_trailers() {
-                                let trailer_vec: Vec<(String, String)> = trailers
-                                    .iter()
-                                    .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-                                    .collect();
+                                let trailer_vec = crate::upstream_meta::trailer_fields(&trailers);
                                 if !trailer_vec.is_empty() {
                                     yield Ok(UpFrame::Trailers(trailer_vec));
                                 }

@@ -293,7 +293,11 @@ impl ThirdParty {
     async fn cached(&self, cache: &ResponseCache, key: &str) -> Option<InnerResponse> {
         let bytes = cache.get_third_party(key).await?;
         match bincode::deserialize::<InnerResponse>(&bytes) {
-            Ok(r) => Some(r),
+            // An entry stored before the `upstream_meta` rules is returned under them.
+            Ok(mut r) => {
+                r.headers = crate::upstream_meta::returned_fields(r.headers);
+                Some(r)
+            }
             Err(e) => {
                 warn!(error = %e, "third-party cache entry unreadable, treated as a miss");
                 None
@@ -689,6 +693,76 @@ mod tests {
             .answer(None, "mainnet", "swap.example", "GET", "/v0/tokens", fetch)
             .await
             .is_none());
+    }
+
+    /// An answer stored before the `upstream_meta` rules is returned under them on a hit.
+    #[tokio::test]
+    async fn a_stored_answer_is_returned_without_backend_metadata() {
+        use crate::store::test_support::{store_missing, STORE_CONNECT_TIMEOUT};
+        let url = "redis://127.0.0.1:6379/0";
+        let reachable = async {
+            let client = redis::Client::open(url)?;
+            redis::aio::ConnectionManager::new(client).await
+        };
+        match tokio::time::timeout(STORE_CONNECT_TIMEOUT, reachable).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return store_missing("the test Redis", &e),
+            Err(_) => return store_missing("the test Redis", &"no connection in time"),
+        }
+        let network = format!("testnet-tp-meta-{}", uuid::Uuid::new_v4());
+        let cache = ResponseCache::connect(
+            url,
+            None,
+            network.clone(),
+            "lwd.example.com".to_string(),
+            1000,
+            1000,
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        let routes = CacheRoutes::parse("prices.example=GET /*@60", TEST_ALIASES).unwrap();
+        let tp = ThirdParty::new(Some(routes), None);
+        let legacy = InnerResponse {
+            status: 200,
+            headers: vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                (
+                    "date".to_string(),
+                    "Mon, 01 Jan 2024 00:00:00 GMT".to_string(),
+                ),
+                ("grpc-x-custom".to_string(), "node-7".to_string()),
+                ("grpc-message".to_string(), "10.20.30.40".to_string()),
+            ],
+            body: b"{}".to_vec(),
+        };
+        let key = cache_key(
+            &network,
+            "prices.example",
+            "GET",
+            "/v1/x",
+            cache.current_epoch(),
+        );
+        cache
+            .put_third_party(&key, &bincode::serialize(&legacy).unwrap(), 60)
+            .await;
+        let fetch = || async { Err::<InnerResponse, _>(anyhow!("a hit: not called")) };
+        let hit = tp
+            .answer(
+                Some(&cache),
+                &network,
+                "prices.example",
+                "GET",
+                "/v1/x",
+                fetch,
+            )
+            .await
+            .unwrap();
+        assert_eq!((hit.status, hit.body.as_slice()), (200, &b"{}"[..]));
+        assert_eq!(
+            hit.headers,
+            vec![("content-type".to_string(), "application/json".to_string())]
+        );
     }
 
     #[tokio::test]

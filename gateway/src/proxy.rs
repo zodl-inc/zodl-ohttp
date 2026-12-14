@@ -665,12 +665,6 @@ fn forward_header(name: &str) -> bool {
     )
 }
 
-/// Response headers/trailers that are returned to the client.
-fn return_header(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(lower.as_str(), "content-type" | "date") || lower.starts_with("grpc-")
-}
-
 /// A `text/event-stream` (SSE) response.
 fn is_event_stream(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(name, value)| {
@@ -869,19 +863,24 @@ pub async fn proxy_handler(
             .await
         {
             Ok(bytes) => match bincode::deserialize::<crate::ohttp::InnerResponse>(&bytes) {
-                Ok(r) => r,
+                Ok(mut r) => {
+                    // An answer the cache may hold (a success) may be one stored before the
+                    // `upstream_meta` rules: returned under them. Any other answer is a fresh
+                    // one, already filtered, whose gateway-made message stays as it is.
+                    if r.status == 200 && r.header("grpc-status") == Some("0") {
+                        r.headers = crate::upstream_meta::returned_fields(r.headers);
+                    }
+                    r
+                }
                 Err(e) => {
                     warn!("Cache deserialization error: {:?}", e);
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Cache error: {}", e),
-                    )
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
                         .into_response();
                 }
             },
             Err(e) => {
                 warn!("LWD proxy error: {:?}", e);
-                return (StatusCode::BAD_GATEWAY, format!("LWD error: {}", e)).into_response();
+                return (StatusCode::BAD_GATEWAY, "Bad Gateway").into_response();
             }
         }
     } else {
@@ -889,7 +888,7 @@ pub async fn proxy_handler(
             Ok(r) => r,
             Err(e) => {
                 warn!("LWD proxy error: {:?}", e);
-                return (StatusCode::BAD_GATEWAY, format!("LWD error: {}", e)).into_response();
+                return (StatusCode::BAD_GATEWAY, "Bad Gateway").into_response();
             }
         }
     };
@@ -1690,12 +1689,8 @@ async fn forward_to_backend_internal(
     // (`lwd_endpoints::TipWitness`; empty for every other answer).
     let mut witness = crate::lwd_endpoints::take_tip_witness(&mut http_response);
     let mut status = http_response.status().as_u16();
-    let mut headers: Vec<(String, String)> = http_response
-        .headers()
-        .iter()
-        .filter(|(k, _)| return_header(k.as_str()))
-        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
+    // Only the fields `upstream_meta` returns to the Client, in the head and in the trailers.
+    let mut headers = crate::upstream_meta::head_fields(http_response.headers());
 
     let mut body = http_response.into_body();
     let mut body_bytes: Vec<u8> = Vec::new();
@@ -1756,11 +1751,7 @@ async fn forward_to_backend_internal(
                 }
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
-                        for (k, v) in trailers.iter() {
-                            if return_header(k.as_str()) {
-                                headers.push((k.to_string(), v.to_str().unwrap_or("").to_string()));
-                            }
-                        }
+                        headers.extend(crate::upstream_meta::trailer_fields(&trailers));
                         got_trailers = true;
                     }
                 }
@@ -2319,12 +2310,7 @@ pub async fn forward_to_backend_stream_in(
     // (`lwd_endpoints::TipWitness`; empty for every other answer).
     let mut witness = crate::lwd_endpoints::take_tip_witness(&mut http_response);
     let status = http_response.status().as_u16();
-    let headers: Vec<(String, String)> = http_response
-        .headers()
-        .iter()
-        .filter(|(k, _)| return_header(k.as_str()))
-        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
+    let headers = crate::upstream_meta::head_fields(http_response.headers());
     let event_stream = is_event_stream(&headers);
 
     let body_stream = http_response.into_body();
@@ -2452,11 +2438,7 @@ pub async fn forward_to_backend_stream_in(
                         Err(frame) => {
                             // Try to extract trailers
                             if let Ok(trailers) = frame.into_trailers() {
-                                for (k, v) in trailers.iter() {
-                                    if return_header(k.as_str()) {
-                                        trailer_headers.push((k.to_string(), v.to_str().unwrap_or("").to_string()));
-                                    }
-                                }
+                                trailer_headers.extend(crate::upstream_meta::trailer_fields(&trailers));
                             }
                         }
                     }
@@ -4171,6 +4153,10 @@ mod stream_tests {
                     "should-be-filtered".to_string(),
                 ),
                 ("date".to_string(), "2024-01-01".to_string()),
+                (
+                    "grpc-x-custom".to_string(),
+                    "should-be-filtered".to_string(),
+                ),
             ],
         )
         .await;
@@ -4190,11 +4176,11 @@ mod stream_tests {
                 .await
                 .unwrap();
 
-        // Should include content-type and date
+        // Only content-type: neither the upstream's date nor its custom fields.
         assert!(headers.iter().any(|(k, _)| k == "content-type"));
-        assert!(headers.iter().any(|(k, _)| k == "date"));
-        // Should NOT include x-custom-header
+        assert!(!headers.iter().any(|(k, _)| k == "date"));
         assert!(!headers.iter().any(|(k, _)| k == "x-custom-header"));
+        assert!(!headers.iter().any(|(k, _)| k == "grpc-x-custom"));
     }
 
     #[tokio::test]

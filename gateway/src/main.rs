@@ -84,6 +84,7 @@ mod store;
 mod store_conn;
 mod subtree_cache;
 mod third_party_cache;
+mod upstream_meta;
 mod write_fallback;
 mod write_forward;
 
@@ -3663,7 +3664,9 @@ async fn handle_ohttp_request(
         {
             cache::CacheLookup::Hit(bytes) => {
                 match bincode::deserialize::<ohttp::InnerResponse>(&bytes) {
-                    Ok(resp) => {
+                    Ok(mut resp) => {
+                        // An entry stored before the `upstream_meta` rules is returned under them.
+                        resp.headers = upstream_meta::returned_fields(resp.headers);
                         let grpc_status = resp.header("grpc-status").unwrap_or("-");
                         debug!(
                             request_id = %request_id,
@@ -6207,6 +6210,396 @@ mod handler_tests {
             "application/json",
             format!("{{\"n\":\"{nonce}\"}}").as_bytes(),
         )
+    }
+
+    /// What a lightwalletd mock sends besides the answer itself: names and values that must
+    /// never reach the Client.
+    const LEAKY_NAMES: [&str; 7] = [
+        "server",
+        "x-foo",
+        "grpc-x-custom",
+        "date",
+        "x-backend-trailer",
+        "grpc-x-trailer",
+        "grpc-status-details-bin",
+    ];
+    const LEAKY_VALUES: [&str; 4] = [
+        "10.20.30.40",
+        "/var/lib/lightwalletd",
+        "node-7",
+        "backend/9.9",
+    ];
+    const LEAKY_MESSAGE: &str = "dial tcp 10.20.30.40:9067: open /var/lib/lightwalletd/db: node-7";
+
+    /// A lightwalletd (h2c) that answers every call with extra head fields (`server`, `x-foo`,
+    /// a custom `grpc-*`, `date`) and extra trailers: `GetLightdInfo` with one data frame and
+    /// `grpc-status: 13` whose message names an address and a path, `GetLatestTreeState`
+    /// trailers-only with `grpc-status: 5` and such a message in the head, `GetTreeState` with
+    /// a data frame and `grpc-status: 0` (plus a message of its own), `GetLatestBlock` with a
+    /// data frame and no trailers, `GetTransaction` with an unknown-transaction error (three
+    /// backend phrasings, chosen by the request's length). Counts the `GetTreeState` calls.
+    async fn leaky_lwd(answer: &'static [u8]) -> (String, Arc<AtomicUsize>) {
+        use hyper::body::Frame;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let tree_state_calls = Arc::new(AtomicUsize::new(0));
+        let calls = tree_state_calls.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let calls = calls.clone();
+                let service = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let path = req.uri().path().to_string();
+                        if path.ends_with("/GetTreeState") {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                        }
+                        async move {
+                            use http_body_util::BodyExt;
+                            let request = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|b| b.to_bytes())
+                                .unwrap_or_default();
+                            let mut head = hyper::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("server", "backend/9.9 node-7")
+                                .header("x-foo", "10.20.30.40")
+                                .header("grpc-x-custom", "node-7")
+                                .header("date", "Mon, 01 Jan 2024 00:00:00 GMT");
+                            let mut trailers = hyper::HeaderMap::new();
+                            trailers.insert("x-backend-trailer", "node-7".parse().unwrap());
+                            trailers.insert("grpc-x-trailer", "10.20.30.40".parse().unwrap());
+                            trailers.insert(
+                                "grpc-status-details-bin",
+                                "CA0SBm5vZGUtNw".parse().unwrap(),
+                            );
+                            let mut frame = vec![0u8, 0, 0, 0, answer.len() as u8];
+                            frame.extend_from_slice(answer);
+                            let frames = if path.ends_with("/GetTransaction") {
+                                // An unknown transaction, as backends answer it: UNKNOWN
+                                // with the node's sentence, INTERNAL with a text of its own,
+                                // UNKNOWN percent-encoded (chosen by the request's length).
+                                let (code, message) = match request.len() {
+                                    7 => ("13", "transaction 7f7f not found on node-7 at 10.20.30.40"),
+                                    8 => ("2", "Transaction%20not%20found%20on%20node-7%2010.20.30.40"),
+                                    _ => ("2", "-5: No such mempool or blockchain transaction. Use gettransaction for wallet transactions. (node-7 10.20.30.40)"),
+                                };
+                                trailers.insert("grpc-status", code.parse().unwrap());
+                                trailers.insert("grpc-message", message.parse().unwrap());
+                                vec![Frame::trailers(trailers)]
+                            } else if path.ends_with("/GetLatestBlock") {
+                                // An answer without trailers: the gateway adds its own status.
+                                vec![Frame::data(bytes::Bytes::from(frame))]
+                            } else if path.ends_with("/GetLatestTreeState") {
+                                head = head
+                                    .header("grpc-status", "5")
+                                    .header("grpc-message", LEAKY_MESSAGE);
+                                vec![]
+                            } else if path.ends_with("/GetTreeState") {
+                                trailers.insert("grpc-status", "0".parse().unwrap());
+                                trailers.insert(
+                                    "grpc-message",
+                                    "served by node-7 at 10.20.30.40".parse().unwrap(),
+                                );
+                                vec![
+                                    Frame::data(bytes::Bytes::from(frame)),
+                                    Frame::trailers(trailers),
+                                ]
+                            } else {
+                                trailers.insert("grpc-status", "13".parse().unwrap());
+                                trailers.insert("grpc-message", LEAKY_MESSAGE.parse().unwrap());
+                                vec![
+                                    Frame::data(bytes::Bytes::from(frame)),
+                                    Frame::trailers(trailers),
+                                ]
+                            };
+                            let body = http_body_util::StreamBody::new(futures_util::stream::iter(
+                                frames.into_iter().map(Ok::<_, std::convert::Infallible>),
+                            ));
+                            Ok::<_, std::convert::Infallible>(head.body(body).unwrap())
+                        }
+                    },
+                );
+                tokio::spawn(async move {
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(sock), service)
+                    .await;
+                });
+            }
+        });
+        (addr, tree_state_calls)
+    }
+
+    /// Store `body`'s answer to `path` in the response cache as a gateway before the
+    /// `upstream_meta` rules stored it: every head field the old filter kept, every trailer,
+    /// a status-0 message and `grpc-status-details-bin`.
+    async fn store_legacy_answer(state: &Arc<AppState>, path: &str, request: &[u8], body: &[u8]) {
+        let cache = state.cache.as_ref().unwrap();
+        let cache::CacheLookup::Miss(ticket) = cache
+            .lookup(
+                "POST",
+                "application/grpc",
+                path,
+                &[],
+                request,
+                &state.cache_get_semaphore,
+            )
+            .await
+        else {
+            panic!("a miss for a new request");
+        };
+        let field = |n: &str, v: &str| (n.to_string(), v.to_string());
+        let legacy = ohttp::InnerResponse {
+            status: 200,
+            headers: vec![
+                field("content-type", "application/grpc"),
+                field("date", "Mon, 01 Jan 2024 00:00:00 GMT"),
+                field("grpc-x-custom", "node-7"),
+                field("x-backend-trailer", "node-7"),
+                field("grpc-status", "0"),
+                field("grpc-message", "served by node-7 at 10.20.30.40"),
+                field("grpc-status-details-bin", "CA0SBm5vZGUtNw"),
+            ],
+            body: body.to_vec(),
+        };
+        cache
+            .store(ticket, &bincode::serialize(&legacy).unwrap())
+            .await;
+    }
+
+    /// A `GetTreeState` by a random block hash (cached as it is, no chain needed): the gRPC
+    /// request body.
+    fn tree_state_by_hash() -> Vec<u8> {
+        let mut by_hash = vec![0x12, 32];
+        by_hash.extend_from_slice(Uuid::new_v4().as_bytes());
+        by_hash.extend_from_slice(Uuid::new_v4().as_bytes());
+        let mut request = vec![0, 0, 0, 0, by_hash.len() as u8];
+        request.extend_from_slice(&by_hash);
+        request
+    }
+
+    /// The decrypted inner response's fields carry none of the mock's extra metadata.
+    fn assert_no_upstream_metadata(fields: &str, what: &str) {
+        for line in fields.lines() {
+            let name = line.split(':').next().unwrap_or("").to_ascii_lowercase();
+            assert!(
+                !LEAKY_NAMES.contains(&name.as_str()),
+                "{what}: {line}\n{fields}"
+            );
+        }
+        for value in LEAKY_VALUES {
+            assert!(!fields.contains(value), "{what}: {value}\n{fields}");
+        }
+    }
+
+    /// Lightwalletd's own response metadata never reaches the Client: of the head only
+    /// `content-type` and the gRPC fields, of the trailers only the gRPC status fields, the
+    /// upstream's `grpc-message` replaced by a fixed text per status (trailers and a
+    /// trailers-only head alike), and the same on a cache hit as on the fresh call.
+    #[tokio::test]
+    async fn lightwalletd_metadata_never_reaches_the_client() {
+        if !store_up("redis://127.0.0.1:6379", "the test Redis").await {
+            return;
+        }
+        health::init_metrics();
+        const ANSWER: &[u8] = b"\x0a\x04tree";
+        let (lwd, tree_state_calls) = leaky_lwd(ANSWER).await;
+        let config = config(
+            "testnet-upstream-meta",
+            "redis://127.0.0.1:6379/1",
+            &lwd,
+            "http://127.0.0.1:1",
+        );
+        let cache = own_store_cache(&config).await;
+        let origin = origin::OriginSettings::parse_env(origin::RawOriginEnv::default()).unwrap();
+        let state = app_state(config, origin, cache);
+        let rpc = |name: &str, body: &[u8]| {
+            bhttp(
+                "POST",
+                "lwd.example.com",
+                &format!("/cash.z.wallet.sdk.rpc.CompactTxStreamer/{name}"),
+                "application/grpc",
+                body,
+            )
+        };
+
+        // An error in the trailers.
+        let (status, fields, _) = post(&state, rpc("GetLightdInfo", &[0, 0, 0, 0, 0])).await;
+        assert_eq!(status, 200);
+        assert_no_upstream_metadata(&fields, "GetLightdInfo");
+        assert!(fields.contains("grpc-status: 13\n"), "{fields}");
+        assert!(fields.contains("grpc-message: internal\n"), "{fields}");
+
+        // An unknown transaction: its status code, and only the phrases wallets match on.
+        for (request, code, message) in [
+            (
+                vec![0u8, 0, 0, 0, 0],
+                "2",
+                "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.",
+            ),
+            (vec![0, 0, 0, 0, 2, 0x0a, 0], "13", "not found"),
+            (vec![0, 0, 0, 0, 3, 0x0a, 1, 7], "2", "Transaction not found"),
+        ] {
+            let (status, fields, _) = post(&state, rpc("GetTransaction", &request)).await;
+            assert_eq!(status, 200);
+            assert_no_upstream_metadata(&fields, "GetTransaction");
+            assert!(fields.contains(&format!("grpc-status: {code}\n")), "{fields}");
+            assert!(
+                fields.contains(&format!("grpc-message: {message}\n")),
+                "{fields}"
+            );
+        }
+
+        // An error in a trailers-only head.
+        let (status, fields, body) =
+            post(&state, rpc("GetLatestTreeState", &[0, 0, 0, 0, 0])).await;
+        assert_eq!(status, 200);
+        assert!(body.is_empty());
+        assert_no_upstream_metadata(&fields, "GetLatestTreeState");
+        assert!(fields.contains("grpc-status: 5\n"), "{fields}");
+        assert!(fields.contains("grpc-message: not found\n"), "{fields}");
+
+        // A success, fresh and then from the cache (`GetTreeState` by hash: stored as it is).
+        let request = tree_state_by_hash();
+        let mut want_body = vec![0u8, 0, 0, 0, ANSWER.len() as u8];
+        want_body.extend_from_slice(ANSWER);
+        let (status, fields, body) = post(&state, rpc("GetTreeState", &request)).await;
+        assert_eq!((status, &body), (200, &want_body));
+        assert_eq!(tree_state_calls.load(Ordering::SeqCst), 1);
+        assert_no_upstream_metadata(&fields, "GetTreeState");
+        assert!(fields.contains("grpc-status: 0\n"), "{fields}");
+        assert!(!fields.contains("grpc-message"), "{fields}");
+        let mut hit = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let before = tree_state_calls.load(Ordering::SeqCst);
+            let answer = post(&state, rpc("GetTreeState", &request)).await;
+            if tree_state_calls.load(Ordering::SeqCst) == before {
+                hit = Some(answer);
+                break;
+            }
+        }
+        let (status, fields, body) = hit.expect("a cache hit");
+        assert_eq!((status, &body), (200, &want_body));
+        assert_no_upstream_metadata(&fields, "GetTreeState (cache hit)");
+        assert!(fields.contains("grpc-status: 0\n"), "{fields}");
+        assert!(!fields.contains("grpc-message"), "{fields}");
+
+        // An answer stored before these rules: returned under them.
+        let request = tree_state_by_hash();
+        const TREE_STATE: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTreeState";
+        store_legacy_answer(&state, TREE_STATE, &request, &want_body).await;
+        let calls = tree_state_calls.load(Ordering::SeqCst);
+        let (status, fields, body) = post(&state, rpc("GetTreeState", &request)).await;
+        assert_eq!(
+            tree_state_calls.load(Ordering::SeqCst),
+            calls,
+            "a cache hit"
+        );
+        assert_eq!((status, &body), (200, &want_body));
+        assert_no_upstream_metadata(&fields, "GetTreeState (stored before)");
+        assert!(fields.contains("grpc-status: 0\n"), "{fields}");
+        assert!(!fields.contains("grpc-message"), "{fields}");
+    }
+
+    /// The plaintext proxy mode (MODE=proxy) with the response cache: an answer stored before
+    /// the `upstream_meta` rules is returned under them, a fresh answer keeps the gateway's own
+    /// message, and an error the gateway cannot forward is a fixed text.
+    #[tokio::test]
+    async fn the_proxy_mode_returns_no_lightwalletd_metadata() {
+        if !store_up("redis://127.0.0.1:6379", "the test Redis").await {
+            return;
+        }
+        health::init_metrics();
+        const ANSWER: &[u8] = b"\x0a\x04tree";
+        let (lwd, tree_state_calls) = leaky_lwd(ANSWER).await;
+        let mut config = config(
+            "testnet-upstream-meta-proxy",
+            "redis://127.0.0.1:6379/1",
+            &lwd,
+            "http://127.0.0.1:1",
+        );
+        config.mode = "proxy".to_string();
+        let cache = own_store_cache(&config).await;
+        let origin = origin::OriginSettings::parse_env(origin::RawOriginEnv::default()).unwrap();
+        let state = app_state(config, origin, cache);
+        let call = |state: Arc<AppState>, name: &'static str, body: Vec<u8>| async move {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/cash.z.wallet.sdk.rpc.CompactTxStreamer/{name}"))
+                .header("host", "lwd.example.com")
+                .header("content-type", "application/grpc")
+                .body(Body::from(body))
+                .unwrap();
+            let response = proxy::proxy_handler(State(state), request)
+                .await
+                .into_response();
+            let status = response.status();
+            let fields: String = response
+                .headers()
+                .iter()
+                .map(|(k, v)| format!("{k}: {}\n", v.to_str().unwrap_or("")))
+                .collect();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, fields, body.to_vec())
+        };
+        let mut want_body = vec![0u8, 0, 0, 0, ANSWER.len() as u8];
+        want_body.extend_from_slice(ANSWER);
+
+        // Stored before: returned under the rules.
+        let request = tree_state_by_hash();
+        const TREE_STATE: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTreeState";
+        store_legacy_answer(&state, TREE_STATE, &request, &want_body).await;
+        let (status, fields, body) = call(state.clone(), "GetTreeState", request).await;
+        assert_eq!(tree_state_calls.load(Ordering::SeqCst), 0, "a cache hit");
+        assert_eq!((status, &body), (StatusCode::OK, &want_body));
+        assert_no_upstream_metadata(&fields, "proxy GetTreeState (stored before)");
+        assert!(fields.contains("grpc-status: 0\n"), "{fields}");
+        assert!(!fields.contains("grpc-message"), "{fields}");
+
+        // Fresh, without trailers: the gateway's own message, unchanged.
+        let (status, fields, _) = call(state.clone(), "GetLatestBlock", vec![0, 0, 0, 0, 0]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_no_upstream_metadata(&fields, "proxy GetLatestBlock");
+        assert!(fields.contains("grpc-status: 13\n"), "{fields}");
+        assert!(
+            fields.contains("grpc-message: lightwalletd closed stream without grpc-status\n"),
+            "{fields}"
+        );
+
+        // An error from the backend's trailers: the fixed text.
+        let (status, fields, _) = call(state.clone(), "GetLightdInfo", vec![0, 0, 0, 0, 0]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_no_upstream_metadata(&fields, "proxy GetLightdInfo");
+        assert!(fields.contains("grpc-message: internal\n"), "{fields}");
+
+        // No answer at all: a fixed text, not the error.
+        let mut down = state.config.clone();
+        down.lwd_addr = "127.0.0.1:1".to_string();
+        let cache = own_store_cache(&down).await;
+        let origin = origin::OriginSettings::parse_env(origin::RawOriginEnv::default()).unwrap();
+        let down = app_state(down, origin, cache);
+        let (status, _, body) = call(down, "GetLightdInfo", vec![0, 0, 0, 0, 0]).await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::BAD_GATEWAY, &b"Bad Gateway"[..])
+        );
+        // The same without a response cache.
+        let mut uncached = state.config.clone();
+        uncached.lwd_addr = "127.0.0.1:1".to_string();
+        let origin = origin::OriginSettings::parse_env(origin::RawOriginEnv::default()).unwrap();
+        let uncached = app_state_with(uncached, origin, None);
+        let (status, _, body) = call(uncached, "GetLightdInfo", vec![0, 0, 0, 0, 0]).await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::BAD_GATEWAY, &b"Bad Gateway"[..])
+        );
     }
 
     struct Pair {
