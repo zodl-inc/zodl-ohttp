@@ -1820,7 +1820,7 @@ impl FinalRepair {
             }
         }
 
-        // The pinned tier: deleted only on the store the entries were read from.
+        // The pinned tier: deleted only on the store whose entries were compared.
         if let (Some(pinned), Some(found)) = (ctx.pinned, pinned_found) {
             if !found.heights.is_empty() {
                 if found.writer.is_some() {

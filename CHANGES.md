@@ -193,6 +193,16 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   - `final_repair_audit_hours` (default 6, `0` off): with no request pending, the leader walks
     the whole repair depth once per period under the same rules (`trigger="audit"`), so stale
     entries whose request was lost are found too.
+  - `final_repair_pinned_read_chunk` (default 25) and `final_repair_pinned_read_timeout_ms`
+    (default 3000): the repair reads pinned entries in chunks of that size, each read bounded
+    by that timeout and asked once more (after a timeout on a new connection) before the walk
+    ends `store_error`; the whole pinned read of a batch is bounded by four timeouts. With a
+    separate pinned write store, the write store is asked only for a digest of each entry and
+    the entries are read from the pinned store: an entry is compared only when it has the
+    write store's digest, any other the write store holds is read from the write store, and
+    deletes go to the write store as before. New labels of `ohttp_redis_op_timeout_total`:
+    `pinned_repair_read_retry`, `pinned_repair_local_read`, `pinned_repair_digests_refused`;
+    `pinned_repair_error` now also counts an error answer to a repair read.
   - Metrics: `ohttp_block_cache_stale_final_total{network,tier,action}`,
     `ohttp_final_repair_total{network,trigger,result}`, `ohttp_chain_deep_reorgs_total`,
     `ohttp_block_cache_final_suspects_total`, `ohttp_local_cache_flushes_total`,

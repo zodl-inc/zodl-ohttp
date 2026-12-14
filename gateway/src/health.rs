@@ -2692,6 +2692,14 @@ pub fn deep_reorg_count(network: &str) -> u64 {
         .get()
 }
 
+/// The value of `ohttp_redis_op_timeout_total` (tests).
+#[cfg(test)]
+pub fn redis_op_timeout_count(network: &str, operation: &str) -> u64 {
+    OHTTP_REDIS_OP_TIMEOUT_TOTAL
+        .with_label_values(&[network, operation])
+        .get()
+}
+
 /// The value of `ohttp_final_repair_total` (tests).
 #[cfg(test)]
 pub fn final_repair_count(network: &str, trigger: &str, result: &str) -> u64 {

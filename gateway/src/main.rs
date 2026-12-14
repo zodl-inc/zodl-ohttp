@@ -504,6 +504,10 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
                 let pinned_write_url = crate::config_source::var("REDIS_PINNED_WRITE_URL")
                     .ok()
                     .filter(|u| !u.trim().is_empty());
+                let c = c.with_pinned_repair_read(
+                    settings::final_repair_pinned_read_chunk()?,
+                    settings::final_repair_pinned_read_timeout()?,
+                );
                 let c = if pinned_url.is_empty() || pinned_range.is_empty() {
                     c
                 } else {

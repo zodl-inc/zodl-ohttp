@@ -557,6 +557,11 @@ impl StoreConn {
         }
     }
 
+    /// Whether a replacement of the connection is running.
+    pub fn reconnecting(&self) -> bool {
+        self.reconnecting.load(Ordering::Acquire) != IDLE
+    }
+
     /// Wait until the connection was replaced after `since` (a `generation()`), at most `max`.
     pub async fn wait_for_reconnect(&self, since: u64, max: Duration) -> bool {
         let mut rx = self.generation.subscribe();
