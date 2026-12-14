@@ -101,7 +101,8 @@
 //!   walk (`store_error`) instead of reading as "nothing".
 //! - **Triggers**: a reorg of the index deeper than the finality depth (its fork point 100 or
 //!   more below the old tip), or of unknown depth: no fork point found within the walk-back, or
-//!   the walk-back stopped at a missing index entry (except the retry of a reorg whose refetch
+//!   the walk-back stopped at a missing index entry (except the retry of a reorg whose
+//!   invalidation or block write failed, or of a reorg to a lower tip whose tip write
 //!   failed), both a chain switch; and a height reported by a request path. Both go to
 //!   `{chain}final_suspect`, a key handled like a lock (`SET NX PX`, replaced or deleted only
 //!   with the value read): `reorg:<fork>:<tip>` (a day of expiry, replacing a reported height,
@@ -204,6 +205,22 @@ const NO_FORK: u64 = u64::MAX;
 /// The height-validated answers of the cache tier (`rpc_cache`): their entries carry the block
 /// they belong to.
 const VALIDATED_KINDS: [&str; 3] = ["treestate", "nullifiers", "cblock"];
+
+/// `before_invalidation` calls per network (tests).
+#[cfg(test)]
+static BEFORE_INVALIDATION_CALLS: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How often `before_invalidation` was called for `network` (tests).
+#[cfg(test)]
+pub fn before_invalidation_count(network: &str) -> usize {
+    BEFORE_INVALIDATION_CALLS
+        .lock()
+        .unwrap()
+        .get(network)
+        .copied()
+        .unwrap_or(0)
+}
 
 /// The height a repair should walk to (see the module documentation).
 pub fn suspect_key(chain_prefix: &str) -> String {
@@ -799,6 +816,14 @@ impl FinalRepair {
         fork: u64,
         unknown: bool,
     ) -> Option<bool> {
+        #[cfg(test)]
+        {
+            *BEFORE_INVALIDATION_CALLS
+                .lock()
+                .unwrap()
+                .entry(ctx.network.to_string())
+                .or_default() += 1;
+        }
         if !self.enabled || (!unknown && fork.saturating_add(PERMANENT_DEPTH) > old_tip) {
             return Some(true);
         }
@@ -5267,7 +5292,7 @@ mod tests {
             FinalRepair::new(true),
         )
         .await;
-        // A reorg of three blocks whose refetch fails once, after its invalidation.
+        // A reorg of three blocks whose refetch fails once (before anything is invalidated).
         let s2 = switch.clone();
         *switch.hook.lock().unwrap() = Some((
             (998, 1000),
@@ -5278,7 +5303,7 @@ mod tests {
         ));
         chain.reorg_from(998, 3);
         assert!(matches!(net.f.tick().await, Outcome::Error(_)));
-        // The retry finds the hole its own invalidation left at the top.
+        // The retry is the same reorg again, not a chain switch.
         let mut reorged = false;
         for _ in 0..3 {
             if matches!(net.f.tick().await, Outcome::Reorg { fork: 997, .. }) {
@@ -5808,7 +5833,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reorg_record_left_after_losing_the_lead_is_not_reused() {
+    async fn a_failed_refetch_leaves_no_hole_after_losing_the_lead() {
         let chain = Arc::new(FakeChain::new(1000));
         let mut switch = Switch::new(chain.clone(), chain.clone(), chain.clone());
         switch.bad_from = 998;
@@ -5831,6 +5856,8 @@ mod tests {
         ));
         chain.reorg_from(998, 3);
         assert!(matches!(net.f.tick().await, Outcome::Error(_)));
+        // The refetch is made before anything is invalidated: its failure leaves no hole.
+        assert!(net.index(998).is_some(), "nothing invalidated");
         // Another process leads for a while: this one lost the lead.
         steal_lock(&net.store);
         assert_eq!(net.f.tick().await, Outcome::Follower);
@@ -5839,16 +5866,112 @@ mod tests {
             .lock()
             .unwrap()
             .remove(&lock_key(&net.store.chain_prefix()));
-        // Leading again, it meets the hole of the first reorg: not taken for its retry.
+        // Leading again, it meets no hole: a plain reorg, not a chain switch.
+        let mut reorged = false;
         for _ in 0..3 {
             if matches!(net.f.tick().await, Outcome::Reorg { .. }) {
+                reorged = true;
                 break;
             }
         }
+        assert!(reorged);
         assert_eq!(
             crate::health::deep_reorg_count("testnet-repair-retry-lost"),
-            1
+            0
         );
+    }
+
+    /// A reorg of three blocks whose block write fails once after the invalidation: a hole
+    /// at 998..=1000.
+    async fn a_reorg_whose_block_write_failed(network: &str) -> (Net, Arc<FakeChain>, Arc<Switch>) {
+        let chain = Arc::new(FakeChain::new(1000));
+        let bad = Arc::new(FakeChain::new(1000));
+        bad.reorg_from(997, 5);
+        let mut switch = Switch::new(chain.clone(), chain.clone(), bad);
+        switch.bad_from = 998;
+        let switch = Arc::new(switch);
+        let net = Net::indexed(
+            network,
+            chain.clone(),
+            &[&chain],
+            switch.clone(),
+            FinalRepair::new(true),
+        )
+        .await;
+        *net.store.fail_fenced_write_once.lock().unwrap() = Some("index:998".to_string());
+        chain.reorg_from(998, 3);
+        assert!(matches!(net.f.tick().await, Outcome::Error(_)));
+        assert!(net.index(998).is_none(), "invalidated, not rewritten");
+        (net, chain, switch)
+    }
+
+    #[tokio::test]
+    async fn the_retry_of_a_reorg_whose_block_write_failed_meets_its_hole() {
+        let network = "testnet-repair-retry-write";
+        let (net, _chain, _switch) = a_reorg_whose_block_write_failed(network).await;
+        let mut reorged = None;
+        for _ in 0..3 {
+            if let Outcome::Reorg { fork, .. } = net.f.tick().await {
+                reorged = Some(fork);
+                break;
+            }
+        }
+        assert_eq!(reorged, Some(997));
+        assert_eq!(net.index(998), Some(hash_at(998, 3)));
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+    }
+
+    #[tokio::test]
+    async fn the_retry_of_a_reorg_whose_block_write_failed_checks_its_refetch_link() {
+        let network = "testnet-repair-retry-write-unlinked";
+        let (net, _chain, switch) = a_reorg_whose_block_write_failed(network).await;
+        // The retry's refetch is answered from a chain that does not link to 997.
+        let s2 = switch.clone();
+        *switch.hook.lock().unwrap() = Some((
+            (998, 1000),
+            Box::new(move || *s2.bad_calls.lock().unwrap() = 1),
+        ));
+        let before = crate::health::chain_reorg_unlinked_count(network);
+        match net.f.tick().await {
+            Outcome::Error(e) => assert!(e.contains("does not link"), "{e}"),
+            o => panic!("expected an error, got {o:?}"),
+        }
+        assert_eq!(
+            crate::health::chain_reorg_unlinked_count(network),
+            before + 1
+        );
+        assert!(net.index(998).is_none());
+        let mut reorged = None;
+        for _ in 0..3 {
+            if let Outcome::Reorg { fork, .. } = net.f.tick().await {
+                reorged = Some(fork);
+                break;
+            }
+        }
+        assert_eq!(reorged, Some(997));
+        assert_eq!(net.index(998), Some(hash_at(998, 3)));
+    }
+
+    #[tokio::test]
+    async fn a_hole_left_by_a_failed_block_write_is_a_chain_switch_after_losing_the_lead() {
+        let network = "testnet-repair-retry-write-lost";
+        let (net, _chain, _switch) = a_reorg_whose_block_write_failed(network).await;
+        steal_lock(&net.store);
+        assert_eq!(net.f.tick().await, Outcome::Follower);
+        net.store
+            .locks
+            .lock()
+            .unwrap()
+            .remove(&lock_key(&net.store.chain_prefix()));
+        let mut reorged = false;
+        for _ in 0..3 {
+            if matches!(net.f.tick().await, Outcome::Reorg { .. }) {
+                reorged = true;
+                break;
+            }
+        }
+        assert!(reorged);
+        assert_eq!(crate::health::deep_reorg_count(network), 1);
     }
 
     #[tokio::test]

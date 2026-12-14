@@ -610,6 +610,14 @@ pub(crate) mod test_support {
         /// The next `set_if_lock_held` with a key containing this fails (no answer, nothing
         /// written).
         pub fail_fenced_write_once: Mutex<Option<String>>,
+        /// The next `set_if_lock_held` with a key containing this is applied and gives no
+        /// answer (a timeout after the script ran).
+        pub fenced_write_unanswered_once: Mutex<Option<String>>,
+        /// The next `del_if_lock_held` of a key containing this is applied and gives no answer.
+        pub fenced_del_unanswered_once: Mutex<Option<String>>,
+        /// The next `del_if_lock_held` of a key containing this deletes nothing and gives no
+        /// answer.
+        pub fail_fenced_del_once: Mutex<Option<String>>,
         /// `epoch_current` answers that the epoch moved on.
         pub epoch_moved: std::sync::atomic::AtomicBool,
     }
@@ -636,6 +644,9 @@ pub(crate) mod test_support {
                 fenced_dels: std::sync::atomic::AtomicUsize::new(0),
                 fenced_del_delay: Mutex::new(None),
                 fail_fenced_write_once: Mutex::new(None),
+                fenced_write_unanswered_once: Mutex::new(None),
+                fenced_del_unanswered_once: Mutex::new(None),
+                fail_fenced_del_once: Mutex::new(None),
                 epoch_moved: std::sync::atomic::AtomicBool::new(false),
             }
         }
@@ -884,10 +895,33 @@ pub(crate) mod test_support {
                     return Some(false);
                 }
                 {
+                    let mut once = self.fail_fenced_del_once.lock().unwrap();
+                    let hit = once
+                        .as_ref()
+                        .is_some_and(|part| keys.iter().any(|k| k.contains(part.as_str())));
+                    if hit {
+                        *once = None;
+                        return None;
+                    }
+                }
+                let unanswered = {
+                    let mut once = self.fenced_del_unanswered_once.lock().unwrap();
+                    let hit = once
+                        .as_ref()
+                        .is_some_and(|part| keys.iter().any(|k| k.contains(part.as_str())));
+                    if hit {
+                        *once = None;
+                    }
+                    hit
+                };
+                {
                     let mut data = self.data.lock().unwrap();
                     for k in keys {
                         data.remove(&k);
                     }
+                }
+                if unanswered {
+                    return None;
                 }
                 let delay = *self.fenced_del_delay.lock().unwrap();
                 if let Some(d) = delay {
@@ -973,6 +1007,16 @@ pub(crate) mod test_support {
                         return None;
                     }
                 }
+                let unanswered = {
+                    let mut once = self.fenced_write_unanswered_once.lock().unwrap();
+                    let hit = once.as_ref().is_some_and(|part| {
+                        entries.iter().any(|(k, _, _)| k.contains(part.as_str()))
+                    });
+                    if hit {
+                        *once = None;
+                    }
+                    hit
+                };
                 let now = tokio::time::Instant::now();
                 let mut locks = self.locks.lock().unwrap();
                 let held = locks
@@ -989,6 +1033,9 @@ pub(crate) mod test_support {
                 let mut data = self.data.lock().unwrap();
                 for (k, v, ttl) in entries {
                     data.insert(k, (v, (ttl > 0).then_some(ttl)));
+                }
+                if unanswered {
+                    return None;
                 }
                 // Test hook: another process takes the lock right after this write.
                 let mut steal = self.steal_lock_after.lock().unwrap();

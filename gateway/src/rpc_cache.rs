@@ -147,6 +147,10 @@ pub enum CacheLookup {
     Miss(CacheMiss),
 }
 
+/// The kind of the cached `GetBlock` answers in [`height_key`] (a reorg's invalidation
+/// removes them at the replaced heights).
+pub const CBLOCK_KIND: &str = "cblock";
+
 /// `{prefix}{kind}:{height}`: the key of a height-keyed entry (used by the follower's reorg
 /// invalidation too).
 pub fn height_key(prefix: &str, kind: &str, height: u64) -> String {
@@ -221,7 +225,7 @@ pub fn policy(
             };
             let (kind, source) = match rpc {
                 "GetTreeState" => ("treestate", HashSource::TreeState),
-                "GetBlock" => ("cblock", HashSource::CompactBlock),
+                "GetBlock" => (CBLOCK_KIND, HashSource::CompactBlock),
                 _ => ("nullifiers", HashSource::CompactBlock),
             };
             if id.height > 0 {

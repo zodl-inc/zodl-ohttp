@@ -21,6 +21,34 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- After a short reorg, the chain follower rewrites its index at the replaced heights also when
+  the source is several lightwalletd instances a block apart behind one address. Before, a
+  walk-back answered by an instance still on the orphaned block took the reorged height for the
+  fork point, so the index kept the orphan there (with the tree states and other answers cached
+  at it). Now the block a new block names as its parent wins over another answer about that
+  height in the walk-back; a tip claim at or below the indexed tip counts only when the
+  walk-back answers the claimed block at its height. The refetch above the fork is made and
+  checked before anything is invalidated: it must start right above the fork, link to the
+  indexed fork block (or, at a missing index entry, the parent the new block named there), have
+  the block this tick's answer named, and answer a block when the new tip is above the fork.
+  Otherwise the tick stops with the index as it was and is retried
+  (`ohttp_chain_reorg_unlinked_total` for the answers of two chains). A refetch is not asked
+  for above a fork at the new tip, and the retry of a reorg to a lower tip whose tip write
+  failed is finished as a reorg, not taken for a backend behind. An advance on a stored tip the
+  index has moved off (a reorg whose blocks were written and whose tip write failed) goes
+  through the same checks as a reorg instead of writing the old chain's next block on top, as
+  does a claim of the stored tip itself while this process left a reorg from it unfinished;
+  such a reorg back also invalidates the entries the unfinished one wrote above. A reorg is
+  recorded before its first delete, so a hole left by an invalidation that applied without an
+  answer, or only in part, is met by the next tick as the same reorg, retried from its fork
+  (until the invalidation has finished; a retry that matches above its holes stops while the
+  source does not have the recorded fork block, one that meets a hole goes on from the hole as
+  a chain switch, as before). A pass that matches the written block of a counted chain switch
+  whose tip write failed finishes it without counting it again. A failed index read in the
+  walk-back stops the tick in every configuration (before, without `FINAL_REPAIR`, it was taken
+  for missing entries and the fork point chosen at the first height read). A reorg's
+  invalidation also removes the cached `GetBlock` answers of the replaced heights.
+
 - Backend response metadata is no longer forwarded to Clients. Of a backend's response head
   only `content-type`, `grpc-encoding`, `grpc-accept-encoding`, `grpc-status`, `grpc-message`
   and `grpc-status-details-bin` are returned (by exact name; before: `content-type`, `date`
@@ -127,9 +155,10 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
     before any walk starts), so an index that one backend moves between two chains switches
     again before it settles, as long as it stays less than 10 blocks on each. A walk-back that
     stops at a missing index entry counts as a chain switch, except the retry of a reorg whose
-    refetch failed after its invalidation. The switch's tip counts only once the reorg's blocks
-    are written, and a reorg's invalidation is bounded like its refetch. While one instance of the request path's pool is on
-    another chain, a batch with stale entries does not confirm: the repair tries again every 5
+    invalidation or block write failed, or of a reorg to a lower tip whose tip write failed.
+    The switch's tip counts only once the reorg's blocks are written, and a reorg's
+    invalidation is bounded like its refetch. While one instance of the request path's pool is
+    on another chain, a batch with stale entries does not confirm: the repair tries again every 5
     minutes until every instance and the index agree (the instance named may be the correct
     one when the index follows the other chain: check the indexed chain against the network
     before fixing or removing an instance).
