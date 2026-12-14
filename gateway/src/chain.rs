@@ -99,10 +99,13 @@
 //!   `index:{height} -> hash` for each, then the tip.
 //! - **Reorg**: when the fetched blocks do not chain to the index (or the tip hash changed at the
 //!   same or a lower height) it walks back in batches of eight until a canonical block matches
-//!   the index or an index entry is missing (the fork point), deletes the index entries, cached blocks (every pool filter
-//!   seen), nullifiers and tree states above it, refetches the canonical blocks and rewrites
-//!   the index. Cached transactions above the fork are caught by validation (their stored block
-//!   hash no longer matches the index) and refetched on demand.
+//!   the index or an index entry is missing (the fork point), refetches the canonical blocks
+//!   above it and checks them (they must start right above the fork, link to it and contain
+//!   the block this tick's answer named; otherwise the tick stops with the index as it was and
+//!   is retried), then deletes the index entries, cached blocks (every pool filter seen),
+//!   nullifiers, tree states and cached `GetBlock` answers above it and rewrites the index.
+//!   Cached transactions above the fork are caught by validation (their stored block hash no
+//!   longer matches the index) and refetched on demand.
 //! - **Cold index**: after indexing its first tip, the leader fills the gaps of its window
 //!   (`tip - INDEX_WINDOW ..= tip`) in batches of 100 heights per idle tick, so cached blocks
 //!   inside the window become servable. A leader that takes over an existing index does not
@@ -111,15 +114,14 @@
 //!   `PERMANENT_DEPTH` below the tip, at or above the tier's floor) are written there instead
 //!   of the cache Redis, and on every advance the heights that just became final are moved
 //!   from the cache Redis (every pool filter seen, index-matched) to the permanent tier.
-//! - **Chain switch** (a reorg deeper than the finality depth: its fork point
-//!   `PERMANENT_DEPTH` or more below the old tip; or of unknown depth: no fork point found
-//!   within the walk-back, or the walk-back stopped at a missing index entry, except the retry
-//!   of a reorg whose refetch failed): final
-//!   entries above the fork point may belong to the old chain, and no invalidation above
-//!   reaches them. Counted (`ohttp_chain_deep_reorgs_total`) and logged at warn; with
-//!   `FINAL_REPAIR` the leader then repairs them on its idle ticks (`final_repair`), and every
-//!   permanent write of the follower (a reorg's refetch included) goes only where no entry is:
-//!   only the repair replaces a final entry.
+//! - **Chain switch** (a reorg deeper than the finality depth: its fork point `PERMANENT_DEPTH` or
+//!   more below the old tip; or of unknown depth: no fork point found within the walk-back, or the
+//!   walk-back stopped at a missing index entry, except the retry of a reorg whose invalidation or
+//!   block write failed, or of a reorg to a lower tip whose tip write failed): final entries above
+//!   the fork point may belong to the old chain, and no invalidation above reaches them. Counted
+//!   (`ohttp_chain_deep_reorgs_total`) and logged at warn; with `FINAL_REPAIR` the leader then
+//!   repairs them on its idle ticks (`final_repair`), and every permanent write of the follower (a
+//!   reorg's refetch included) goes only where no entry is: only the repair replaces a final entry.
 //!
 //! Everything is fail-open: a Redis error demotes the leader (or stops its tick) and leaves the
 //! tip unknown, and the request paths then answer from upstream.
@@ -255,19 +257,34 @@ pub enum Outcome {
     Error(String),
 }
 
-/// A reorg whose invalidation is written and whose tip is not yet (see
-/// [`ChainFollower::reorg`]).
+/// A block an answer of a tick named at a height (`reorg`): the parent a new block names, or a
+/// tip claim's own block (`claim`).
+#[derive(Clone, Debug)]
+struct Named {
+    height: u64,
+    hash: Vec<u8>,
+    claim: bool,
+}
+
+/// A reorg whose invalidation has started and whose tip is not written yet (its
+/// invalidation, a block write or its tip write failed; see [`ChainFollower::reorg`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReorgInFlight {
     /// The indexed tip it started from.
     from: Tip,
-    /// The tip it goes to.
+    /// The tip it goes to (while its invalidation has not finished, an earlier attempt's
+    /// higher one).
     to: Tip,
     fork: u64,
     /// Classified of unknown depth (the fork point was not found, or taken at a hole).
     unknown: bool,
     /// Counted as a chain switch (deeper than the finality depth, or of unknown depth).
     deep: bool,
+    /// The reorg was counted (`on_reorg`): a retry of an attempt that was not counts it.
+    counted: bool,
+    /// The last attempt's invalidation finished: until then a match above the recorded fork
+    /// is still its retry (a later chunk failed after an earlier one applied).
+    invalidated: bool,
 }
 
 pub struct ChainFollower {
@@ -1811,16 +1828,25 @@ impl ChainFollower {
         }
         let outcome = match last {
             None => self.index_cold(&latest).await,
-            Some(last) if last == latest => {
+            // Not while this process left a reorg from this tip unfinished (its invalidation, a
+            // block write or its tip write failed): that goes to `reorg` to be finished or
+            // undone.
+            Some(last) if last == latest && !self.left_reorg_from(&last) => {
                 if self.tip_confirmable(&last) && !self.confirm(&last).await {
                     return Outcome::Follower;
                 }
                 Ok(Outcome::Idle)
             }
             Some(last) if latest.height > last.height => self.advance(&last, &latest).await,
-            Some(last) if latest.height < last.height && self.on_index(&latest).await => {
+            Some(last)
+                if latest.height < last.height
+                    && !self.retrying_reorg(&last, &latest)
+                    && self.on_index(&latest).await =>
+            {
                 // A lightwalletd that is behind (e.g. one of several behind a load-balanced
-                // address), not a reorg: keep the tip and the index.
+                // address), not a reorg: keep the tip and the index. Not the retry of a reorg
+                // to this lower tip whose tip write failed (its block is indexed already): that
+                // goes to `reorg` to be finished.
                 debug!(network = %self.network, backend = latest.height, tip = last.height, "chain follower: lightwalletd behind the indexed tip");
                 let behind = self.behind_ticks.fetch_add(1, Ordering::Relaxed) + 1;
                 if behind <= MAX_BEHIND_TICKS {
@@ -1841,7 +1867,16 @@ impl ChainFollower {
                     tip: last.height,
                 })
             }
-            Some(last) => self.reorg(&last, &latest, latest.height).await,
+            // The tip claim names the block at its height; it may be a stale instance's, so it
+            // does not override the walk-back (`Named::claim`).
+            Some(last) => {
+                let named = Some(Named {
+                    height: latest.height,
+                    hash: latest.hash.clone(),
+                    claim: true,
+                });
+                self.reorg(&last, &latest, latest.height, named).await
+            }
         };
         if !matches!(outcome, Ok(Outcome::Behind { .. })) {
             self.behind_ticks.store(0, Ordering::Relaxed);
@@ -1905,7 +1940,40 @@ impl ChainFollower {
             anyhow::bail!("GetBlockRange({from},{to}) started at {:?}", first.height);
         }
         if !first.prev_hash.is_empty() && first.prev_hash != last.hash {
-            return self.reorg(last, latest, last.height).await;
+            // The new block names its parent: the block at the indexed tip's height is that
+            // one, whatever a later answer of another instance says.
+            let named = Some(Named {
+                height: last.height,
+                hash: first.prev_hash.clone(),
+                claim: false,
+            });
+            return self.reorg(last, latest, last.height, named).await;
+        }
+        // The new block names the stored tip (or no parent), but the index may have moved off
+        // it: a reorg whose blocks were written and whose tip write failed (its record, or the
+        // index entry at the stored tip naming another block). Then the answers are of the
+        // chain the reorg left, and they go through `reorg` too.
+        let moved = self.left_reorg_from(last)
+            || (!last.hash.is_empty() && {
+                let key = index_key(&self.store.chain_prefix(), last.height);
+                let Some(entry) = self.store.mget_checked(vec![key]).await else {
+                    anyhow::bail!("advance: index read failed")
+                };
+                entry
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .is_some_and(|h| h.as_ref() != last.hash.as_slice())
+            });
+        if moved {
+            // Named only when the new block names it; a block that names no parent leaves the
+            // walk-back to the source's own answers.
+            let named = (first.prev_hash == last.hash).then(|| Named {
+                height: last.height,
+                hash: last.hash.clone(),
+                claim: false,
+            });
+            return self.reorg(last, latest, last.height, named).await;
         }
         if !chained(&blocks) {
             anyhow::bail!("GetBlockRange({from},{to}) is not a chain");
@@ -1931,47 +1999,69 @@ impl ChainFollower {
         })
     }
 
-    /// The chain moved under the index: find the fork point below `from`, invalidate above
-    /// it, refetch and rewrite up to `latest`.
-    async fn reorg(&self, last: &Tip, latest: &Tip, from: u64) -> Result<Outcome> {
+    /// The chain moved under the index: find the fork point below `from`, refetch above it,
+    /// invalidate above it and rewrite up to `latest`. `named`: the block an answer of this
+    /// tick named at a height. The parent a new block names overrides another answer about
+    /// that height in the walk-back, so that a source whose instances differ by a block cannot
+    /// make the walk-back stop above the fork; a tip claim does not (it may be a stale
+    /// instance's): the walk-back's own answer at its height must be the claimed block.
+    /// Nothing is invalidated unless the refetch starts right above the fork, links to the
+    /// fork block the index holds (or, at a missing index entry, to the parent the new block
+    /// named there), has the named block, and, when the new tip is above the fork, answers a
+    /// block at all.
+    async fn reorg(
+        &self,
+        last: &Tip,
+        latest: &Tip,
+        from: u64,
+        named: Option<Named>,
+    ) -> Result<Outcome> {
         let chain = self.store.chain_prefix();
         let mut top = from.min(last.height);
         let floor = top.saturating_sub(MAX_WALK_BACK).max(1);
         let mut fork: Option<u64> = None;
+        // The index entry at the fork point, when the fork was found by a match.
+        let mut fork_hash: Option<Vec<u8>> = None;
         // Stopped at a missing index entry: the real fork point may be lower.
         let mut hole = false;
-        // The source answered the claimed tip's own block in the walk-back.
-        let mut fork_block_is_latest = false;
         while fork.is_none() && top >= floor {
             let start = top.saturating_sub(WALK_BATCH - 1).max(floor);
             let canonical = self.source.blocks(start, top).await?;
             let heights: Vec<u64> = (start..=top).collect();
             let keys: Vec<String> = heights.iter().map(|h| index_key(&chain, *h)).collect();
-            // A failed read is not taken for missing entries (a hole counts as a chain switch):
-            // with FINAL_REPAIR the tick stops; without, the fork point is chosen as before but
-            // not classed as a hole.
-            let n = keys.len();
-            let (index, read) = match self.store.mget_checked(keys).await {
-                Some(v) => (v, true),
-                None if self.repair.enabled() => {
-                    anyhow::bail!("reorg walk-back: index read failed")
-                }
-                None => (vec![None; n], false),
+            // A failed read is not taken for missing entries: the tick stops, in every
+            // configuration (a fork point taken there would leave the entries above it as they
+            // are, and a hole counts as a chain switch).
+            let Some(index) = self.store.mget_checked(keys).await else {
+                anyhow::bail!("reorg walk-back: index read failed")
             };
             for (i, h) in heights.iter().copied().enumerate().rev() {
-                let canon = canonical.iter().find(|b| b.height == Some(h));
-                if h == latest.height {
-                    fork_block_is_latest = canon.is_some_and(|b| b.hash == latest.hash);
-                }
+                let answered = canonical
+                    .iter()
+                    .find(|b| b.height == Some(h))
+                    .map(|b| b.hash.as_slice());
+                let canon = match &named {
+                    // The parent a new block named wins over this answer about its height.
+                    Some(n) if n.height == h && !n.claim => Some(n.hash.as_slice()),
+                    // A tip claim must be what the walk-back is answered at its height.
+                    Some(n) if n.height == h && answered != Some(n.hash.as_slice()) => {
+                        crate::health::record_chain_reorg_unlinked(&self.network);
+                        anyhow::bail!(
+                            "reorg: the tip claim's block at {h} is not what the walk-back is answered there; retried"
+                        );
+                    }
+                    _ => answered,
+                };
                 match (canon, index.get(i).cloned().flatten()) {
                     // No index entry: nothing cached is validated here; stop.
                     (_, None) => {
                         fork = Some(h);
-                        hole = read;
+                        hole = true;
                         break;
                     }
-                    (Some(b), Some(idx)) if b.hash.as_slice() == idx.as_ref() => {
+                    (Some(c), Some(idx)) if c == idx.as_ref() => {
                         fork = Some(h);
+                        fork_hash = Some(idx.to_vec());
                         break;
                     }
                     _ => {}
@@ -1992,9 +2082,21 @@ impl ChainFollower {
         let recorded = self.reorg_in_flight.lock().clone();
         let mut retried = false;
         let mut recorded_deep = false;
+        let mut recorded_counted = true;
+        let mut recorded_unknown = false;
+        let mut retried_hash: Option<Vec<u8>> = None;
         let mut fork = fork;
-        if let Some(r) = recorded.clone().filter(|r| hole && r.from == *last) {
-            // A failed check is retried later, not taken for another reorg.
+        // Also when this process's own invalidation from the same tip did not finish: a match
+        // above its recorded fork (a later chunk failed after an earlier one applied, and the
+        // answers are of the old chain again) must not leave the holes below.
+        if let Some(r) = recorded.clone().filter(|r| {
+            r.from == *last && (hole || (!r.invalidated && !exhausted && r.fork < fork))
+        }) {
+            // A check that cannot be made (the fetch or the index read failed) stops the tick
+            // and is retried later. A check that finds another block at the recorded fork: at a
+            // hole the pass goes on as a reorg from the hole (a chain switch, as before); above
+            // holes the tick stops (a plain error, not counted as unlinked): taken as a reorg
+            // from the match it would leave them.
             let same_fork = r.unknown
                 || {
                     let canonical = self.source.blocks(r.fork, r.fork).await?;
@@ -2006,18 +2108,102 @@ impl ChainFollower {
                         .into_iter()
                         .next()
                         .flatten();
-                    matches!((canonical.first(), index), (Some(b), Some(i)) if b.hash.as_slice() == i.as_ref())
+                    let same = matches!((canonical.first(), &index), (Some(b), Some(i)) if b.hash.as_slice() == i.as_ref());
+                    if same {
+                        retried_hash = index.map(|i| i.to_vec());
+                    }
+                    same
                 };
+            if !same_fork && !hole {
+                anyhow::bail!(
+                    "reorg retry: the source does not have the recorded fork block; retried"
+                );
+            }
             if same_fork && r.fork <= fork {
                 fork = r.fork;
                 retried = true;
                 recorded_deep = r.deep;
+                recorded_counted = r.counted;
+                recorded_unknown = r.unknown;
+                fork_hash = retried_hash;
             }
         }
+        // Refetch the canonical chain above the fork, before anything is invalidated: it must
+        // link to the fork block the index holds (when the fork was found by a match; at a
+        // missing index entry, to the parent the new block named there) and agree with the
+        // block this tick's answer named; otherwise the answers come from two chains
+        // (instances a block apart behind one address) and the tick stops, to be retried, with
+        // the index as it was.
+        let to = latest.height.min(fork + MAX_CATCHUP + MAX_WALK_BACK);
+        // Nothing to ask above a fork at the new tip (a reversed range is not asked for).
+        let blocks = if to > fork {
+            self.source.blocks(fork + 1, to).await?
+        } else {
+            Vec::new()
+        };
+        if !chained(&blocks) {
+            anyhow::bail!("GetBlockRange({},{to}) is not a chain", fork + 1);
+        }
+        if let Some(first) = blocks.first() {
+            if first.height != Some(fork + 1) {
+                anyhow::bail!(
+                    "GetBlockRange({},{to}) started at {:?}",
+                    fork + 1,
+                    first.height
+                );
+            }
+        }
+        // The block the refetch must start on: the index entry at the fork point (found by a
+        // match), or, at a hole, the parent this tick's new block named there.
+        let link = fork_hash.clone().or_else(|| {
+            named
+                .as_ref()
+                .filter(|n| !n.claim && n.height == fork)
+                .map(|n| n.hash.clone())
+        });
+        if let (Some(fh), Some(first)) = (&link, blocks.first()) {
+            if !first.prev_hash.is_empty() && first.prev_hash != *fh {
+                crate::health::record_chain_reorg_unlinked(&self.network);
+                anyhow::bail!(
+                    "reorg: GetBlockRange({},{to}) does not link to the block at {fork} (indexed, or named by the new block); retried",
+                    fork + 1
+                );
+            }
+        }
+        if let Some(n) = named.as_ref().filter(|n| n.height > fork && n.height <= to) {
+            let nh = n.height;
+            if !blocks
+                .iter()
+                .any(|b| b.height == Some(nh) && b.hash == n.hash)
+            {
+                crate::health::record_chain_reorg_unlinked(&self.network);
+                anyhow::bail!(
+                    "reorg: GetBlockRange({},{to}) has not this tick's own block at {nh}; retried",
+                    fork + 1
+                );
+            }
+        }
+        // In every configuration a tip above the fork is only ever a fetched block (it would
+        // count for finality and the switch's tip).
+        let new_tip = match tip_of(&blocks) {
+            Some(t) => t,
+            // Nothing above the fork: the new tip is the claim only at the fork point itself,
+            // where the walk-back answered the claimed block (the claim check above), in every
+            // configuration; a tip above it needs its blocks.
+            None if latest.height > fork => {
+                anyhow::bail!("GetBlockRange({},{to}) answered no block", fork + 1)
+            }
+            None => latest.clone(),
+        };
         // A chain switch's records (its walk's request) are written and confirmed, while this
         // process holds the lock, before anything is invalidated or counted (a retry of it
-        // wrote them already).
-        if !retried {
+        // wrote them already, as did the attempt of a counted switch whose record this pass
+        // keeps: it matches that attempt's own written block, above its lower fork).
+        let kept_switch = !retried
+            && recorded.as_ref().is_some_and(|r| {
+                !hole && !exhausted && r.from == *last && r.fork < fork && r.counted && r.deep
+            });
+        if !retried && !kept_switch {
             match self
                 .repair
                 .before_invalidation(&self.repair_ctx(), last.height, fork, exhausted || hole)
@@ -2039,26 +2225,74 @@ impl ChainFollower {
             fork,
             depth,
             old_tip = last.height,
-            new_tip = latest.height,
+            new_tip = new_tip.height,
+            claimed = latest.height,
             "chain reorg: invalidating above the fork point"
         );
         crate::health::record_chain_reorg(&self.network, depth);
         // A reorg is the one case the served tip may step back within the hold.
         *self.stale.lock() = None;
+        // The record is written before the first delete (a delete may apply without an
+        // answer): a retry that meets the hole is known by it. A record from the same old tip
+        // (an earlier attempt whose tip write failed) keeps its switch; a retry that matches
+        // its own written block keeps the recorded (lower) fork, for a later retry that meets
+        // the hole above it.
+        let prior_deep = recorded.as_ref().is_some_and(|r| r.from == *last && r.deep);
+        if !retried {
+            let (rec_fork, rec_unknown, rec_counted) = match recorded
+                .as_ref()
+                .filter(|r| !hole && !exhausted && r.from == *last && r.fork < fork)
+            {
+                Some(r) => (r.fork, r.unknown, r.counted),
+                None => (fork, exhausted || hole, false),
+            };
+            // The target stays an earlier attempt's higher one until this invalidation has
+            // finished (it bounds the next one, `upper`).
+            let to = match recorded
+                .as_ref()
+                .filter(|r| r.from == *last && r.to.height > new_tip.height)
+            {
+                Some(r) => r.to.clone(),
+                None => new_tip.clone(),
+            };
+            *self.reorg_in_flight.lock() = Some(ReorgInFlight {
+                from: last.clone(),
+                to,
+                fork: rec_fork,
+                unknown: rec_unknown,
+                deep: prior_deep,
+                counted: rec_counted,
+                invalidated: false,
+            });
+        } else if let Some(r) = self
+            .reorg_in_flight
+            .lock()
+            .as_mut()
+            .filter(|r| r.from == *last)
+        {
+            r.invalidated = false;
+        }
 
         // Invalidate fork+1 ..= old tip (and anything above, up to the new tip): the index
         // entries and the payload (cached blocks of every pool filter seen, nullifiers, tree
-        // states, non-final subtree roots), only while this process still holds the lock: a
-        // leader replaced while this tick was in flight must not delete what the one that
-        // replaced it wrote. A refusal or a store error stops the tick.
+        // states, cached `GetBlock` answers, non-final subtree roots), only while this process
+        // still holds the lock: a leader replaced while this tick was in flight must not delete
+        // what the one that replaced it wrote. A refusal or a store error stops the tick.
         // With FINAL_REPAIR bounded like the refetch: a backend's claim of a far higher tip
         // does not make this walk millions of heights that hold nothing.
-        let upper = if self.repair.enabled() {
+        let mut upper = if self.repair.enabled() {
             last.height
                 .max(latest.height.min(fork + MAX_CATCHUP + MAX_WALK_BACK))
         } else {
             last.height.max(latest.height)
         };
+        // Up to the target of an earlier attempt from the same tip whose tip write failed: its
+        // entries above go too (a reorg back over it). Without the record (another leader),
+        // entries above the stored tip are what any failed tip write leaves, and the next
+        // advances rewrite them.
+        if let Some(r) = recorded.as_ref().filter(|r| r.from == *last) {
+            upper = upper.max(r.to.height);
+        }
         let epoch = self.store.epoch().await;
         let prefix = self.store.key_prefix(epoch);
         let pools = self.pools.all();
@@ -2074,6 +2308,11 @@ impl ChainFollower {
             }
             keys.push(crate::cache::height_key(&prefix, "nullifiers", h));
             keys.push(crate::cache::height_key(&prefix, "treestate", h));
+            keys.push(crate::cache::height_key(
+                &prefix,
+                crate::rpc_cache::CBLOCK_KIND,
+                h,
+            ));
         }
         // Non-final subtree roots completing above the fork (and their height pointers).
         keys.extend(crate::subtree_cache::reorg_keys(&*self.store, &prefix, fork + 1, upper).await);
@@ -2098,14 +2337,32 @@ impl ChainFollower {
                 }
             }
         }
-        // Written under the lock: any reorg ends a repair walk; deeper than the finality depth
-        // (or of unknown depth: no fork point found, or one taken at a missing index entry),
-        // final entries above the fork may be of the old chain (`final_repair`). A retry of
-        // this reorg (its refetch or tip write failed) finds its own invalidation as a hole:
-        // it was counted already.
-        let switched = if retried {
+        // Written under the lock: any reorg ends a repair walk; deeper than the finality depth (or
+        // of unknown depth: no fork point found, or one taken at a missing index entry), final
+        // entries above the fork may be of the old chain (`final_repair`). A retry of this reorg
+        // after a failed invalidation or block write finds its own invalidation as a hole (or,
+        // after a partly applied invalidation, its unfinished record): it was counted already, or
+        // is counted now if it never was (its first invalidation did not finish; `counted`, not
+        // `invalidated`, decides). So is the retry of a reorg to a lower tip whose tip write failed
+        // when its answer reaches the old height (it meets the hole above its new tip). Otherwise a
+        // retry after a failed tip write meets no hole (its blocks are written) and keeps its
+        // switch from the record (and the recorded fork, when it matches its own written block).
+        // Such a pass that keeps a counted switch's record is not counted again and does not write
+        // the switch's records a second time before its invalidation (`before_invalidation`);
+        // `after_switch` still runs once its blocks are written. An advance on the old tip and a
+        // claim of the old tip itself are sent here too (`advance`, `lead`); for a reorg to a lower
+        // tip, `lead` sends that retry here rather than taking the claim for a backend behind (the
+        // record's target follows a retry to another tip).
+        let switched = if retried && recorded_counted {
             recorded_deep
+        } else if kept_switch {
+            true
         } else {
+            let unknown = if retried {
+                recorded_unknown
+            } else {
+                exhausted || hole
+            };
             let deep = self
                 .repair
                 .on_reorg(
@@ -2113,38 +2370,33 @@ impl ChainFollower {
                     last.height,
                     latest.height,
                     fork,
-                    exhausted || hole,
+                    unknown,
                 )
                 .await;
-            // A record from the same old tip (an earlier attempt whose tip write failed) keeps
-            // its switch.
-            let deep = deep || recorded.as_ref().is_some_and(|r| r.from == *last && r.deep);
-            *self.reorg_in_flight.lock() = Some(ReorgInFlight {
-                from: last.clone(),
-                to: latest.clone(),
-                fork,
-                unknown: exhausted || hole,
-                deep,
-            });
-            deep
+            deep || prior_deep || (retried && recorded_deep)
         };
-
-        // Refetch the canonical chain above the fork and rewrite the index.
-        let to = latest.height.min(fork + MAX_CATCHUP + MAX_WALK_BACK);
-        let blocks = self.source.blocks(fork + 1, to).await?;
-        if !chained(&blocks) {
-            anyhow::bail!("GetBlockRange({},{to}) is not a chain", fork + 1);
+        if let Some(r) = self
+            .reorg_in_flight
+            .lock()
+            .as_mut()
+            .filter(|r| r.from == *last)
+        {
+            r.deep = switched;
+            r.counted = true;
+            r.invalidated = true;
         }
-        // With FINAL_REPAIR the new tip is only ever a fetched block: an empty answer is not
-        // taken for the backend's claim (it would count for finality and the switch's tip).
-        let new_tip = match tip_of(&blocks) {
-            Some(t) => t,
-            // The new tip is the fork point itself: only if the source answered that block.
-            None if self.repair.enabled() && (latest.height > fork || !fork_block_is_latest) => {
-                anyhow::bail!("GetBlockRange({},{to}) answered no block", fork + 1)
-            }
-            None => latest.clone(),
-        };
+
+        // The record names the tip whose blocks are being written (also on a retry that went
+        // to another tip, and before the write, which may apply without an answer): a retry
+        // after a failed tip write is known by it (`retrying_reorg`).
+        if let Some(r) = self
+            .reorg_in_flight
+            .lock()
+            .as_mut()
+            .filter(|r| r.from == *last)
+        {
+            r.to = new_tip.clone();
+        }
         if !self.store_blocks(&blocks, new_tip.height).await? {
             return Ok(Outcome::Follower);
         }
@@ -2382,6 +2634,24 @@ impl ChainFollower {
             crate::health::record_block_permanent(&self.network, "promoted", moved);
             debug!(network = %self.network, lo, hi, moved, "final blocks moved to the permanent tier");
         }
+    }
+
+    /// Whether this process left a reorg from `last` to `latest` unfinished (its invalidation,
+    /// a block write or its tip write failed).
+    fn retrying_reorg(&self, last: &Tip, latest: &Tip) -> bool {
+        self.reorg_in_flight
+            .lock()
+            .as_ref()
+            .is_some_and(|r| r.from == *last && r.to == *latest)
+    }
+
+    /// Whether this process left a reorg from `last` unfinished (its invalidation, a block
+    /// write or its tip write failed), whatever its target.
+    fn left_reorg_from(&self, last: &Tip) -> bool {
+        self.reorg_in_flight
+            .lock()
+            .as_ref()
+            .is_some_and(|r| r.from == *last)
     }
 
     /// Whether `tip` (a lower height than the indexed tip) is a block of the indexed chain.
@@ -2838,6 +3108,1753 @@ mod tests {
         assert_eq!(*seen.0.lock().unwrap(), vec![1000, 1003]);
         let calls = chain.range_calls.lock().unwrap().clone();
         assert_eq!(&calls[..2], &[(1000, 1000), (1001, 1003)]);
+    }
+
+    /// Two lightwalletd instances behind one address: `a` and `b`. The tip claim comes from
+    /// `latest_b ? b : a`; each block fetch from the next instance in `order` (then `b` with
+    /// `rest_b`, else `a`).
+    struct TwoInstances {
+        a: Arc<FakeChain>,
+        b: Arc<FakeChain>,
+        latest_b: AtomicBool,
+        rest_b: AtomicBool,
+        order: std::sync::Mutex<std::collections::VecDeque<bool>>,
+    }
+
+    impl TwoInstances {
+        fn new(a: Arc<FakeChain>, b: Arc<FakeChain>) -> Arc<Self> {
+            Arc::new(Self {
+                a,
+                b,
+                latest_b: AtomicBool::new(false),
+                rest_b: AtomicBool::new(false),
+                order: std::sync::Mutex::new(Default::default()),
+            })
+        }
+
+        fn then(&self, order: &[bool]) {
+            *self.order.lock().unwrap() = order.iter().copied().collect();
+        }
+
+        fn pick(&self) -> Arc<FakeChain> {
+            let b = self
+                .order
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(self.rest_b.load(Ordering::SeqCst));
+            if b {
+                self.b.clone()
+            } else {
+                self.a.clone()
+            }
+        }
+    }
+
+    impl ChainSource for TwoInstances {
+        fn latest(&self) -> BoxFuture<'static, Result<Tip>> {
+            let c = if self.latest_b.load(Ordering::SeqCst) {
+                self.b.clone()
+            } else {
+                self.a.clone()
+            };
+            FakeChainSource(c).latest()
+        }
+        fn blocks(&self, start: u64, end: u64) -> BoxFuture<'static, Result<Vec<FetchedBlock>>> {
+            FakeChainSource(self.pick()).blocks(start, end)
+        }
+    }
+
+    /// The error text of a tick that failed (panics on any other outcome).
+    fn error_of(o: Outcome) -> String {
+        match o {
+            Outcome::Error(e) => e,
+            o => panic!("expected an error, got {o:?}"),
+        }
+    }
+
+    const KINDS: [&str; 3] = ["treestate", "nullifiers", crate::rpc_cache::CBLOCK_KIND];
+
+    /// Cached answers at `h` (tree state, nullifiers, block).
+    fn seed_answers(store: &MemStore, h: u64) {
+        let prefix = store.key_prefix(42);
+        for kind in KINDS {
+            store.put(
+                &crate::cache::height_key(&prefix, kind, h),
+                b"answer".to_vec(),
+            );
+        }
+    }
+
+    fn answers_at(store: &MemStore, h: u64) -> usize {
+        let prefix = store.key_prefix(42);
+        KINDS
+            .iter()
+            .filter(|k| {
+                store
+                    .get(&crate::cache::height_key(&prefix, k, h))
+                    .is_some()
+            })
+            .count()
+    }
+
+    /// A follower of `source` on network `network` that indexed `from..=to` of instance `a`
+    /// (cold at `from`, then one advance).
+    async fn indexed_two(
+        network: &str,
+        source: &Arc<TwoInstances>,
+        from: u64,
+        to: u64,
+        repair: bool,
+    ) -> (Arc<MemStore>, Arc<ChainFollower>) {
+        let store = Arc::new(MemStore::default());
+        let f = Arc::new(
+            ChainFollower::new(
+                store.clone(),
+                source.clone(),
+                None,
+                Arc::new(PoolKeys::default()),
+                network.to_string(),
+            )
+            .with_final_repair(repair),
+        );
+        let a_tip = source.a.tip();
+        source.a.set_tip(from);
+        assert_eq!(f.tick().await, Outcome::Cold { tip: from });
+        source.a.set_tip(to);
+        if to > from {
+            assert_eq!(f.tick().await, Outcome::Advanced { from: from + 1, to });
+        }
+        source.a.set_tip(a_tip.max(to));
+        (store, f)
+    }
+
+    /// A 1-block reorg of the tip on one backend: the index entry at that height is rewritten
+    /// and every cached answer at it (tree state, nullifiers, block) goes; not a chain switch.
+    #[tokio::test]
+    async fn a_one_block_reorg_rewrites_the_index_and_drops_the_answers_at_its_height() {
+        let chain = Arc::new(FakeChain::new(1000));
+        let source = TwoInstances::new(chain.clone(), chain.clone());
+        let network = "testnet-short-reorg-one";
+        let (store, f) = indexed_two(network, &source, 997, 1000, false).await;
+        seed_answers(&store, 1000);
+        chain.reorg_from(1000, 1);
+        chain.set_tip(1001);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 999,
+                depth: 1,
+                tip: 1001
+            }
+        );
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)));
+        assert_eq!(answers_at(&store, 1000), 0);
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+    }
+
+    /// The same at the indexed height (the tip claim names the new block, one backend): one
+    /// tick.
+    #[tokio::test]
+    async fn a_same_height_reorg_on_one_backend_is_rewritten_in_one_tick() {
+        let chain = Arc::new(FakeChain::new(1000));
+        let source = TwoInstances::new(chain.clone(), chain.clone());
+        let network = "testnet-short-reorg-same";
+        let (store, f) = indexed_two(network, &source, 997, 1000, false).await;
+        seed_answers(&store, 1000);
+        chain.reorg_from(1000, 1);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 999,
+                depth: 1,
+                tip: 1000
+            }
+        );
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(answers_at(&store, 1000), 0);
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+    }
+
+    /// The index holds the orphan `a` served at 1000; `b` has the block that replaced it and
+    /// its successor. The new block names its parent, so the walk-back answered by `a` (still
+    /// on the orphan) does not stop at 1000: the index is rewritten there and the cached
+    /// answers at 1000 go.
+    #[tokio::test]
+    async fn instances_a_block_apart_behind_one_address_rewrite_the_orphan() {
+        for repair in [false, true] {
+            let a = Arc::new(FakeChain::new(1000));
+            a.reorg_from(1000, 1);
+            let b = Arc::new(FakeChain::new(1001));
+            let source = TwoInstances::new(a.clone(), b.clone());
+            let network = &format!("testnet-short-reorg-two-{repair}");
+            let (store, f) = indexed_two(network, &source, 997, 1000, repair).await;
+            assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)), "the orphan");
+            seed_answers(&store, 1000);
+            // The claim and the new block from b, the walk-back from a, the refetch from b.
+            source.latest_b.store(true, Ordering::SeqCst);
+            source.then(&[true, false, true]);
+            assert_eq!(
+                f.tick().await,
+                Outcome::Reorg {
+                    fork: 999,
+                    depth: 1,
+                    tip: 1001
+                }
+            );
+            assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 0)), "rewritten");
+            assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 0)));
+            assert_eq!(answers_at(&store, 1000), 0);
+            assert_eq!(crate::health::deep_reorg_count(network), 0);
+            assert_eq!(crate::health::chain_reorg_unlinked_count(network), 0);
+            assert!(store
+                .locks
+                .lock()
+                .unwrap()
+                .get(&crate::final_repair::switch_key(&store.chain_prefix()))
+                .is_none());
+        }
+    }
+
+    /// The walk-back finds the right fork, but the refetch is answered by the instance still on
+    /// the orphan: it has not the block the new block named, so nothing is invalidated or
+    /// written and the tick is retried; the next one (answered by the other instance) rewrites
+    /// the index and drops the answers.
+    #[tokio::test]
+    async fn a_refetch_from_the_instance_on_the_orphan_changes_nothing() {
+        let a = Arc::new(FakeChain::new(1000));
+        a.reorg_from(1000, 1);
+        let b = Arc::new(FakeChain::new(1001));
+        let source = TwoInstances::new(a.clone(), b.clone());
+        let network = "testnet-short-reorg-unlinked";
+        let (store, f) = indexed_two(network, &source, 997, 1000, false).await;
+        seed_answers(&store, 1000);
+        source.latest_b.store(true, Ordering::SeqCst);
+        // The new block and the walk-back from b, the refetch from a (the orphan, no 1001).
+        source.then(&[true, true, false]);
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)), "as it was");
+        assert_eq!(index_of(&store, 1001), None);
+        assert_eq!(answers_at(&store, 1000), 3, "kept");
+        assert_eq!(crate::health::chain_reorg_unlinked_count(network), 1);
+        source.rest_b.store(true, Ordering::SeqCst);
+        let mut reorged = false;
+        for _ in 0..3 {
+            if matches!(f.tick().await, Outcome::Reorg { .. }) {
+                reorged = true;
+                break;
+            }
+        }
+        assert!(reorged);
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 0)));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 0)));
+        assert_eq!(answers_at(&store, 1000), 0);
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+    }
+
+    /// A 2-block reorg: the index holds the orphans 1000 and 1001 of `a`. The new block of `b`
+    /// names its parent 1001; the walk-back answered by `a` matches the orphan at 1000, and
+    /// the refetch above it (`a` has stepped back to 1000) is empty, so it has not the named
+    /// block: nothing is invalidated, the stored tip stays, and a later tick answered by `b`
+    /// rewrites both heights.
+    #[tokio::test]
+    async fn an_empty_refetch_above_a_wrong_fork_changes_nothing() {
+        let a = Arc::new(FakeChain::new(1001));
+        a.reorg_from(1000, 1);
+        let b = Arc::new(FakeChain::new(1002));
+        let source = TwoInstances::new(a.clone(), b.clone());
+        let network = "testnet-short-reorg-empty";
+        let (store, f) = indexed_two(network, &source, 997, 1001, false).await;
+        seed_answers(&store, 1000);
+        a.set_tip(1000);
+        source.latest_b.store(true, Ordering::SeqCst);
+        source.then(&[true, false, false]);
+        assert!(error_of(f.tick().await).contains("has not this tick's own block"));
+        assert_eq!(crate::health::chain_reorg_unlinked_count(network), 1);
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)));
+        assert_eq!(answers_at(&store, 1000), 3);
+        assert_eq!(
+            f.tip().map(|t| t.height),
+            Some(1001),
+            "the stored tip stays"
+        );
+        source.rest_b.store(true, Ordering::SeqCst);
+        let mut reorged = None;
+        for _ in 0..3 {
+            if let Outcome::Reorg { fork, .. } = f.tick().await {
+                reorged = Some(fork);
+                break;
+            }
+        }
+        assert_eq!(reorged, Some(999));
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 0)));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 0)));
+        assert_eq!(answers_at(&store, 1000), 0);
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+    }
+
+    /// The fork is found right (walk-back from `b`), but the refetch is answered by `a`, which
+    /// stops at its orphan 1000 below the block 1001 the new block named: unlinked, nothing
+    /// changed.
+    #[tokio::test]
+    async fn a_refetch_that_stops_below_the_named_block_changes_nothing() {
+        let a = Arc::new(FakeChain::new(1001));
+        a.reorg_from(1000, 1);
+        let b = Arc::new(FakeChain::new(1002));
+        let source = TwoInstances::new(a.clone(), b.clone());
+        let network = "testnet-short-reorg-below";
+        let (store, f) = indexed_two(network, &source, 997, 1001, false).await;
+        seed_answers(&store, 1000);
+        a.set_tip(1000);
+        source.latest_b.store(true, Ordering::SeqCst);
+        source.then(&[true, true, false]);
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(crate::health::chain_reorg_unlinked_count(network), 1);
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)));
+        assert_eq!(answers_at(&store, 1000), 3);
+    }
+
+    /// A refetch that does not start right above the fork changes nothing.
+    #[tokio::test]
+    async fn a_refetch_that_starts_above_the_fork_changes_nothing() {
+        // The third block fetch of the reorg tick (the refetch) loses its first block.
+        struct Gap(Arc<FakeChain>, Arc<AtomicU64>);
+        impl ChainSource for Gap {
+            fn latest(&self) -> BoxFuture<'static, Result<Tip>> {
+                FakeChainSource(self.0.clone()).latest()
+            }
+            fn blocks(
+                &self,
+                start: u64,
+                end: u64,
+            ) -> BoxFuture<'static, Result<Vec<FetchedBlock>>> {
+                let n = self.1.fetch_add(1, Ordering::SeqCst);
+                let answer = FakeChainSource(self.0.clone()).blocks(start, end);
+                Box::pin(async move {
+                    let mut blocks = answer.await?;
+                    if n == 2 && !blocks.is_empty() {
+                        blocks.remove(0);
+                    }
+                    Ok(blocks)
+                })
+            }
+        }
+        let fetches = Arc::new(AtomicU64::new(0));
+        let store = Arc::new(MemStore::default());
+        let chain = Arc::new(FakeChain::new(997));
+        let f = ChainFollower::new(
+            store.clone(),
+            Arc::new(Gap(chain.clone(), fetches.clone())),
+            None,
+            Arc::new(PoolKeys::default()),
+            "testnet-short-reorg-gap".to_string(),
+        );
+        assert_eq!(f.tick().await, Outcome::Cold { tip: 997 });
+        chain.set_tip(1000);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Advanced {
+                from: 998,
+                to: 1000
+            }
+        );
+        seed_answers(&store, 1000);
+        chain.reorg_from(1000, 1);
+        chain.set_tip(1001);
+        fetches.store(0, Ordering::SeqCst);
+        assert!(error_of(f.tick().await).contains("started at"));
+        assert_eq!(
+            crate::health::chain_reorg_unlinked_count("testnet-short-reorg-gap"),
+            0
+        );
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 0)), "as it was");
+        assert_eq!(index_of(&store, 1001), None);
+        assert_eq!(answers_at(&store, 1000), 3);
+    }
+
+    /// A stale instance's tip claim at the indexed height, against a right index: the walk-back
+    /// (answered by the other instance) does not have the claimed block there, so nothing is
+    /// changed; the same for a claim below the indexed tip.
+    #[tokio::test]
+    async fn a_stale_tip_claim_does_not_rewrite_a_right_index() {
+        for tip in [1000u64, 1001] {
+            let good = Arc::new(FakeChain::new(tip));
+            let stale = Arc::new(FakeChain::new(1000));
+            stale.reorg_from(1000, 1);
+            // `a` is the good one here: it indexes; the claim comes from `b`, the stale one.
+            let source = TwoInstances::new(good.clone(), stale.clone());
+            let network = format!("testnet-short-reorg-claim-{tip}");
+            let (store, f) = indexed_two(&network, &source, 997, tip, false).await;
+            seed_answers(&store, 1000);
+            source.latest_b.store(true, Ordering::SeqCst);
+            assert!(matches!(f.tick().await, Outcome::Error(_)), "{tip}");
+            assert_eq!(
+                crate::health::chain_reorg_unlinked_count(&network),
+                1,
+                "{tip}"
+            );
+            assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 0)), "{tip}");
+            assert_eq!(answers_at(&store, 1000), 3, "{tip}");
+            assert_eq!(f.tip().map(|t| t.height), Some(tip), "{tip}");
+        }
+    }
+
+    /// A real reorg at the indexed height whose walk-back is answered by the instance still on
+    /// the orphan: nothing changed; once every answer is the new chain's, rewritten.
+    #[tokio::test]
+    async fn a_same_height_reorg_with_a_stale_walk_back_is_retried() {
+        let a = Arc::new(FakeChain::new(1000));
+        a.reorg_from(1000, 1);
+        let b = Arc::new(FakeChain::new(1000));
+        let source = TwoInstances::new(a.clone(), b.clone());
+        let network = "testnet-short-reorg-same-stale";
+        let (store, f) = indexed_two(network, &source, 997, 1000, false).await;
+        seed_answers(&store, 1000);
+        // The claim from b (the new block), the walk-back from a (the orphan).
+        source.latest_b.store(true, Ordering::SeqCst);
+        source.then(&[false]);
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(answers_at(&store, 1000), 3);
+        source.rest_b.store(true, Ordering::SeqCst);
+        let mut reorged = None;
+        for _ in 0..3 {
+            if let o @ Outcome::Reorg { .. } = f.tick().await {
+                reorged = Some(o);
+                break;
+            }
+        }
+        assert_eq!(
+            reorged,
+            Some(Outcome::Reorg {
+                fork: 999,
+                depth: 1,
+                tip: 1000
+            })
+        );
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 0)));
+        assert_eq!(answers_at(&store, 1000), 0);
+    }
+
+    /// With FINAL_REPAIR, a claim below the indexed tip at a height whose index entry is
+    /// missing, and a walk-back answering another block there: the claim check stops the
+    /// tick, and nothing is changed, neither the stored tip nor the chain switch's record.
+    #[tokio::test]
+    async fn an_unbacked_claim_at_a_hole_is_not_taken_for_the_tip() {
+        let good = Arc::new(FakeChain::new(1001));
+        let stale = Arc::new(FakeChain::new(1000));
+        stale.reorg_from(1000, 1);
+        let source = TwoInstances::new(good.clone(), stale.clone());
+        let network = "testnet-short-reorg-hole-claim";
+        let (store, f) = indexed_two(network, &source, 997, 1001, true).await;
+        store
+            .data
+            .lock()
+            .unwrap()
+            .remove(&index_key(&store.chain_prefix(), 1000));
+        source.latest_b.store(true, Ordering::SeqCst);
+        assert!(error_of(f.tick().await).contains("the tip claim's block"));
+        assert_eq!(crate::health::chain_reorg_unlinked_count(network), 1);
+        assert_eq!(f.tip().map(|t| t.height), Some(1001));
+        assert!(store
+            .locks
+            .lock()
+            .unwrap()
+            .get(&crate::final_repair::switch_key(&store.chain_prefix()))
+            .is_none());
+    }
+
+    /// A 2-block reorg whose walk-back is answered by `a` (on the orphans 1000 and 1001) and
+    /// whose refetch comes from `b`: the walk-back matches the orphan at 1000, and the
+    /// refetch from 1001 has the named block but does not link to it. Only the link check
+    /// stops this tick; a later tick answered by `b` rewrites both heights.
+    #[tokio::test]
+    async fn a_refetch_that_does_not_link_to_a_wrong_fork_changes_nothing() {
+        for repair in [false, true] {
+            let a = Arc::new(FakeChain::new(1001));
+            a.reorg_from(1000, 1);
+            let b = Arc::new(FakeChain::new(1002));
+            let source = TwoInstances::new(a.clone(), b.clone());
+            let network = &format!("testnet-short-reorg-link-{repair}");
+            let (store, f) = indexed_two(network, &source, 997, 1001, repair).await;
+            seed_answers(&store, 1000);
+            seed_answers(&store, 1001);
+            source.latest_b.store(true, Ordering::SeqCst);
+            source.then(&[true, false, true]);
+            assert!(error_of(f.tick().await).contains("does not link"));
+            assert_eq!(crate::health::chain_reorg_unlinked_count(network), 1);
+            assert!(store
+                .locks
+                .lock()
+                .unwrap()
+                .get(&crate::final_repair::switch_key(&store.chain_prefix()))
+                .is_none());
+            assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+            assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)));
+            assert_eq!(answers_at(&store, 1000), 3);
+            assert_eq!(answers_at(&store, 1001), 3);
+            assert_eq!(f.tip().map(|t| t.height), Some(1001));
+            source.rest_b.store(true, Ordering::SeqCst);
+            let mut reorged = None;
+            for _ in 0..3 {
+                if let Outcome::Reorg { fork, .. } = f.tick().await {
+                    reorged = Some(fork);
+                    break;
+                }
+            }
+            assert_eq!(reorged, Some(999));
+            for h in 1000..=1002 {
+                assert_eq!(index_of(&store, h), Some(hash_at(h, 0)), "{h}");
+            }
+            assert_eq!(answers_at(&store, 1000), 0);
+            assert_eq!(answers_at(&store, 1001), 0);
+            assert_eq!(crate::health::deep_reorg_count(network), 0);
+            assert!(store
+                .locks
+                .lock()
+                .unwrap()
+                .get(&crate::final_repair::switch_key(&store.chain_prefix()))
+                .is_none());
+        }
+    }
+
+    /// Without FINAL_REPAIR: the index entry at the indexed tip is missing, the new block of
+    /// `b` names a parent other than the stored tip, the walk-back stops at that hole, and
+    /// the refetch above it (from `a`, at the stored tip) is empty. Only the empty-refetch
+    /// guard stops this tick: the stored tip stays, nothing is indexed above it.
+    #[tokio::test]
+    async fn an_empty_refetch_above_a_hole_at_the_tip_changes_nothing() {
+        let a = Arc::new(FakeChain::new(1000));
+        a.reorg_from(1000, 1);
+        let b = Arc::new(FakeChain::new(1001));
+        let source = TwoInstances::new(a.clone(), b.clone());
+        let network = "testnet-short-reorg-empty-hole";
+        let (store, f) = indexed_two(network, &source, 997, 1000, false).await;
+        store
+            .data
+            .lock()
+            .unwrap()
+            .remove(&index_key(&store.chain_prefix(), 1000));
+        source.latest_b.store(true, Ordering::SeqCst);
+        source.then(&[true, false, false]);
+        assert!(error_of(f.tick().await).contains("answered no block"));
+        assert_eq!(f.tip().map(|t| t.height), Some(1000));
+        assert_eq!(index_of(&store, 1001), None);
+    }
+
+    /// A same-height reorg whose claim and walk-back agree (from `b`) but whose refetch comes
+    /// from `a`, still on the orphan: the refetch has not the claimed block, nothing is
+    /// changed; a later tick answered by `b` rewrites the index.
+    #[tokio::test]
+    async fn a_same_height_reorg_whose_refetch_lacks_the_claimed_block_is_retried() {
+        let a = Arc::new(FakeChain::new(1000));
+        a.reorg_from(1000, 1);
+        let b = Arc::new(FakeChain::new(1000));
+        let source = TwoInstances::new(a.clone(), b.clone());
+        let network = "testnet-short-reorg-claim-refetch";
+        let (store, f) = indexed_two(network, &source, 997, 1000, false).await;
+        seed_answers(&store, 1000);
+        source.latest_b.store(true, Ordering::SeqCst);
+        source.then(&[true, false]);
+        assert!(error_of(f.tick().await).contains("has not this tick's own block"));
+        assert_eq!(crate::health::chain_reorg_unlinked_count(network), 1);
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(answers_at(&store, 1000), 3);
+        source.rest_b.store(true, Ordering::SeqCst);
+        let mut reorged = None;
+        for _ in 0..3 {
+            if let o @ Outcome::Reorg { .. } = f.tick().await {
+                reorged = Some(o);
+                break;
+            }
+        }
+        assert_eq!(
+            reorged,
+            Some(Outcome::Reorg {
+                fork: 999,
+                depth: 1,
+                tip: 1000
+            })
+        );
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 0)));
+        assert_eq!(answers_at(&store, 1000), 0);
+    }
+
+    /// Without FINAL_REPAIR: the index entry at the stored tip (the orphan 1000 of `a`) is
+    /// missing, so the walk-back stops at that hole; the refetch from `a` (its orphan 1001)
+    /// does not link to the parent the new block of `b` named there, so nothing changes. A
+    /// later tick answered by `b` writes 1001 on the named parent (a chain switch, a hole).
+    #[tokio::test]
+    async fn a_refetch_above_a_hole_must_link_to_the_named_parent() {
+        let a = Arc::new(FakeChain::new(1001));
+        a.reorg_from(1000, 1);
+        let b = Arc::new(FakeChain::new(1001));
+        let source = TwoInstances::new(a.clone(), b.clone());
+        let network = "testnet-short-reorg-hole-link";
+        let (store, f) = indexed_two(network, &source, 997, 1000, false).await;
+        store
+            .data
+            .lock()
+            .unwrap()
+            .remove(&index_key(&store.chain_prefix(), 1000));
+        source.latest_b.store(true, Ordering::SeqCst);
+        source.then(&[true, false, false]);
+        assert!(error_of(f.tick().await).contains("does not link"));
+        assert_eq!(crate::health::chain_reorg_unlinked_count(network), 1);
+        assert_eq!(f.tip().map(|t| t.height), Some(1000));
+        assert_eq!(index_of(&store, 1001), None);
+        source.rest_b.store(true, Ordering::SeqCst);
+        let mut reorged = None;
+        for _ in 0..3 {
+            if let Outcome::Reorg { fork, .. } = f.tick().await {
+                reorged = Some(fork);
+                break;
+            }
+        }
+        assert_eq!(reorged, Some(1000));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 0)));
+        assert_eq!(crate::health::deep_reorg_count(network), 1);
+    }
+
+    /// A real reorg to a lower tip on one backend: the index is rewritten at the new tip, the
+    /// height above it is no longer indexed, and the answers at both go.
+    #[tokio::test]
+    async fn a_reorg_to_a_lower_tip_rewrites_the_index() {
+        let chain = Arc::new(FakeChain::new(1001));
+        let source = TwoInstances::new(chain.clone(), chain.clone());
+        let network = "testnet-short-reorg-lower";
+        let (store, f) = indexed_two(network, &source, 997, 1001, false).await;
+        seed_answers(&store, 1000);
+        seed_answers(&store, 1001);
+        chain.reorg_from(1000, 1);
+        chain.set_tip(1000);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 999,
+                depth: 2,
+                tip: 1000
+            }
+        );
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(index_of(&store, 1001), None);
+        assert_eq!(answers_at(&store, 1000), 0);
+        assert_eq!(answers_at(&store, 1001), 0);
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+    }
+
+    /// A claim at a hole below the indexed tip (same block as the index had): the fork is at
+    /// the claim's height and no range above it is asked for (a source that refuses a
+    /// reversed range does not stop the tick).
+    #[tokio::test]
+    async fn a_fork_at_the_new_tip_asks_for_no_reversed_range() {
+        struct NoReversed(Arc<FakeChain>);
+        impl ChainSource for NoReversed {
+            fn latest(&self) -> BoxFuture<'static, Result<Tip>> {
+                FakeChainSource(self.0.clone()).latest()
+            }
+            fn blocks(
+                &self,
+                start: u64,
+                end: u64,
+            ) -> BoxFuture<'static, Result<Vec<FetchedBlock>>> {
+                if start > end {
+                    return Box::pin(async move { anyhow::bail!("reversed range {start}..{end}") });
+                }
+                FakeChainSource(self.0.clone()).blocks(start, end)
+            }
+        }
+        let store = Arc::new(MemStore::default());
+        let chain = Arc::new(FakeChain::new(997));
+        let f = ChainFollower::new(
+            store.clone(),
+            Arc::new(NoReversed(chain.clone())),
+            None,
+            Arc::new(PoolKeys::default()),
+            "testnet-short-reorg-reversed".to_string(),
+        );
+        assert_eq!(f.tick().await, Outcome::Cold { tip: 997 });
+        chain.set_tip(1001);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Advanced {
+                from: 998,
+                to: 1001
+            }
+        );
+        store
+            .data
+            .lock()
+            .unwrap()
+            .remove(&index_key(&store.chain_prefix(), 1000));
+        chain.set_tip(1000);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 1000,
+                depth: 1,
+                tip: 1000
+            }
+        );
+        assert_eq!(index_of(&store, 1001), None);
+        assert_eq!(f.tip().map(|t| t.height), Some(1000));
+    }
+
+    /// A reorg to a lower tip whose tip write fails once: its blocks are written, the stored
+    /// tip is still the orphan above. The next tick finishes it as a reorg (the stored tip
+    /// steps back), not as a backend behind the indexed tip.
+    #[tokio::test]
+    async fn a_lower_tip_reorg_whose_tip_write_failed_is_finished_on_the_next_tick() {
+        let chain = Arc::new(FakeChain::new(1001));
+        let source = TwoInstances::new(chain.clone(), chain.clone());
+        let network = "testnet-short-reorg-lower-tip-write";
+        let (store, f) = indexed_two(network, &source, 997, 1001, false).await;
+        chain.reorg_from(1000, 1);
+        chain.set_tip(1000);
+        *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(f.tip().map(|t| t.height), Some(1001));
+        // A claim of another indexed block below is still a backend behind.
+        chain.set_tip(999);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Behind {
+                backend: 999,
+                tip: 1001
+            }
+        );
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(f.tip().map(|t| t.height), Some(1001));
+        chain.set_tip(1000);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 1000,
+                depth: 1,
+                tip: 1000
+            }
+        );
+        assert_eq!(
+            f.tip(),
+            Some(Tip {
+                height: 1000,
+                hash: hash_at(1000, 1)
+            })
+        );
+        assert_eq!(store.tip.get().map(|t| t.height), Some(1000));
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+    }
+
+    /// A reorg whose block write fails, whose retry goes to a higher tip and then fails its
+    /// tip write: the next tick still finishes it as a reorg (the record names the tip whose
+    /// blocks were written), not as a backend behind the indexed tip.
+    #[tokio::test]
+    async fn a_retried_reorg_whose_tip_write_failed_is_finished_at_its_new_tip() {
+        let chain = Arc::new(FakeChain::new(1002));
+        let source = TwoInstances::new(chain.clone(), chain.clone());
+        let network = "testnet-short-reorg-retry-tip";
+        let (store, f) = indexed_two(network, &source, 997, 1002, false).await;
+        chain.reorg_from(1000, 1);
+        chain.set_tip(1000);
+        *store.fail_fenced_write_once.lock().unwrap() =
+            Some(index_key(&store.chain_prefix(), 1000));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(index_of(&store, 1000), None, "invalidated, not rewritten");
+        chain.set_tip(1001);
+        *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)));
+        assert_eq!(f.tip().map(|t| t.height), Some(1002));
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 1001,
+                depth: 1,
+                tip: 1001
+            }
+        );
+        assert_eq!(f.tip().map(|t| t.height), Some(1001));
+        assert_eq!(index_of(&store, 1002), None);
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+    }
+
+    /// The same as [`a_retried_reorg_whose_tip_write_failed_is_finished_at_its_new_tip`], but
+    /// the retry's block write is applied without an answer (a timeout): the record already
+    /// names the new tip, so the next tick still finishes the reorg.
+    #[tokio::test]
+    async fn a_retried_reorg_whose_block_write_went_unanswered_is_finished_at_its_new_tip() {
+        let chain = Arc::new(FakeChain::new(1002));
+        let source = TwoInstances::new(chain.clone(), chain.clone());
+        let network = "testnet-short-reorg-retry-unanswered";
+        let (store, f) = indexed_two(network, &source, 997, 1002, false).await;
+        chain.reorg_from(1000, 1);
+        chain.set_tip(1000);
+        *store.fail_fenced_write_once.lock().unwrap() =
+            Some(index_key(&store.chain_prefix(), 1000));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        chain.set_tip(1001);
+        *store.fenced_write_unanswered_once.lock().unwrap() =
+            Some(index_key(&store.chain_prefix(), 1001));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)));
+        assert_eq!(f.tip().map(|t| t.height), Some(1002));
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 1001,
+                depth: 1,
+                tip: 1001
+            }
+        );
+        assert_eq!(f.tip().map(|t| t.height), Some(1001));
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+    }
+
+    /// A reorg to a lower tip whose tip write failed, retried by an answer that reaches the
+    /// old height (a claim there, or a new block above it): it meets the hole above its new
+    /// tip and is the same reorg, not a chain switch.
+    #[tokio::test]
+    async fn a_lower_tip_reorg_retried_at_the_old_height_is_not_a_chain_switch() {
+        for tip in [1001u64, 1002] {
+            let chain = Arc::new(FakeChain::new(1001));
+            let source = TwoInstances::new(chain.clone(), chain.clone());
+            let network = format!("testnet-short-reorg-lower-retry-{tip}");
+            let (store, f) = indexed_two(&network, &source, 997, 1001, false).await;
+            chain.reorg_from(1000, 1);
+            chain.set_tip(1000);
+            *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+            assert!(matches!(f.tick().await, Outcome::Error(_)), "{tip}");
+            chain.set_tip(tip);
+            assert_eq!(
+                f.tick().await,
+                Outcome::Reorg {
+                    fork: 999,
+                    depth: 2,
+                    tip
+                },
+                "{tip}"
+            );
+            for h in 1000..=tip {
+                assert_eq!(index_of(&store, h), Some(hash_at(h, 1)), "{tip} {h}");
+            }
+            assert_eq!(crate::health::deep_reorg_count(&network), 0, "{tip}");
+        }
+    }
+
+    /// After a reorg whose blocks were written and whose tip write failed, the source is back
+    /// on the chain the reorg left: its next block names the stored tip, but the index has
+    /// moved off it, so the tick is a reorg (back), not an advance on top of the other chain.
+    /// Known by this process's record, or (another leader, no record) by the index entry.
+    #[tokio::test]
+    async fn an_advance_on_a_stored_tip_the_index_moved_off_is_a_reorg() {
+        for forget in [false, true] {
+            let a = Arc::new(FakeChain::new(1001));
+            let b = Arc::new(FakeChain::new(1001));
+            b.reorg_from(1000, 1);
+            let source = TwoInstances::new(a.clone(), b.clone());
+            let network = format!("testnet-short-reorg-moved-{forget}");
+            let (store, f) = indexed_two(&network, &source, 997, 1000, false).await;
+            source.latest_b.store(true, Ordering::SeqCst);
+            source.rest_b.store(true, Ordering::SeqCst);
+            *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+            assert!(matches!(f.tick().await, Outcome::Error(_)), "{forget}");
+            assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)), "{forget}");
+            seed_answers(&store, 1000);
+            if forget {
+                *f.reorg_in_flight.lock() = None;
+            }
+            source.latest_b.store(false, Ordering::SeqCst);
+            source.rest_b.store(false, Ordering::SeqCst);
+            assert_eq!(
+                f.tick().await,
+                Outcome::Reorg {
+                    fork: 999,
+                    depth: 1,
+                    tip: 1001
+                },
+                "{forget}"
+            );
+            assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 0)), "{forget}");
+            assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 0)), "{forget}");
+            assert_eq!(answers_at(&store, 1000), 0, "{forget}");
+            assert_eq!(crate::health::deep_reorg_count(&network), 0, "{forget}");
+        }
+    }
+
+    /// The same for a reorg to a lower tip (the index entry at the stored tip is gone): this
+    /// process's record sends the advance through `reorg`, which meets the hole as its retry.
+    #[tokio::test]
+    async fn an_advance_on_the_old_tip_after_a_lower_tip_reorg_is_a_reorg() {
+        let a = Arc::new(FakeChain::new(1001));
+        let b = Arc::new(FakeChain::new(1000));
+        b.reorg_from(1000, 1);
+        let source = TwoInstances::new(a.clone(), b.clone());
+        let network = "testnet-short-reorg-moved-lower";
+        let (store, f) = indexed_two(network, &source, 997, 1001, false).await;
+        source.latest_b.store(true, Ordering::SeqCst);
+        source.rest_b.store(true, Ordering::SeqCst);
+        *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(index_of(&store, 1001), None);
+        source.latest_b.store(false, Ordering::SeqCst);
+        source.rest_b.store(false, Ordering::SeqCst);
+        a.set_tip(1002);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 999,
+                depth: 2,
+                tip: 1002
+            }
+        );
+        for h in 1000..=1002 {
+            assert_eq!(index_of(&store, h), Some(hash_at(h, 0)), "{h}");
+        }
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+    }
+
+    /// [`an_advance_on_the_old_tip_after_a_lower_tip_reorg_is_a_reorg`] with a second failed
+    /// tip write in between (a retry that matches its own written block): the recorded fork
+    /// stays, so the advance on the old tip still meets the hole as the same reorg.
+    #[tokio::test]
+    async fn a_second_failed_tip_write_keeps_the_recorded_fork() {
+        let a = Arc::new(FakeChain::new(1001));
+        let b = Arc::new(FakeChain::new(1000));
+        b.reorg_from(1000, 1);
+        let source = TwoInstances::new(a.clone(), b.clone());
+        let network = "testnet-short-reorg-moved-twice";
+        let (store, f) = indexed_two(network, &source, 997, 1001, false).await;
+        source.latest_b.store(true, Ordering::SeqCst);
+        source.rest_b.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+            assert!(matches!(f.tick().await, Outcome::Error(_)));
+            assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+            assert_eq!(f.tip().map(|t| t.height), Some(1001));
+        }
+        source.latest_b.store(false, Ordering::SeqCst);
+        source.rest_b.store(false, Ordering::SeqCst);
+        a.set_tip(1002);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 999,
+                depth: 2,
+                tip: 1002
+            }
+        );
+        for h in 1000..=1002 {
+            assert_eq!(index_of(&store, h), Some(hash_at(h, 0)), "{h}");
+        }
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+    }
+
+    /// A reorg whose blocks went above the stored tip and whose tip write failed, then the
+    /// source back on the chain it left, at a height above (`back = 1001`) or at the stored
+    /// tip (`back = 1000`, a claim of the stored tip itself): the reorg back also invalidates
+    /// the entries the unfinished one wrote above, and the answers cached there.
+    #[tokio::test]
+    async fn a_reorg_back_over_an_unfinished_one_invalidates_what_it_wrote_above() {
+        for back in [1001u64, 1000] {
+            let a = Arc::new(FakeChain::new(1001));
+            let b = Arc::new(FakeChain::new(1003));
+            b.reorg_from(1000, 1);
+            let source = TwoInstances::new(a.clone(), b.clone());
+            let network = format!("testnet-short-reorg-back-{back}");
+            let (store, f) = indexed_two(&network, &source, 997, 1000, false).await;
+            source.latest_b.store(true, Ordering::SeqCst);
+            source.rest_b.store(true, Ordering::SeqCst);
+            *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+            assert!(matches!(f.tick().await, Outcome::Error(_)), "{back}");
+            for h in 1000..=1003 {
+                assert_eq!(index_of(&store, h), Some(hash_at(h, 1)), "{back} {h}");
+            }
+            seed_answers(&store, 1002);
+            seed_answers(&store, 1003);
+            source.latest_b.store(false, Ordering::SeqCst);
+            source.rest_b.store(false, Ordering::SeqCst);
+            a.set_tip(back);
+            assert_eq!(
+                f.tick().await,
+                Outcome::Reorg {
+                    fork: 999,
+                    depth: 1,
+                    tip: back
+                },
+                "{back}"
+            );
+            for h in 1000..=back {
+                assert_eq!(index_of(&store, h), Some(hash_at(h, 0)), "{back} {h}");
+            }
+            for h in back + 1..=1003 {
+                assert_eq!(index_of(&store, h), None, "{back} {h}");
+            }
+            assert_eq!(answers_at(&store, 1002), 0, "{back}");
+            assert_eq!(answers_at(&store, 1003), 0, "{back}");
+            assert_eq!(crate::health::deep_reorg_count(&network), 0, "{back}");
+            if back == 1000 {
+                assert_eq!(f.tick().await, Outcome::Idle);
+            }
+        }
+    }
+
+    /// A reorg back to the stored tip over an unfinished one, whose own block write (or tip
+    /// write) fails: the next claim of the stored tip is not idle, it finishes the reorg back.
+    #[tokio::test]
+    async fn a_failed_reorg_back_to_the_stored_tip_is_finished_on_the_next_claim() {
+        for block_write in [true, false] {
+            let a = Arc::new(FakeChain::new(1001));
+            let b = Arc::new(FakeChain::new(1003));
+            b.reorg_from(1000, 1);
+            let source = TwoInstances::new(a.clone(), b.clone());
+            let network = format!("testnet-short-reorg-back-fail-{block_write}");
+            let (store, f) = indexed_two(&network, &source, 997, 1000, false).await;
+            source.latest_b.store(true, Ordering::SeqCst);
+            source.rest_b.store(true, Ordering::SeqCst);
+            *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+            assert!(matches!(f.tick().await, Outcome::Error(_)), "{block_write}");
+            source.latest_b.store(false, Ordering::SeqCst);
+            source.rest_b.store(false, Ordering::SeqCst);
+            a.set_tip(1000);
+            *store.fail_fenced_write_once.lock().unwrap() = Some(if block_write {
+                index_key(&store.chain_prefix(), 1000)
+            } else {
+                tip_key(&store.chain_prefix())
+            });
+            assert!(matches!(f.tick().await, Outcome::Error(_)), "{block_write}");
+            if block_write {
+                for h in 1000..=1003 {
+                    assert_eq!(index_of(&store, h), None, "{h}");
+                }
+            } else {
+                assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 0)));
+            }
+            let (fork, depth) = if block_write { (999, 1) } else { (1000, 0) };
+            assert_eq!(
+                f.tick().await,
+                Outcome::Reorg {
+                    fork,
+                    depth,
+                    tip: 1000
+                },
+                "{block_write}"
+            );
+            assert_eq!(
+                index_of(&store, 1000),
+                Some(hash_at(1000, 0)),
+                "{block_write}"
+            );
+            for h in 1001..=1003 {
+                assert_eq!(index_of(&store, h), None, "{block_write} {h}");
+            }
+            assert_eq!(
+                crate::health::deep_reorg_count(&network),
+                0,
+                "{block_write}"
+            );
+            assert_eq!(f.tick().await, Outcome::Idle, "{block_write}");
+            a.set_tip(1001);
+            assert_eq!(
+                f.tick().await,
+                Outcome::Advanced {
+                    from: 1001,
+                    to: 1001
+                },
+                "{block_write}"
+            );
+        }
+    }
+
+    /// A reorg whose invalidation applies without an answer: the hole it leaves is met by the
+    /// next tick as the same reorg (fork 999), which rewrites the index; not a chain switch.
+    /// Found by a new block or by a same-height claim, with and without FINAL_REPAIR.
+    #[tokio::test]
+    async fn an_unanswered_invalidation_is_retried_as_the_same_reorg() {
+        for repair in [false, true] {
+            for same_height in [false, true] {
+                let chain = Arc::new(FakeChain::new(1000));
+                let source = TwoInstances::new(chain.clone(), chain.clone());
+                let network = format!("testnet-short-reorg-del-{repair}-{same_height}");
+                let (store, f) = indexed_two(&network, &source, 997, 1000, repair).await;
+                seed_answers(&store, 1000);
+                chain.reorg_from(1000, 1);
+                if !same_height {
+                    chain.set_tip(1001);
+                }
+                *store.fenced_del_unanswered_once.lock().unwrap() =
+                    Some(index_key(&store.chain_prefix(), 1000));
+                assert!(matches!(f.tick().await, Outcome::Error(_)), "{network}");
+                assert_eq!(index_of(&store, 1000), None, "{network}");
+                assert_eq!(f.tip().map(|t| t.height), Some(1000), "{network}");
+                let tip = if same_height { 1000 } else { 1001 };
+                assert_eq!(
+                    f.tick().await,
+                    Outcome::Reorg {
+                        fork: 999,
+                        depth: 1,
+                        tip
+                    },
+                    "{network}"
+                );
+                assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)), "{network}");
+                assert_eq!(answers_at(&store, 1000), 0, "{network}");
+                assert_eq!(crate::health::deep_reorg_count(&network), 0, "{network}");
+                assert!(
+                    store
+                        .locks
+                        .lock()
+                        .unwrap()
+                        .get(&crate::final_repair::switch_key(&store.chain_prefix()))
+                        .is_none(),
+                    "{network}"
+                );
+            }
+        }
+    }
+
+    /// [`a_reorg_back_over_an_unfinished_one_invalidates_what_it_wrote_above`] with the reorg
+    /// back's invalidation failing (nothing deleted): the next tick still invalidates up to
+    /// what the first attempt wrote above.
+    #[tokio::test]
+    async fn a_failed_invalidation_of_a_reorg_back_keeps_the_earlier_target() {
+        for back in [1001u64, 1000] {
+            let a = Arc::new(FakeChain::new(1001));
+            let b = Arc::new(FakeChain::new(1003));
+            b.reorg_from(1000, 1);
+            let source = TwoInstances::new(a.clone(), b.clone());
+            let network = format!("testnet-short-reorg-back-del-{back}");
+            let (store, f) = indexed_two(&network, &source, 997, 1000, false).await;
+            source.latest_b.store(true, Ordering::SeqCst);
+            source.rest_b.store(true, Ordering::SeqCst);
+            *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+            assert!(matches!(f.tick().await, Outcome::Error(_)), "{back}");
+            seed_answers(&store, 1002);
+            seed_answers(&store, 1003);
+            source.latest_b.store(false, Ordering::SeqCst);
+            source.rest_b.store(false, Ordering::SeqCst);
+            a.set_tip(back);
+            *store.fail_fenced_del_once.lock().unwrap() =
+                Some(index_key(&store.chain_prefix(), 1000));
+            assert!(matches!(f.tick().await, Outcome::Error(_)), "{back}");
+            for h in 1000..=1003 {
+                assert_eq!(index_of(&store, h), Some(hash_at(h, 1)), "{back} {h}");
+            }
+            assert_eq!(
+                f.tick().await,
+                Outcome::Reorg {
+                    fork: 999,
+                    depth: 1,
+                    tip: back
+                },
+                "{back}"
+            );
+            for h in 1000..=back {
+                assert_eq!(index_of(&store, h), Some(hash_at(h, 0)), "{back} {h}");
+            }
+            for h in back + 1..=1003 {
+                assert_eq!(index_of(&store, h), None, "{back} {h}");
+            }
+            assert_eq!(answers_at(&store, 1002), 0, "{back}");
+            assert_eq!(answers_at(&store, 1003), 0, "{back}");
+            assert_eq!(crate::health::deep_reorg_count(&network), 0, "{back}");
+        }
+    }
+
+    /// A reorg whose invalidation spans two delete chunks, the second failing after the first
+    /// applied, then the source back on the old chain (a claim of the stored tip, or a block
+    /// above it): the tick that matches at the stored tip still retries from the first
+    /// attempt's fork, so no hole stays below.
+    #[tokio::test]
+    async fn a_partly_applied_invalidation_is_retried_from_its_fork() {
+        for above in [false, true] {
+            let a = Arc::new(FakeChain::new(1000));
+            let b = Arc::new(FakeChain::new(1000));
+            b.reorg_from(941, 1);
+            let source = TwoInstances::new(a.clone(), b.clone());
+            let network = format!("testnet-short-reorg-partial-{above}");
+            let (store, f) = indexed_two(&network, &source, 940, 1000, false).await;
+            source.latest_b.store(true, Ordering::SeqCst);
+            source.rest_b.store(true, Ordering::SeqCst);
+            let dels = store.fenced_dels.load(Ordering::SeqCst);
+            *store.fail_fenced_del_once.lock().unwrap() =
+                Some(index_key(&store.chain_prefix(), 1000));
+            assert!(matches!(f.tick().await, Outcome::Error(_)), "{above}");
+            assert!(
+                store.fenced_dels.load(Ordering::SeqCst) >= dels + 2,
+                "{above}"
+            );
+            assert_eq!(index_of(&store, 941), None, "{above}");
+            assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 0)), "{above}");
+            source.latest_b.store(false, Ordering::SeqCst);
+            source.rest_b.store(false, Ordering::SeqCst);
+            let tip = if above { 1001 } else { 1000 };
+            a.set_tip(tip);
+            assert_eq!(
+                f.tick().await,
+                Outcome::Reorg {
+                    fork: 940,
+                    depth: 60,
+                    tip
+                },
+                "{above}"
+            );
+            for h in 941..=tip {
+                assert_eq!(index_of(&store, h), Some(hash_at(h, 0)), "{above} {h}");
+            }
+            assert_eq!(crate::health::deep_reorg_count(&network), 0, "{above}");
+            if !above {
+                assert_eq!(f.tick().await, Outcome::Idle);
+            }
+        }
+    }
+
+    /// A retry (after a block write that failed) whose own invalidation fails: its record says
+    /// the invalidation has not finished again, and the next tick finishes the same reorg.
+    #[tokio::test]
+    async fn a_retry_whose_invalidation_fails_is_marked_unfinished() {
+        let chain = Arc::new(FakeChain::new(1000));
+        let source = TwoInstances::new(chain.clone(), chain.clone());
+        let network = "testnet-short-reorg-retry-del";
+        let (store, f) = indexed_two(network, &source, 997, 1000, false).await;
+        chain.reorg_from(1000, 1);
+        chain.set_tip(1001);
+        *store.fail_fenced_write_once.lock().unwrap() =
+            Some(index_key(&store.chain_prefix(), 1000));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(index_of(&store, 1000), None);
+        assert_eq!(
+            f.reorg_in_flight
+                .lock()
+                .as_ref()
+                .map(|r| (r.invalidated, r.fork)),
+            Some((true, 999))
+        );
+        *store.fail_fenced_del_once.lock().unwrap() = Some(index_key(&store.chain_prefix(), 1000));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(
+            f.reorg_in_flight
+                .lock()
+                .as_ref()
+                .map(|r| (r.invalidated, r.fork)),
+            Some((false, 999))
+        );
+        assert_eq!(index_of(&store, 1000), None);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 999,
+                depth: 1,
+                tip: 1001
+            }
+        );
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)));
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+        assert!(f.reorg_in_flight.lock().is_none());
+    }
+
+    /// A chain switch whose tip write failed; the pass that matches its own written block
+    /// keeps the record (its fork of unknown depth, counted) and its invalidation fails: the
+    /// next tick finishes the same switch without counting it again.
+    #[tokio::test]
+    async fn a_kept_switch_record_whose_invalidation_failed_is_not_counted_twice() {
+        let chain = Arc::new(FakeChain::new(1000));
+        let source = TwoInstances::new(chain.clone(), chain.clone());
+        let network = "testnet-short-reorg-kept-switch";
+        let (store, f) = indexed_two(network, &source, 1000, 1000, false).await;
+        chain.reorg_from(1000, 1);
+        chain.set_tip(1001);
+        *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(crate::health::deep_reorg_count(network), 1);
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)));
+        *store.fail_fenced_del_once.lock().unwrap() = Some(index_key(&store.chain_prefix(), 1001));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(
+            f.reorg_in_flight.lock().as_ref().map(|r| (
+                r.invalidated,
+                r.fork,
+                r.unknown,
+                r.counted
+            )),
+            Some((false, 999, true, true))
+        );
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)));
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 999,
+                depth: 1,
+                tip: 1001
+            }
+        );
+        assert_eq!(crate::health::deep_reorg_count(network), 1);
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)));
+        assert!(f.reorg_in_flight.lock().is_none());
+    }
+
+    /// A chain switch to a tip more than the finality depth below the stored one whose tip
+    /// write failed: the next claim of that tip matches its own written block and finishes
+    /// the switch without counting it again and without a second `before_invalidation` call
+    /// (with FINAL_REPAIR its switch record keeps the higher tip of the switch, the old one,
+    /// and its suspect record the first attempt's fork).
+    #[tokio::test]
+    async fn a_deep_lower_tip_switch_whose_tip_write_failed_is_counted_once() {
+        let t = 1000 - PERMANENT_DEPTH - 1;
+        for repair in [false, true] {
+            let network = format!("testnet-short-reorg-deep-lower-{repair}");
+            let store = Arc::new(MemStore::default());
+            let chain = Arc::new(FakeChain::new(t - 1));
+            let f = ChainFollower::new(
+                store.clone(),
+                Arc::new(FakeChainSource(chain.clone())),
+                None,
+                Arc::new(PoolKeys::default()),
+                network.clone(),
+            )
+            .with_final_repair(repair);
+            assert_eq!(f.tick().await, Outcome::Cold { tip: t - 1 }, "{repair}");
+            chain.set_tip(1000);
+            for _ in 0..4 {
+                let _ = f.tick().await;
+                if f.tip().map(|x| x.height) == Some(1000) {
+                    break;
+                }
+            }
+            assert_eq!(f.tip().map(|x| x.height), Some(1000), "{repair}");
+            assert_eq!(index_of(&store, t - 1), Some(hash_at(t - 1, 0)), "{repair}");
+            chain.reorg_from(t, 1);
+            chain.set_tip(t);
+            *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+            assert!(matches!(f.tick().await, Outcome::Error(_)), "{repair}");
+            assert_eq!(crate::health::deep_reorg_count(&network), 1, "{repair}");
+            assert_eq!(index_of(&store, t), Some(hash_at(t, 1)), "{repair}");
+            assert_eq!(index_of(&store, 1000), None, "{repair}");
+            assert_eq!(f.tip().map(|x| x.height), Some(1000), "{repair}");
+            let calls = crate::final_repair::before_invalidation_count(&network);
+            let suspect = store
+                .lock_holder(crate::final_repair::suspect_key(&store.chain_prefix()))
+                .await
+                .flatten();
+            assert_eq!(
+                f.tick().await,
+                Outcome::Reorg {
+                    fork: t,
+                    depth: 1000 - t,
+                    tip: t
+                },
+                "{repair}"
+            );
+            assert_eq!(crate::health::deep_reorg_count(&network), 1, "{repair}");
+            assert_eq!(
+                crate::final_repair::before_invalidation_count(&network),
+                calls,
+                "{repair}"
+            );
+            assert_eq!(f.tip().map(|x| x.height), Some(t), "{repair}");
+            assert!(f.reorg_in_flight.lock().is_none(), "{repair}");
+            if repair {
+                assert!(
+                    suspect
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with(&format!("reorg:{}:", t - 1))),
+                    "{suspect:?}"
+                );
+                assert_eq!(
+                    store
+                        .lock_holder(crate::final_repair::suspect_key(&store.chain_prefix()))
+                        .await
+                        .flatten(),
+                    suspect
+                );
+            }
+            if repair {
+                assert_eq!(
+                    store
+                        .lock_holder(crate::final_repair::switch_key(&store.chain_prefix()))
+                        .await
+                        .flatten()
+                        .as_deref(),
+                    Some("1000")
+                );
+            }
+        }
+    }
+
+    /// [`a_partly_applied_invalidation_is_retried_from_its_fork`] where the fetch of the
+    /// recorded fork block is answered by an instance on another chain: the tick stops with
+    /// the record kept, and the next one (all answers of one chain) retries from the fork.
+    #[tokio::test]
+    async fn a_retry_above_holes_whose_fork_block_differs_stops() {
+        let a = Arc::new(FakeChain::new(1000));
+        let b = Arc::new(FakeChain::new(1000));
+        b.reorg_from(941, 1);
+        let source = TwoInstances::new(a.clone(), b.clone());
+        let network = "testnet-short-reorg-partial-fork";
+        let (store, f) = indexed_two(network, &source, 940, 1000, false).await;
+        source.latest_b.store(true, Ordering::SeqCst);
+        source.rest_b.store(true, Ordering::SeqCst);
+        *store.fail_fenced_del_once.lock().unwrap() = Some(index_key(&store.chain_prefix(), 1000));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(index_of(&store, 941), None);
+        source.latest_b.store(false, Ordering::SeqCst);
+        source.rest_b.store(false, Ordering::SeqCst);
+        b.reorg_from(940, 2);
+        // The walk-back from a, the fetch of the recorded fork block from b.
+        source.then(&[false, true]);
+        assert!(error_of(f.tick().await).contains("recorded fork"));
+        assert_eq!(index_of(&store, 941), None);
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 0)));
+        assert!(f.reorg_in_flight.lock().is_some());
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 940,
+                depth: 60,
+                tip: 1000
+            }
+        );
+        for h in 941..=1000 {
+            assert_eq!(index_of(&store, h), Some(hash_at(h, 0)), "{h}");
+        }
+        assert_eq!(f.tick().await, Outcome::Idle);
+    }
+
+    /// A retry that keeps an earlier attempt's fork and whose own invalidation applies only in
+    /// part: a later match above that fork is still its retry (the record says the
+    /// invalidation has not finished, though the reorg was counted).
+    #[tokio::test]
+    async fn a_partly_applied_invalidation_of_a_retry_is_retried_from_the_recorded_fork() {
+        let a = Arc::new(FakeChain::new(1000));
+        let b = Arc::new(FakeChain::new(1001));
+        b.reorg_from(941, 1);
+        // c has b's 941 and its own blocks from 942.
+        let c = Arc::new(FakeChain::new(999));
+        c.reorg_from(941, 1);
+        c.reorg_from(942, 3);
+        // The source answers from `chains[pick]`.
+        struct Pick(Vec<Arc<FakeChain>>, AtomicU64);
+        impl ChainSource for Pick {
+            fn latest(&self) -> BoxFuture<'static, Result<Tip>> {
+                FakeChainSource(self.0[self.1.load(Ordering::SeqCst) as usize].clone()).latest()
+            }
+            fn blocks(
+                &self,
+                start: u64,
+                end: u64,
+            ) -> BoxFuture<'static, Result<Vec<FetchedBlock>>> {
+                FakeChainSource(self.0[self.1.load(Ordering::SeqCst) as usize].clone())
+                    .blocks(start, end)
+            }
+        }
+        let source = Arc::new(Pick(
+            vec![a.clone(), b.clone(), c.clone()],
+            AtomicU64::new(0),
+        ));
+        let store = Arc::new(MemStore::default());
+        let f = ChainFollower::new(
+            store.clone(),
+            source.clone(),
+            None,
+            Arc::new(PoolKeys::default()),
+            "testnet-short-reorg-partial-retry".to_string(),
+        );
+        let network = "testnet-short-reorg-partial-retry";
+        a.set_tip(940);
+        assert_eq!(f.tick().await, Outcome::Cold { tip: 940 });
+        a.set_tip(1000);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Advanced {
+                from: 941,
+                to: 1000
+            }
+        );
+        source.1.store(1, Ordering::SeqCst);
+        *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)));
+        // All answers from c, its invalidation failing in its second chunk.
+        source.1.store(2, Ordering::SeqCst);
+        let dels = store.fenced_dels.load(Ordering::SeqCst);
+        *store.fail_fenced_del_once.lock().unwrap() = Some(index_key(&store.chain_prefix(), 1000));
+        assert!(matches!(f.tick().await, Outcome::Error(_)));
+        assert!(store.fenced_dels.load(Ordering::SeqCst) >= dels + 2);
+        assert_eq!(index_of(&store, 942), None);
+        assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)));
+        // All answers from b.
+        source.1.store(1, Ordering::SeqCst);
+        assert_eq!(
+            f.tick().await,
+            Outcome::Reorg {
+                fork: 940,
+                depth: 60,
+                tip: 1001
+            }
+        );
+        for h in 941..=1001 {
+            assert_eq!(index_of(&store, h), Some(hash_at(h, 1)), "{h}");
+        }
+        assert_eq!(crate::health::deep_reorg_count(network), 0);
+    }
+
+    /// A chain switch (its walk-back stops at a missing index entry) whose invalidation
+    /// applied without an answer: the retry counts it, once (also when that retry's block
+    /// write fails and a second one follows), and with FINAL_REPAIR its switch record names
+    /// the new tip.
+    #[tokio::test]
+    async fn an_unanswered_invalidation_of_a_chain_switch_is_counted_on_its_retry() {
+        for (repair, retry_fails) in [(false, false), (true, false), (false, true), (true, true)] {
+            let chain = Arc::new(FakeChain::new(1000));
+            let source = TwoInstances::new(chain.clone(), chain.clone());
+            let network = format!("testnet-short-reorg-del-switch-{repair}-{retry_fails}");
+            let (store, f) = indexed_two(&network, &source, 1000, 1000, repair).await;
+            chain.reorg_from(1000, 1);
+            chain.set_tip(1001);
+            *store.fenced_del_unanswered_once.lock().unwrap() =
+                Some(index_key(&store.chain_prefix(), 1000));
+            assert!(matches!(f.tick().await, Outcome::Error(_)), "{repair}");
+            assert_eq!(crate::health::deep_reorg_count(&network), 0, "{repair}");
+            assert_eq!(index_of(&store, 1000), None, "{repair}");
+            if retry_fails {
+                // The retry counts the switch, then its block write fails: the next retry does
+                // not count it again.
+                *store.fail_fenced_write_once.lock().unwrap() =
+                    Some(index_key(&store.chain_prefix(), 1000));
+                assert!(matches!(f.tick().await, Outcome::Error(_)), "{repair}");
+                assert_eq!(crate::health::deep_reorg_count(&network), 1, "{repair}");
+                assert_eq!(index_of(&store, 1000), None, "{repair}");
+            }
+            assert_eq!(
+                f.tick().await,
+                Outcome::Reorg {
+                    fork: 999,
+                    depth: 1,
+                    tip: 1001
+                },
+                "{repair}"
+            );
+            assert_eq!(crate::health::deep_reorg_count(&network), 1, "{repair}");
+            assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)), "{repair}");
+            assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)), "{repair}");
+            if repair {
+                assert_eq!(
+                    store
+                        .lock_holder(crate::final_repair::switch_key(&store.chain_prefix()))
+                        .await
+                        .flatten()
+                        .as_deref(),
+                    Some("1001")
+                );
+            }
+        }
+    }
+
+    /// A source whose blocks name no parent: after a reorg whose tip write failed, the next
+    /// block (on the new chain) is not taken as naming the stored tip; the walk-back finds the
+    /// new block at the stored tip's height and the tick finishes the reorg on it (fork at the
+    /// stored tip's height, depth 0; the tip moves to the new block). With this process's
+    /// record, and without (by the index entry).
+    #[tokio::test]
+    async fn an_advance_whose_block_names_no_parent_after_a_failed_tip_write() {
+        struct NoParent(Arc<FakeChain>);
+        impl ChainSource for NoParent {
+            fn latest(&self) -> BoxFuture<'static, Result<Tip>> {
+                FakeChainSource(self.0.clone()).latest()
+            }
+            fn blocks(
+                &self,
+                start: u64,
+                end: u64,
+            ) -> BoxFuture<'static, Result<Vec<FetchedBlock>>> {
+                let answer = FakeChainSource(self.0.clone()).blocks(start, end);
+                Box::pin(async move {
+                    let mut blocks = answer.await?;
+                    for b in &mut blocks {
+                        b.prev_hash.clear();
+                    }
+                    Ok(blocks)
+                })
+            }
+        }
+        for forget in [false, true] {
+            let network = format!("testnet-short-reorg-no-parent-{forget}");
+            let store = Arc::new(MemStore::default());
+            let chain = Arc::new(FakeChain::new(997));
+            let f = ChainFollower::new(
+                store.clone(),
+                Arc::new(NoParent(chain.clone())),
+                None,
+                Arc::new(PoolKeys::default()),
+                network.clone(),
+            );
+            assert_eq!(f.tick().await, Outcome::Cold { tip: 997 });
+            chain.set_tip(1000);
+            assert_eq!(
+                f.tick().await,
+                Outcome::Advanced {
+                    from: 998,
+                    to: 1000
+                }
+            );
+            chain.reorg_from(1000, 1);
+            *store.fail_fenced_write_once.lock().unwrap() = Some(tip_key(&store.chain_prefix()));
+            assert!(matches!(f.tick().await, Outcome::Error(_)), "{forget}");
+            assert_eq!(index_of(&store, 1000), Some(hash_at(1000, 1)), "{forget}");
+            if forget {
+                *f.reorg_in_flight.lock() = None;
+            }
+            chain.set_tip(1001);
+            assert_eq!(
+                f.tick().await,
+                Outcome::Reorg {
+                    fork: 1000,
+                    depth: 0,
+                    tip: 1001
+                },
+                "{forget}"
+            );
+            assert_eq!(index_of(&store, 1001), Some(hash_at(1001, 1)), "{forget}");
+            assert_eq!(f.tip().map(|t| t.height), Some(1001), "{forget}");
+            assert_eq!(
+                crate::health::chain_reorg_unlinked_count(&network),
+                0,
+                "{forget}"
+            );
+        }
+    }
+
+    /// A source whose `n`-th block fetch (from 0) makes the store's checked reads fail.
+    struct FailReadOn {
+        chain: Arc<FakeChain>,
+        store: Arc<MemStore>,
+        fetches: AtomicU64,
+        on: AtomicU64,
+    }
+
+    impl ChainSource for FailReadOn {
+        fn latest(&self) -> BoxFuture<'static, Result<Tip>> {
+            FakeChainSource(self.chain.clone()).latest()
+        }
+        fn blocks(&self, start: u64, end: u64) -> BoxFuture<'static, Result<Vec<FetchedBlock>>> {
+            if self.fetches.fetch_add(1, Ordering::SeqCst) == self.on.load(Ordering::SeqCst) {
+                self.store.fail_checked_reads.store(true, Ordering::SeqCst);
+            }
+            FakeChainSource(self.chain.clone()).blocks(start, end)
+        }
+    }
+
+    /// Without FINAL_REPAIR, a failed index read in the walk-back of a 1-block reorg (found
+    /// by a new block, or by a claim at the indexed height) stops the tick with the index,
+    /// the answers and the tip as they were; the next tick rewrites the index.
+    #[tokio::test]
+    async fn a_failed_index_read_in_the_walk_back_changes_nothing() {
+        for (same_height, walk_back_fetch) in [(false, 1u64), (true, 0)] {
+            let store = Arc::new(MemStore::default());
+            let chain = Arc::new(FakeChain::new(997));
+            let source = Arc::new(FailReadOn {
+                chain: chain.clone(),
+                store: store.clone(),
+                fetches: AtomicU64::new(0),
+                on: AtomicU64::new(u64::MAX),
+            });
+            let f = ChainFollower::new(
+                store.clone(),
+                source.clone(),
+                None,
+                Arc::new(PoolKeys::default()),
+                format!("testnet-short-reorg-read-{same_height}"),
+            );
+            assert_eq!(f.tick().await, Outcome::Cold { tip: 997 });
+            chain.set_tip(1000);
+            assert_eq!(
+                f.tick().await,
+                Outcome::Advanced {
+                    from: 998,
+                    to: 1000
+                }
+            );
+            seed_answers(&store, 1000);
+            chain.reorg_from(1000, 1);
+            if !same_height {
+                chain.set_tip(1001);
+            }
+            source.fetches.store(0, Ordering::SeqCst);
+            source.on.store(walk_back_fetch, Ordering::SeqCst);
+            assert!(
+                error_of(f.tick().await).contains("index read failed"),
+                "{same_height}"
+            );
+            store.fail_checked_reads.store(false, Ordering::SeqCst);
+            source.on.store(u64::MAX, Ordering::SeqCst);
+            assert_eq!(
+                index_of(&store, 1000),
+                Some(hash_at(1000, 0)),
+                "{same_height}"
+            );
+            assert_eq!(answers_at(&store, 1000), 3, "{same_height}");
+            assert_eq!(f.tip().map(|t| t.height), Some(1000), "{same_height}");
+            assert_eq!(
+                f.tick().await,
+                Outcome::Reorg {
+                    fork: 999,
+                    depth: 1,
+                    tip: if same_height { 1000 } else { 1001 }
+                },
+                "{same_height}"
+            );
+            assert_eq!(
+                index_of(&store, 1000),
+                Some(hash_at(1000, 1)),
+                "{same_height}"
+            );
+            assert_eq!(answers_at(&store, 1000), 0, "{same_height}");
+        }
+    }
+
+    /// A failed read of the index entry at the stored tip on an ordinary advance stops the
+    /// tick; the next one advances.
+    #[tokio::test]
+    async fn a_failed_index_read_on_an_advance_changes_nothing() {
+        let store = Arc::new(MemStore::default());
+        let chain = Arc::new(FakeChain::new(997));
+        let source = Arc::new(FailReadOn {
+            chain: chain.clone(),
+            store: store.clone(),
+            fetches: AtomicU64::new(0),
+            on: AtomicU64::new(u64::MAX),
+        });
+        let f = ChainFollower::new(
+            store.clone(),
+            source.clone(),
+            None,
+            Arc::new(PoolKeys::default()),
+            "testnet-short-reorg-advance-read".to_string(),
+        );
+        assert_eq!(f.tick().await, Outcome::Cold { tip: 997 });
+        chain.set_tip(1000);
+        source.fetches.store(0, Ordering::SeqCst);
+        source.on.store(0, Ordering::SeqCst);
+        assert!(error_of(f.tick().await).contains("advance: index read failed"));
+        store.fail_checked_reads.store(false, Ordering::SeqCst);
+        source.on.store(u64::MAX, Ordering::SeqCst);
+        assert_eq!(index_of(&store, 998), None);
+        assert_eq!(f.tip().map(|t| t.height), Some(997));
+        assert_eq!(
+            f.tick().await,
+            Outcome::Advanced {
+                from: 998,
+                to: 1000
+            }
+        );
     }
 
     #[tokio::test]

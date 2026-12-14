@@ -575,7 +575,7 @@ lazy_static::lazy_static! {
     .unwrap();
 
     static ref OHTTP_CHAIN_DEEP_REORGS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_chain_deep_reorgs_total", "Reorgs of the index deeper than the finality depth, or of unknown depth: no fork point found within the walk-back, or the walk-back stopped at a missing index entry, except the retry of a reorg whose refetch failed (a chain switch: stored final entries may belong to the old chain)"),
+        Opts::new("ohttp_chain_deep_reorgs_total", "Reorgs of the index deeper than the finality depth, or of unknown depth: no fork point found within the walk-back, or the walk-back stopped at a missing index entry, except the retry of a reorg whose invalidation or block write failed, or of a reorg to a lower tip whose tip write failed (a chain switch: stored final entries may belong to the old chain)"),
         &["network"]
     )
     .unwrap();
@@ -588,6 +588,12 @@ lazy_static::lazy_static! {
 
     static ref OHTTP_LOCAL_CACHE_FLUSHES_TOTAL: IntCounterVec = IntCounterVec::new(
         Opts::new("ohttp_local_cache_flushes_total", "In-memory LRU cleared after a repair batch started to change stored entries (or, after a failed read, on the first successful read of the repair generation), or when the first clean walk after entries were kept on a store that takes no writes publishes a generation ({chain}final_kept) (a marker naming every pool, after more than seven filters were kept, is not released: every covering clean walk clears the LRUs until it expires, a day after the last kept batch)"),
+        &["network"]
+    )
+    .unwrap();
+
+    static ref OHTTP_CHAIN_REORG_UNLINKED_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_chain_reorg_unlinked_total", "Reorgs of the chain follower stopped before anything was invalidated: the walk-back did not answer the tip claim's block at its height, or the refetched blocks did not link to the indexed fork block (at a missing index entry: the parent the new block named) or had not the block this tick's answer named (answers of two chains, e.g. instances a block apart behind one address); retried on the next tick"),
         &["network"]
     )
     .unwrap();
@@ -1010,6 +1016,7 @@ pub fn init_metrics() {
         &*OHTTP_CHAIN_DEEP_REORGS_TOTAL,
         &*OHTTP_BLOCK_CACHE_FINAL_SUSPECTS_TOTAL,
         &*OHTTP_LOCAL_CACHE_FLUSHES_TOTAL,
+        &*OHTTP_CHAIN_REORG_UNLINKED_TOTAL,
         &*OHTTP_BLOCK_CACHE_UNVALIDATED_TOTAL,
         &*OHTTP_LOCAL_CACHE_TOTAL,
         &*OHTTP_BLOCK_PERMANENT_TOTAL,
@@ -2621,6 +2628,20 @@ pub fn record_chain_leader(network: &str, leader: bool) {
     OHTTP_CHAIN_LEADER
         .with_label_values(&[network])
         .set(if leader { 1 } else { 0 });
+}
+
+pub fn record_chain_reorg_unlinked(network: &str) {
+    OHTTP_CHAIN_REORG_UNLINKED_TOTAL
+        .with_label_values(&[network])
+        .inc();
+}
+
+/// The value of `ohttp_chain_reorg_unlinked_total` (tests).
+#[cfg(test)]
+pub fn chain_reorg_unlinked_count(network: &str) -> u64 {
+    OHTTP_CHAIN_REORG_UNLINKED_TOTAL
+        .with_label_values(&[network])
+        .get()
 }
 
 pub fn record_chain_reorg(network: &str, depth: u64) {
