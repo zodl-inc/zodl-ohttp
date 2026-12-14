@@ -34,6 +34,9 @@ pub const DEFAULT_LOCAL_CACHE_MAX_ENTRY_BYTES: usize = 64 * 1024;
 
 pub struct LocalCache {
     cache: Cache<String, Bytes>,
+    /// Moves on every [`LocalCache::clear`]: a value read from a store before a clear is not
+    /// admitted after it ([`LocalCache::insert_at`]).
+    generation: std::sync::atomic::AtomicU64,
     max_entry_bytes: usize,
     network: String,
 }
@@ -51,6 +54,7 @@ impl LocalCache {
             .build();
         Self {
             cache,
+            generation: std::sync::atomic::AtomicU64::new(0),
             max_entry_bytes,
             network,
         }
@@ -79,6 +83,30 @@ impl LocalCache {
         self.cache.invalidate(key);
     }
 
+    /// Drop every entry (after a repair of stored final entries, see `final_repair`).
+    pub fn clear(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.cache.invalidate_all();
+    }
+
+    /// The current generation (see [`LocalCache::insert_at`]).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// [`LocalCache::insert`] of a value read from a store while the generation was
+    /// `generation`: not admitted (or dropped again) once a clear came in between.
+    pub fn insert_at(&self, generation: u64, key: String, value: Bytes) {
+        if self.generation() != generation {
+            return;
+        }
+        self.insert(key.clone(), value);
+        if self.generation() != generation {
+            self.cache.invalidate(&key);
+        }
+    }
+
     /// Entries held (after pending maintenance).
     pub fn entry_count(&self) -> u64 {
         self.cache.run_pending_tasks();
@@ -94,6 +122,20 @@ impl LocalCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_read_before_a_clear_is_not_admitted_after_it() {
+        let c = LocalCache::new(10_000, "testnet".to_string());
+        let g = c.generation();
+        c.insert_at(g, "a".to_string(), Bytes::from_static(b"1"));
+        assert!(c.get("a").is_some());
+        c.clear();
+        assert!(c.get("a").is_none());
+        c.insert_at(g, "b".to_string(), Bytes::from_static(b"2"));
+        assert!(c.get("b").is_none(), "read before the clear");
+        c.insert_at(c.generation(), "b".to_string(), Bytes::from_static(b"2"));
+        assert!(c.get("b").is_some());
+    }
 
     #[test]
     fn bounded_by_bytes_and_invalidates() {

@@ -228,6 +228,10 @@ pub const SETTINGS: &[Setting] = &[
     tuning("PERMANENT_MIN_HEIGHT", Int),
     tuning("PERMANENT_OP_TIMEOUT_MS", Int),
     tuning("CHAIN_TIP_STALE_SECS", Int),
+    tuning("FINAL_REPAIR", Bool(Flag::Strict)),
+    tuning("FINAL_REPAIR_MIN_BACKENDS", Int),
+    tuning("FINAL_REPAIR_AUDIT_HOURS", Int),
+    tuning("FINAL_REPAIR_CONFIRM_PERMITS", Int),
     tuning("PREFETCH_TIP", Bool(Flag::Strict)),
     tuning("PREFETCH_BLOCK_TXS_MAX", Int),
     tuning("PREFETCH_TREE_STATE", Bool(Flag::Strict)),
@@ -343,6 +347,66 @@ pub fn chain_tip_stale_after() -> Result<std::time::Duration> {
         },
         _ => crate::chain::DEFAULT_TIP_STALE_AFTER,
     })
+}
+
+/// `FINAL_REPAIR` (default on, `0` turns it off): the chain follower's leader repairs stored
+/// final entries of another chain, and request paths never delete or overwrite a final entry
+/// (`final_repair`).
+pub fn final_repair() -> Result<bool> {
+    crate::prefetch::parse_flag(
+        "FINAL_REPAIR",
+        crate::config_source::var("FINAL_REPAIR").ok().as_deref(),
+        true,
+    )
+}
+
+/// `FINAL_REPAIR_MIN_BACKENDS` (default 2): the repair changes no stored entry while the
+/// request path's lightwalletd pool has fewer distinct instances (`final_repair`).
+pub fn final_repair_min_backends() -> Result<usize> {
+    Ok(
+        match crate::config_source::var("FINAL_REPAIR_MIN_BACKENDS") {
+            Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    anyhow::bail!("FINAL_REPAIR_MIN_BACKENDS must be a positive integer, got '{v}'")
+                }
+            },
+            _ => crate::final_repair::DEFAULT_MIN_BACKENDS,
+        },
+    )
+}
+
+/// `FINAL_REPAIR_CONFIRM_PERMITS` (default 4, 1 to 64): the repair's own lightwalletd permits
+/// for its calls to one instance, also how many instances one confirmation chunk asks.
+pub fn final_repair_confirm_permits() -> Result<usize> {
+    Ok(
+        match crate::config_source::var("FINAL_REPAIR_CONFIRM_PERMITS") {
+            Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
+                Ok(n) if (1..=64).contains(&n) => n,
+                _ => anyhow::bail!(
+                    "FINAL_REPAIR_CONFIRM_PERMITS must be an integer from 1 to 64, got '{v}'"
+                ),
+            },
+            _ => crate::final_repair::DEFAULT_CONFIRM_PERMITS,
+        },
+    )
+}
+
+/// `FINAL_REPAIR_AUDIT_HOURS` (default 6, `0` off): how often the leader walks the repair depth
+/// with no request pending (`final_repair`).
+pub fn final_repair_audit_every() -> Result<Option<std::time::Duration>> {
+    Ok(
+        match crate::config_source::var("FINAL_REPAIR_AUDIT_HOURS") {
+            Ok(v) if !v.trim().is_empty() => match v.trim().parse::<u64>() {
+                Ok(0) => None,
+                Ok(n) if n <= 24 * 365 => Some(std::time::Duration::from_secs(n * 3600)),
+                _ => anyhow::bail!(
+                    "FINAL_REPAIR_AUDIT_HOURS must be an integer from 0 to 8760, got '{v}'"
+                ),
+            },
+            _ => Some(crate::final_repair::DEFAULT_AUDIT_EVERY),
+        },
+    )
 }
 
 /// The check of `PINNED_TREESTATE_RANGE` the serving process makes once its cache is connected:
@@ -979,6 +1043,22 @@ pub fn parsed_view() -> BTreeMap<String, String> {
     );
     put(&mut out, "max_inflight_requests", max_inflight_requests());
     put(&mut out, "chain_tip_stale_after", chain_tip_stale_after());
+    put(&mut out, "final_repair", final_repair());
+    put(
+        &mut out,
+        "final_repair_min_backends",
+        final_repair_min_backends(),
+    );
+    put(
+        &mut out,
+        "final_repair_audit_every",
+        final_repair_audit_every(),
+    );
+    put(
+        &mut out,
+        "final_repair_confirm_permits",
+        final_repair_confirm_permits(),
+    );
     put(&mut out, "pinned_range", check_pinned_range());
     put(
         &mut out,
@@ -1145,6 +1225,52 @@ pub fn startup_checks(config: &crate::config::Config, omitted: &[&str], keys: bo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_repair_settings_parse_with_their_defaults_and_bounds() {
+        use crate::config_source::with_vars_in_force;
+        use std::time::Duration;
+        let min = |v: &str| {
+            with_vars_in_force(&[("FINAL_REPAIR_MIN_BACKENDS", v)], || {
+                super::final_repair_min_backends().ok()
+            })
+        };
+        let audit = |v: &str| {
+            with_vars_in_force(&[("FINAL_REPAIR_AUDIT_HOURS", v)], || {
+                super::final_repair_audit_every().ok()
+            })
+        };
+        assert_eq!(
+            with_vars_in_force(&[], || super::final_repair_min_backends().ok()),
+            Some(2)
+        );
+        assert_eq!(
+            with_vars_in_force(&[], || super::final_repair_audit_every().ok()),
+            Some(Some(Duration::from_secs(6 * 3600)))
+        );
+        assert_eq!(min("1"), Some(1));
+        assert_eq!(min("3"), Some(3));
+        assert_eq!(min("0"), None, "refused");
+        assert_eq!(min("two"), None, "refused");
+        assert_eq!(audit("0"), Some(None), "off");
+        assert_eq!(audit("12"), Some(Some(Duration::from_secs(12 * 3600))));
+        assert_eq!(audit("8760"), Some(Some(Duration::from_secs(8760 * 3600))));
+        assert_eq!(audit("8761"), None, "refused");
+        let permits = |v: &str| {
+            with_vars_in_force(&[("FINAL_REPAIR_CONFIRM_PERMITS", v)], || {
+                super::final_repair_confirm_permits().ok()
+            })
+        };
+        assert_eq!(
+            with_vars_in_force(&[], || super::final_repair_confirm_permits().ok()),
+            Some(4)
+        );
+        assert_eq!(permits("1"), Some(1));
+        assert_eq!(permits("64"), Some(64));
+        assert_eq!(permits("0"), None, "refused");
+        assert_eq!(permits("65"), None, "refused");
+        assert_eq!(audit("-1"), None, "refused");
+    }
+
     use super::*;
 
     #[test]

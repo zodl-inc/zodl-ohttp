@@ -29,6 +29,11 @@
 //!   `LWD_ADDR` stays the logical name (logs, the chain follower's namespace); it is used as before
 //!   when `LWD_ENDPOINTS` is unset or has not resolved yet. Without it, a retry is a new
 //!   connection to `LWD_ADDR`, which a load-balanced address may or may not send elsewhere.
+//! - **One instance on purpose** ([`request_at`]): a call to one given address only, with no
+//!   instance choice, no retry, no hedge, no ejection of the address and no `/healthz`
+//!   outcome; not counted in flight, no answered tip, and its answer does not raise the
+//!   instance's known tip (the final-entry repair asks every instance the same question this
+//!   way).
 //! - **One deadline**: the call's head deadline is fixed before the instance list is resolved and
 //!   covers the resolution and every attempt, so a slow resolution never extends it.
 //! - **One retry**:
@@ -448,6 +453,58 @@ pub fn init(settings: Settings) {
         endpoints,
         hedging,
     });
+}
+
+/// The lightwalletd instances requests can go to: every resolved `LWD_ENDPOINTS` address
+/// (deduplicated, in order; one that failed recently included, as it comes back into rotation
+/// by itself), or an empty list for `LWD_ADDR` alone (or `LWD_ENDPOINTS` not resolved yet: the
+/// calls go to `LWD_ADDR`). None before [`init`] (tests). Several names, ports or proxy
+/// addresses of one instance cannot be told apart here: they count as several.
+pub async fn instance_addrs() -> Option<Vec<SocketAddr>> {
+    let transport = TRANSPORT.get()?;
+    Some(instance_addrs_of(transport.endpoints.as_ref()).await)
+}
+
+/// [`instance_addrs`] of `endpoints`.
+async fn instance_addrs_of(endpoints: Option<&EndpointSet>) -> Vec<SocketAddr> {
+    match endpoints {
+        Some(set) => dedup_addrs(set.addrs().await),
+        None => Vec::new(),
+    }
+}
+
+/// `addrs` without repeats, sorted.
+pub fn dedup_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let set: std::collections::BTreeSet<SocketAddr> = addrs.into_iter().collect();
+    set.into_iter().collect()
+}
+
+/// Send `req` to the instance at `addr` only: no hedge, no retry, no other address, and no
+/// effect on the instance choice of other calls (a failure here does not skip `addr`). For
+/// asking every instance the same question (the final-entry repair's confirmation).
+pub async fn request_at(
+    req: Request<Full<Bytes>>,
+    addr: SocketAddr,
+    opts: CallOpts<'_>,
+) -> Result<hyper::Response<hyper::body::Incoming>, RequestError> {
+    let deadline = Instant::now() + opts.head;
+    // Not counted in the instance's in-flight load: it takes no part in the instance choice.
+    let result = attempt(&fresh_client(), &req, Some(addr), deadline, None)
+        .head
+        .await;
+    if matches!(result, Err(RequestError::Timeout)) {
+        if let Some(class) = opts.class {
+            crate::health::record_lwd_timeout(opts.network, class, "head");
+        }
+    }
+    result
+}
+
+/// Distinct addresses per IP family, the larger count, at least one.
+pub fn distinct_instances(addrs: &[SocketAddr]) -> usize {
+    let v4: std::collections::HashSet<&SocketAddr> = addrs.iter().filter(|a| a.is_ipv4()).collect();
+    let v6: std::collections::HashSet<&SocketAddr> = addrs.iter().filter(|a| a.is_ipv6()).collect();
+    v4.len().max(v6.len()).max(1)
 }
 
 /// Hedges at most this share of the hedgeable reads of the last [`HEDGE_RATE_WINDOW`]
@@ -2491,6 +2548,87 @@ fn with_authority(uri: &hyper::Uri, addr: SocketAddr) -> hyper::Uri {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn instances_are_deduplicated_and_counted_per_family() {
+        use super::{dedup_addrs, distinct_instances};
+        let a: std::net::SocketAddr = "192.0.2.1:9067".parse().unwrap();
+        let b: std::net::SocketAddr = "192.0.2.2:9067".parse().unwrap();
+        let a6: std::net::SocketAddr = "[2001:db8::1]:9067".parse().unwrap();
+        let b6: std::net::SocketAddr = "[2001:db8::2]:9067".parse().unwrap();
+        assert_eq!(dedup_addrs(vec![b, a, b]), vec![a, b], "one address once");
+        assert_eq!(distinct_instances(&[]), 1, "an empty list goes to LWD_ADDR");
+        assert_eq!(distinct_instances(&[a, a]), 1, "a duplicate");
+        assert_eq!(distinct_instances(&[a, a6]), 1, "dual-stack");
+        assert_eq!(distinct_instances(&[a, b, a6]), 2);
+        assert_eq!(distinct_instances(&[a, a6, b6]), 2);
+    }
+
+    /// The instances listed: every resolved address once, a recently failed one included; none
+    /// without `LWD_ENDPOINTS`.
+    #[tokio::test]
+    async fn every_resolved_address_is_listed_once_failed_ones_included() {
+        use super::{instance_addrs_of, EndpointSet};
+        let a: std::net::SocketAddr = "192.0.2.1:9067".parse().unwrap();
+        let b: std::net::SocketAddr = "192.0.2.2:9067".parse().unwrap();
+        let set = EndpointSet::fixed(vec![a, b, a]);
+        set.mark_failed(b, std::time::Instant::now());
+        assert_eq!(instance_addrs_of(Some(&set)).await, vec![a, b]);
+        assert!(instance_addrs_of(None).await.is_empty());
+    }
+
+    /// A call to one address goes there only: after that address closed the connection, no
+    /// retry goes to it again or to the logical address the URI names.
+    #[tokio::test]
+    async fn a_call_to_one_address_does_not_go_elsewhere() {
+        use super::{request_at, CallOpts};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let closing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let logical = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (a, b) = (closing.local_addr().unwrap(), logical.local_addr().unwrap());
+        let (a_seen, b_seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let seen = a_seen.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = closing.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let seen = b_seen.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = logical.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        let req = hyper::Request::builder()
+            .method("POST")
+            .uri(format!(
+                "http://{b}/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange"
+            ))
+            .body(http_body_util::Full::new(axum::body::Bytes::new()))
+            .unwrap();
+        let opts = CallOpts {
+            network: "test",
+            head: std::time::Duration::from_secs(2),
+            class: None,
+            pooled: false,
+            may_hedge: true,
+        };
+        assert!(request_at(req, a, opts).await.is_err());
+        assert_eq!(
+            a_seen.load(Ordering::SeqCst),
+            1,
+            "one connection to the address"
+        );
+        assert_eq!(
+            b_seen.load(Ordering::SeqCst),
+            0,
+            "none to the logical address"
+        );
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;

@@ -111,16 +111,26 @@
 //!   `PERMANENT_DEPTH` below the tip, at or above the tier's floor) are written there instead
 //!   of the cache Redis, and on every advance the heights that just became final are moved
 //!   from the cache Redis (every pool filter seen, index-matched) to the permanent tier.
+//! - **Chain switch** (a reorg deeper than the finality depth: its fork point
+//!   `PERMANENT_DEPTH` or more below the old tip; or of unknown depth: no fork point found
+//!   within the walk-back, or the walk-back stopped at a missing index entry, except the retry
+//!   of a reorg whose refetch failed): final
+//!   entries above the fork point may belong to the old chain, and no invalidation above
+//!   reaches them. Counted (`ohttp_chain_deep_reorgs_total`) and logged at warn; with
+//!   `FINAL_REPAIR` the leader then repairs them on its idle ticks (`final_repair`), and every
+//!   permanent write of the follower (a reorg's refetch included) goes only where no entry is:
+//!   only the repair replaces a final entry.
 //!
 //! Everything is fail-open: a Redis error demotes the leader (or stops its tick) and leaves the
 //! tip unknown, and the request paths then answer from upstream.
 
 use crate::block_cache::{block_key, grpc_frame, FetchedBlock, PoolKeys};
+use crate::final_repair::FinalRepair;
 use crate::local::LocalCache;
 use crate::store::{
     decode_tip, decode_tip_stamp, decode_unix_ms, encode_tip, encode_tip_stamp, encode_unix_ms,
     index_key, lock_key, permanent_block_key, tip_at_key, tip_key, tip_seen_key, tip_stamp_key,
-    unix_ms_now, CacheStore, PermanentStore, Tip, INDEX_WINDOW, PERMANENT_DEPTH,
+    unix_ms_now, CacheStore, PermanentStore, PinnedTier, Tip, INDEX_WINDOW, PERMANENT_DEPTH,
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -144,7 +154,7 @@ const MAX_WALK_BACK: u64 = 200;
 /// Heights compared per walk-back step.
 const WALK_BATCH: u64 = 8;
 /// Index entries expire after this (they leave the window long before).
-const INDEX_TTL_SECS: u64 = 7 * 86_400;
+pub(crate) const INDEX_TTL_SECS: u64 = 7 * 86_400;
 /// Heights checked per backfill tick.
 const BACKFILL_BATCH: u64 = 100;
 /// Non-leaders probe lightwalletd for the reachability gauge every this many ticks.
@@ -245,6 +255,21 @@ pub enum Outcome {
     Error(String),
 }
 
+/// A reorg whose invalidation is written and whose tip is not yet (see
+/// [`ChainFollower::reorg`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReorgInFlight {
+    /// The indexed tip it started from.
+    from: Tip,
+    /// The tip it goes to.
+    to: Tip,
+    fork: u64,
+    /// Classified of unknown depth (the fork point was not found, or taken at a hole).
+    unknown: bool,
+    /// Counted as a chain switch (deeper than the finality depth, or of unknown depth).
+    deep: bool,
+}
+
 pub struct ChainFollower {
     store: Arc<dyn CacheStore>,
     source: Arc<dyn ChainSource>,
@@ -261,6 +286,16 @@ pub struct ChainFollower {
     backfill_cursor: parking_lot::Mutex<Option<u64>>,
     permanent: Option<Arc<dyn PermanentStore>>,
     permanent_min_height: u64,
+    /// The pinned tree-state tier, for the repair of final entries.
+    pinned: Option<Arc<dyn PinnedTier>>,
+    /// The request path's block source: the repair's second answer before a mutation.
+    block_source: Option<Arc<dyn crate::block_cache::BlockSource>>,
+    /// A reorg whose invalidation is written but whose tip is not yet: (old tip, the tip it
+    /// goes to, fork point), so that its retry is not taken for another one.
+    reorg_in_flight: parking_lot::Mutex<Option<ReorgInFlight>>,
+
+    /// The repair of stored final entries (`FINAL_REPAIR`, see `final_repair`).
+    repair: FinalRepair,
     /// See [`DEFAULT_TIP_STALE_AFTER`].
     stale_after: Duration,
     /// Follower: what the last probes of its own lightwalletd found (see [`HeldTip`]).
@@ -587,6 +622,11 @@ impl ChainFollower {
             backfill_cursor: parking_lot::Mutex::new(None),
             permanent: None,
             permanent_min_height: 0,
+            pinned: None,
+            block_source: None,
+            reorg_in_flight: parking_lot::Mutex::new(None),
+
+            repair: FinalRepair::new(false),
             stale_after: DEFAULT_TIP_STALE_AFTER,
             stale: parking_lot::Mutex::new(None),
             moved_at_ms: AtomicU64::new(0),
@@ -621,6 +661,66 @@ impl ChainFollower {
         self.permanent = Some(permanent);
         self.permanent_min_height = min_height;
         self
+    }
+
+    /// Attach the pinned tree-state tier (only the repair of final entries uses it here).
+    pub fn with_pinned(mut self, pinned: Arc<dyn PinnedTier>) -> Self {
+        self.pinned = Some(pinned);
+        self
+    }
+
+    /// The request path's block source (only the repair of final entries uses it here).
+    pub fn with_block_source(mut self, source: Arc<dyn crate::block_cache::BlockSource>) -> Self {
+        self.block_source = Some(source);
+        self
+    }
+
+    /// `FINAL_REPAIR`: repair stored final entries after a chain switch (see `final_repair`).
+    pub fn with_final_repair(mut self, on: bool) -> Self {
+        self.repair = FinalRepair::new(on);
+        self
+    }
+
+    /// The repair as configured (`FINAL_REPAIR` and its `FINAL_REPAIR_*` settings).
+    pub fn with_repair(mut self, repair: FinalRepair) -> Self {
+        self.repair = repair;
+        self
+    }
+
+    /// The repair of final entries (tests).
+    #[cfg(test)]
+    pub fn repair(&self) -> &FinalRepair {
+        &self.repair
+    }
+
+    /// The tip finality counts against with `FINAL_REPAIR`: `tip_height`, or a higher tip this
+    /// process indexed or took over before (a height once final stays final).
+    fn final_tip(&self, tip_height: u64) -> u64 {
+        let cell = self.store.tip_cell();
+        cell.raise(tip_height);
+        cell.highest()
+    }
+
+    /// What the repair of final entries works with (tests).
+    #[cfg(test)]
+    pub fn repair_ctx_for_tests(&self) -> crate::final_repair::Ctx<'_> {
+        self.repair_ctx()
+    }
+
+    /// What the repair of final entries works with.
+    fn repair_ctx(&self) -> crate::final_repair::Ctx<'_> {
+        crate::final_repair::Ctx {
+            store: &*self.store,
+            source: &*self.source,
+            blocks: self.block_source.as_deref(),
+            permanent: self.permanent.as_deref(),
+            permanent_min_height: self.permanent_min_height,
+            pinned: self.pinned.as_deref(),
+            local: self.local.as_deref(),
+            pools: &self.pools,
+            network: &self.network,
+            token: &self.token,
+        }
     }
 
     /// Whether a block at `height` is final against a tip at `tip_height` and goes to the
@@ -673,6 +773,8 @@ impl ChainFollower {
             if !is {
                 *self.last.lock() = None;
                 *self.backfill_cursor.lock() = None;
+                *self.reorg_in_flight.lock() = None;
+                self.repair.reset(&self.network);
             }
         }
         crate::health::record_chain_leader(&self.network, is);
@@ -1269,8 +1371,11 @@ impl ChainFollower {
             });
             (served, seen_before, confirmed_at)
         };
-        // As seen at its probe: stale at the hold bound, not later.
-        self.store.tip_cell().set_at(served.clone(), confirmed_at);
+        // As seen at its probe: stale at the hold bound, not later. Only its lightwalletd's
+        // word: not a tip finality counts against.
+        self.store
+            .tip_cell()
+            .set_held_at(served.clone(), confirmed_at);
         crate::health::record_cache_tip_height(&self.network, served.height);
         let age_secs = age.map_or(0, |a| a.get().as_secs());
         let Some(holder) = holder.filter(|_| seen_before) else {
@@ -1414,7 +1519,7 @@ impl ChainFollower {
         match held {
             Some((own, at)) => {
                 crate::health::record_cache_tip_height(&self.network, own.height);
-                self.store.tip_cell().set_at(own, at);
+                self.store.tip_cell().set_held_at(own, at);
             }
             None if confirmed => {
                 crate::health::record_cache_tip_height(&self.network, stored.height);
@@ -1429,6 +1534,10 @@ impl ChainFollower {
     /// One poll. Public so tests drive the follower deterministically.
     pub async fn tick(&self) -> Outcome {
         let n = self.ticks.fetch_add(1, Ordering::Relaxed);
+        self.repair.retry_publish(&self.repair_ctx()).await;
+        if n.is_multiple_of(crate::final_repair::GENERATION_POLL_EVERY) {
+            self.repair.poll_generation(&self.repair_ctx()).await;
+        }
         let lock = lock_key(&self.store.chain_prefix());
         let held = if self.is_leader() {
             self.store
@@ -1443,6 +1552,11 @@ impl ChainFollower {
                 .await
         };
         let became_leader = held == Some(true) && !self.is_leader();
+        if held == Some(false) {
+            // Another process leads (or this one stays out of it): a reorg this one left in
+            // flight is not its to retry any more.
+            *self.reorg_in_flight.lock() = None;
+        }
         self.set_leader(held == Some(true));
 
         if !self.is_leader() {
@@ -1536,7 +1650,11 @@ impl ChainFollower {
                 self.store
                     .release_lock(lock_key(&self.store.chain_prefix()), self.token.clone())
                     .await;
+                // A reorg this tick left in flight stays recorded: its retry, by this process
+                // after taking the lock again, is not another reorg (`reorg`).
+                let in_flight = self.reorg_in_flight.lock().take();
                 self.set_leader(false);
+                *self.reorg_in_flight.lock() = in_flight;
             }
         }
         outcome
@@ -1651,6 +1769,18 @@ impl ChainFollower {
                 // Unknown until this tick serves what it indexes.
                 self.store.tip_cell().clear();
             }
+            if let Some(t) = &stored {
+                self.repair.note_leader_tip(t.height);
+                self.final_tip(t.height);
+            }
+            // A reorg recorded in flight stays only while the stored tip is still the one it
+            // started from (this process taking the lock again after its own failed tick).
+            {
+                let mut in_flight = self.reorg_in_flight.lock();
+                if in_flight.as_ref().map(|r| &r.from) != stored.as_ref() {
+                    *in_flight = None;
+                }
+            }
             *self.last.lock() = stored;
             self.adopt_tip_at(tip_at, stored_raw_tip_at, observed, nonce);
             *self.backfill_cursor.lock() = None;
@@ -1675,6 +1805,10 @@ impl ChainFollower {
             (moved_at > 0).then(|| Duration::from_millis(unix_ms_now().saturating_sub(moved_at))),
         );
         let last = self.last.lock().clone();
+        if let Some(l) = &last {
+            // A takeover that set `last` itself (a stale leader's) starts the settling too.
+            self.repair.note_leader_tip(l.height);
+        }
         let outcome = match last {
             None => self.index_cold(&latest).await,
             Some(last) if last == latest => {
@@ -1716,6 +1850,14 @@ impl ChainFollower {
             Ok(o) => {
                 if matches!(o, Outcome::Idle) && self.is_leader() {
                     self.backfill_step().await;
+                    let tip = self.last.lock().clone();
+                    if let Some(tip) = tip.filter(|_| self.is_leader()) {
+                        let step = self.repair.step(&self.repair_ctx(), &tip).await;
+                        if step == crate::final_repair::Step::LostLock {
+                            self.lost_lock("final entry repair");
+                            return Outcome::Follower;
+                        }
+                    }
                 }
                 o
             }
@@ -1731,6 +1873,10 @@ impl ChainFollower {
                 height: latest.height,
                 hash: b.hash.clone(),
             },
+            // With FINAL_REPAIR only a fetched block is a tip (finality counts against it).
+            _ if self.repair.enabled() => {
+                anyhow::bail!("GetBlockRange({}) answered no such block", latest.height)
+            }
             _ => latest.clone(),
         };
         if !self.store_blocks(&blocks, tip.height).await? {
@@ -1740,6 +1886,8 @@ impl ChainFollower {
             return Ok(Outcome::Follower);
         }
         *self.backfill_cursor.lock() = Some(tip.height.saturating_sub(1));
+        self.repair.note_leader_tip(tip.height);
+        *self.reorg_in_flight.lock() = None;
         Ok(Outcome::Cold { tip: tip.height })
     }
 
@@ -1749,6 +1897,7 @@ impl ChainFollower {
         let to = latest.height.min(from + MAX_CATCHUP - 1);
         let blocks = self.source.blocks(from, to).await?;
         if blocks.is_empty() {
+            // Nothing indexed: the tip stays the block-backed one.
             return Ok(Outcome::Idle);
         }
         let first = &blocks[0];
@@ -1761,7 +1910,14 @@ impl ChainFollower {
         if !chained(&blocks) {
             anyhow::bail!("GetBlockRange({from},{to}) is not a chain");
         }
-        let new_tip = tip_of(&blocks).unwrap_or_else(|| latest.clone());
+        // With FINAL_REPAIR the new tip is only ever a fetched block.
+        let new_tip = match tip_of(&blocks) {
+            Some(t) => t,
+            None if self.repair.enabled() => {
+                anyhow::bail!("GetBlockRange({from},{to}) answered no usable block")
+            }
+            None => latest.clone(),
+        };
         if !self.store_blocks(&blocks, new_tip.height).await? {
             return Ok(Outcome::Follower);
         }
@@ -1782,18 +1938,36 @@ impl ChainFollower {
         let mut top = from.min(last.height);
         let floor = top.saturating_sub(MAX_WALK_BACK).max(1);
         let mut fork: Option<u64> = None;
+        // Stopped at a missing index entry: the real fork point may be lower.
+        let mut hole = false;
+        // The source answered the claimed tip's own block in the walk-back.
+        let mut fork_block_is_latest = false;
         while fork.is_none() && top >= floor {
             let start = top.saturating_sub(WALK_BATCH - 1).max(floor);
             let canonical = self.source.blocks(start, top).await?;
             let heights: Vec<u64> = (start..=top).collect();
             let keys: Vec<String> = heights.iter().map(|h| index_key(&chain, *h)).collect();
-            let index = self.store.mget(keys).await;
+            // A failed read is not taken for missing entries (a hole counts as a chain switch):
+            // with FINAL_REPAIR the tick stops; without, the fork point is chosen as before but
+            // not classed as a hole.
+            let n = keys.len();
+            let (index, read) = match self.store.mget_checked(keys).await {
+                Some(v) => (v, true),
+                None if self.repair.enabled() => {
+                    anyhow::bail!("reorg walk-back: index read failed")
+                }
+                None => (vec![None; n], false),
+            };
             for (i, h) in heights.iter().copied().enumerate().rev() {
                 let canon = canonical.iter().find(|b| b.height == Some(h));
+                if h == latest.height {
+                    fork_block_is_latest = canon.is_some_and(|b| b.hash == latest.hash);
+                }
                 match (canon, index.get(i).cloned().flatten()) {
                     // No index entry: nothing cached is validated here; stop.
                     (_, None) => {
                         fork = Some(h);
+                        hole = read;
                         break;
                     }
                     (Some(b), Some(idx)) if b.hash.as_slice() == idx.as_ref() => {
@@ -1808,7 +1982,57 @@ impl ChainFollower {
             }
             top = start - 1;
         }
+        let exhausted = fork.is_none();
         let fork = fork.unwrap_or(floor.saturating_sub(1));
+        // A retry of a reorg from the same old tip that stops at the hole its own invalidation
+        // left: the fork point and the classification recorded then stand.
+        // Only from the same old tip (the new one may have moved on meanwhile), and a shallow one
+        // only while the source still has the recorded fork point's block where the index has
+        // it.
+        let recorded = self.reorg_in_flight.lock().clone();
+        let mut retried = false;
+        let mut recorded_deep = false;
+        let mut fork = fork;
+        if let Some(r) = recorded.clone().filter(|r| hole && r.from == *last) {
+            // A failed check is retried later, not taken for another reorg.
+            let same_fork = r.unknown
+                || {
+                    let canonical = self.source.blocks(r.fork, r.fork).await?;
+                    let index = self
+                        .store
+                        .mget_checked(vec![index_key(&chain, r.fork)])
+                        .await
+                        .ok_or_else(|| anyhow::anyhow!("reorg retry: index read failed"))?
+                        .into_iter()
+                        .next()
+                        .flatten();
+                    matches!((canonical.first(), index), (Some(b), Some(i)) if b.hash.as_slice() == i.as_ref())
+                };
+            if same_fork && r.fork <= fork {
+                fork = r.fork;
+                retried = true;
+                recorded_deep = r.deep;
+            }
+        }
+        // A chain switch's records (its walk's request) are written and confirmed, while this
+        // process holds the lock, before anything is invalidated or counted (a retry of it
+        // wrote them already).
+        if !retried {
+            match self
+                .repair
+                .before_invalidation(&self.repair_ctx(), last.height, fork, exhausted || hole)
+                .await
+            {
+                Some(true) => {}
+                Some(false) => {
+                    self.lost_lock("chain switch records");
+                    return Ok(Outcome::Follower);
+                }
+                None => anyhow::bail!(
+                    "chain switch: its repair records were not written; nothing invalidated"
+                ),
+            }
+        }
         let depth = last.height.saturating_sub(fork);
         warn!(
             network = %self.network,
@@ -1827,14 +2051,25 @@ impl ChainFollower {
         // states, non-final subtree roots), only while this process still holds the lock: a
         // leader replaced while this tick was in flight must not delete what the one that
         // replaced it wrote. A refusal or a store error stops the tick.
-        let upper = last.height.max(latest.height);
+        // With FINAL_REPAIR bounded like the refetch: a backend's claim of a far higher tip
+        // does not make this walk millions of heights that hold nothing.
+        let upper = if self.repair.enabled() {
+            last.height
+                .max(latest.height.min(fork + MAX_CATCHUP + MAX_WALK_BACK))
+        } else {
+            last.height.max(latest.height)
+        };
         let epoch = self.store.epoch().await;
         let prefix = self.store.key_prefix(epoch);
         let pools = self.pools.all();
         let mut keys = Vec::new();
         for h in fork + 1..=upper {
             keys.push(index_key(&chain, h));
-            for p in &pools {
+            // With FINAL_REPAIR a cached block at a final height stays: only the repair
+            // replaces a final entry (it is not served while the index names another block).
+            let final_block = self.repair.enabled()
+                && h.saturating_add(PERMANENT_DEPTH) <= self.final_tip(last.height);
+            for p in pools.iter().filter(|_| !final_block) {
                 keys.push(block_key(&prefix, p, h));
             }
             keys.push(crate::cache::height_key(&prefix, "nullifiers", h));
@@ -1863,6 +2098,36 @@ impl ChainFollower {
                 }
             }
         }
+        // Written under the lock: any reorg ends a repair walk; deeper than the finality depth
+        // (or of unknown depth: no fork point found, or one taken at a missing index entry),
+        // final entries above the fork may be of the old chain (`final_repair`). A retry of
+        // this reorg (its refetch or tip write failed) finds its own invalidation as a hole:
+        // it was counted already.
+        let switched = if retried {
+            recorded_deep
+        } else {
+            let deep = self
+                .repair
+                .on_reorg(
+                    &self.repair_ctx(),
+                    last.height,
+                    latest.height,
+                    fork,
+                    exhausted || hole,
+                )
+                .await;
+            // A record from the same old tip (an earlier attempt whose tip write failed) keeps
+            // its switch.
+            let deep = deep || recorded.as_ref().is_some_and(|r| r.from == *last && r.deep);
+            *self.reorg_in_flight.lock() = Some(ReorgInFlight {
+                from: last.clone(),
+                to: latest.clone(),
+                fork,
+                unknown: exhausted || hole,
+                deep,
+            });
+            deep
+        };
 
         // Refetch the canonical chain above the fork and rewrite the index.
         let to = latest.height.min(fork + MAX_CATCHUP + MAX_WALK_BACK);
@@ -1870,13 +2135,30 @@ impl ChainFollower {
         if !chained(&blocks) {
             anyhow::bail!("GetBlockRange({},{to}) is not a chain", fork + 1);
         }
-        let new_tip = tip_of(&blocks).unwrap_or_else(|| latest.clone());
+        // With FINAL_REPAIR the new tip is only ever a fetched block: an empty answer is not
+        // taken for the backend's claim (it would count for finality and the switch's tip).
+        let new_tip = match tip_of(&blocks) {
+            Some(t) => t,
+            // The new tip is the fork point itself: only if the source answered that block.
+            None if self.repair.enabled() && (latest.height > fork || !fork_block_is_latest) => {
+                anyhow::bail!("GetBlockRange({},{to}) answered no block", fork + 1)
+            }
+            None => latest.clone(),
+        };
         if !self.store_blocks(&blocks, new_tip.height).await? {
             return Ok(Outcome::Follower);
+        }
+        if switched {
+            // The switch's new tip, now that its blocks are fetched, chained and written (also
+            // when the tip write that follows fails and another process takes the retry).
+            self.repair
+                .after_switch(&self.repair_ctx(), new_tip.height)
+                .await;
         }
         if !self.write_tip(&new_tip).await? {
             return Ok(Outcome::Follower);
         }
+        *self.reorg_in_flight.lock() = None;
         self.promote_final(last.height, &new_tip).await;
         Ok(Outcome::Reorg {
             fork,
@@ -1906,6 +2188,7 @@ impl ChainFollower {
         let prefix = self.store.key_prefix(epoch);
         let blocks_current = self.store.epoch_current(epoch).await == Some(true);
         let mut permanent: Vec<(String, Bytes)> = Vec::new();
+        let mut final_cached: Vec<(String, Bytes)> = Vec::new();
         let usable: Vec<&FetchedBlock> = blocks
             .iter()
             .filter(|b| b.height.is_some() && !b.hash.is_empty())
@@ -1913,7 +2196,14 @@ impl ChainFollower {
         // The payload a block adds to its script: nothing when it goes to the permanent tier
         // or is not written (only its index entry is).
         let payload = |b: &&FetchedBlock| match b.height {
-            Some(h) if blocks_current && !self.permanent_height(h, tip_height) => b.message().len(),
+            Some(h)
+                if blocks_current
+                    && !self.permanent_height(h, tip_height)
+                    && !(self.repair.enabled()
+                        && h.saturating_add(PERMANENT_DEPTH) <= self.final_tip(tip_height)) =>
+            {
+                b.message().len()
+            }
             _ => 0,
         };
         let sizes: Vec<usize> = usable.iter().map(payload).collect();
@@ -1930,6 +2220,14 @@ impl ChainFollower {
                 ));
                 if self.permanent_height(h, tip_height) {
                     permanent.push((permanent_block_key(&self.network, "", h), b.message()));
+                } else if self.repair.enabled()
+                    && h.saturating_add(PERMANENT_DEPTH) <= self.final_tip(tip_height)
+                {
+                    // With FINAL_REPAIR a final block goes to the cache tier only where none is:
+                    // its index entry here, the block after the fenced batches, not in the LRU.
+                    if blocks_current {
+                        final_cached.push((block_key(&prefix, "", h), b.message()));
+                    }
                 } else if blocks_current {
                     let bk = block_key(&prefix, "", h);
                     entries.push((bk.clone(), b.message(), 0));
@@ -1956,15 +2254,41 @@ impl ChainFollower {
                 }
             }
         }
-        if let (Some(perm), false) = (&self.permanent, permanent.is_empty()) {
-            if let Some(local) = &self.local {
-                for (k, v) in &permanent {
-                    local.insert(k.clone(), v.clone());
-                }
+        // In batches bounded like the fenced ones, stopping at the first error (the blocks are
+        // filled again on demand).
+        let sizes: Vec<usize> = final_cached.iter().map(|(_, v)| v.len()).collect();
+        for range in write_batches(&sizes, BLOCK_WRITE_BATCH, BLOCK_WRITE_BATCH_BYTES) {
+            if !self
+                .store
+                .set_many_nx(final_cached[range].to_vec(), epoch)
+                .await
+            {
+                break;
             }
+        }
+        if let (Some(perm), false) = (&self.permanent, permanent.is_empty()) {
             let n = permanent.len() as u64;
-            if perm.set_many(permanent).await {
-                crate::health::record_block_permanent(&self.network, "stored", n);
+            // With FINAL_REPAIR only the repair replaces a final entry: written where none is
+            // (a reorg's refetch included), and not put in the LRU (the stored entry may be
+            // another one).
+            let stored = if self.repair.enabled() {
+                perm.set_many_nx(permanent)
+                    .await
+                    .map_or(0, |w| w.iter().filter(|w| **w).count() as u64)
+            } else {
+                if let Some(local) = &self.local {
+                    for (k, v) in &permanent {
+                        local.insert(k.clone(), v.clone());
+                    }
+                }
+                if perm.set_many(permanent).await {
+                    n
+                } else {
+                    0
+                }
+            };
+            if stored > 0 {
+                crate::health::record_block_permanent(&self.network, "stored", stored);
             }
         }
         crate::health::record_upstream_blocks(&self.network, blocks.len() as u64);
@@ -2028,9 +2352,24 @@ impl ChainFollower {
             if entries.is_empty() {
                 continue;
             }
-            let n = entries.len() as u64;
-            if perm.set_many(entries).await {
-                moved += n;
+            // With FINAL_REPAIR an entry already there stays, and so does the cache copy of a
+            // block that was not written.
+            let drop: Vec<String> = if self.repair.enabled() {
+                match perm.set_many_nx(entries).await {
+                    Some(written) => drop
+                        .into_iter()
+                        .zip(written)
+                        .filter_map(|(k, w)| w.then_some(k))
+                        .collect(),
+                    None => Vec::new(),
+                }
+            } else if perm.set_many(entries).await {
+                drop
+            } else {
+                Vec::new()
+            };
+            if !drop.is_empty() {
+                moved += drop.len() as u64;
                 if let Some(local) = &self.local {
                     for k in &drop {
                         local.invalidate(k);
@@ -5830,5 +6169,67 @@ mod tests {
                 took_over: false
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_stale_leaders_takeover_settles_and_walks() {
+        let store = Arc::new(MemStore::default());
+        let stuck = Arc::new(FakeChain::new(1000));
+        let live = Arc::new(FakeChain::new(1000));
+        let make = |chain: &Arc<FakeChain>| {
+            Arc::new(
+                ChainFollower::new(
+                    store.clone(),
+                    Arc::new(FakeChainSource(chain.clone())),
+                    None,
+                    Arc::new(PoolKeys::default()),
+                    "testnet-stale-takeover".to_string(),
+                )
+                .with_stale_after(Duration::from_millis(1))
+                .with_block_source(Arc::new(crate::block_cache::test_support::FakeLwd::new(
+                    chain.clone(),
+                )))
+                .with_final_repair(true),
+            )
+        };
+        let (leader, follower) = (make(&stuck), make(&live));
+        assert_eq!(leader.tick().await, Outcome::Cold { tip: 1000 });
+        live.set_tip(1006);
+        age_the_tip();
+        assert!(matches!(
+            follower.tick().await,
+            Outcome::StaleLeader {
+                took_over: false,
+                ..
+            }
+        ));
+        // The held tip (its lightwalletd's word) is served, but finality counts against the
+        // indexed one.
+        assert_eq!(follower.tip().map(|t| t.height), Some(1006));
+        assert_eq!(store.tip.highest(), 1000);
+        for _ in 1..STALE_PROBE_EVERY {
+            assert_eq!(follower.tick().await, Outcome::Follower);
+            assert_eq!(leader.tick().await, Outcome::Idle);
+        }
+        assert!(matches!(follower.tick().await, Outcome::Advanced { .. }));
+        assert!(follower.is_leader());
+        // A request is pending; once the index is 10 blocks past the takeover, it is walked.
+        store
+            .set_nx_px(
+                crate::final_repair::suspect_key(&store.chain_prefix()),
+                "mismatch:900".to_string(),
+                60_000,
+            )
+            .await;
+        live.set_tip(1006 + crate::final_repair::SETTLE_BLOCKS);
+        let mut walked = false;
+        for _ in 0..5 {
+            let _ = follower.tick().await;
+            if follower.repair().walking() {
+                walked = true;
+                break;
+            }
+        }
+        assert!(walked);
     }
 }

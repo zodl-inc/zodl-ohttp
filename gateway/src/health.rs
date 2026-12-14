@@ -363,7 +363,7 @@ lazy_static::lazy_static! {
     .unwrap();
 
     static ref OHTTP_BLOCK_CACHE_STALE_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_block_cache_stale_total", "Cached blocks whose hash no longer matched the chain index (dropped, refetched)"),
+        Opts::new("ohttp_block_cache_stale_total", "Cached blocks whose hash no longer matched the chain index (dropped, refetched; with FINAL_REPAIR final ones are kept, not served, and reported)"),
         &["network"]
     )
     .unwrap();
@@ -556,6 +556,57 @@ lazy_static::lazy_static! {
     static ref OHTTP_THIRD_PARTY_LIMITED_TOTAL: IntCounterVec = IntCounterVec::new(
         Opts::new("ohttp_third_party_limited_total", "Third-party upstream calls refused by the per-backend cap (THIRD_PARTY_RATE_LIMITS, inner 429)"),
         &["network", "authority"]
+    )
+    .unwrap();
+}
+
+// The repair of stored final entries (final_repair.rs): a block of their own.
+lazy_static::lazy_static! {
+    static ref OHTTP_BLOCK_CACHE_STALE_FINAL_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_block_cache_stale_final_total", "Stored final entries the repair found naming a block off the indexed chain, by tier (permanent, cache, index, pinned) and action (removed; kept on a store that takes no writes; unconfirmed when the second answers differed or fewer lightwalletd instances than FINAL_REPAIR_MIN_BACKENDS)"),
+        &["network", "tier", "action"]
+    )
+    .unwrap();
+
+    static ref OHTTP_FINAL_REPAIR_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_final_repair_total", "Walks of the repair of stored final entries, by trigger (reorg, mismatch, audit) and result (started, done, bounded, too_deep, unanchored, unconfirmed, blocked_disagreement, insufficient_backends, store_error, lost_lock, aborted, restarted)"),
+        &["network", "trigger", "result"]
+    )
+    .unwrap();
+
+    static ref OHTTP_CHAIN_DEEP_REORGS_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_chain_deep_reorgs_total", "Reorgs of the index deeper than the finality depth, or of unknown depth: no fork point found within the walk-back, or the walk-back stopped at a missing index entry, except the retry of a reorg whose refetch failed (a chain switch: stored final entries may belong to the old chain)"),
+        &["network"]
+    )
+    .unwrap();
+
+    static ref OHTTP_BLOCK_CACHE_FINAL_SUSPECTS_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_block_cache_final_suspects_total", "Stored final entries found not chaining to their neighbour, or (cache tier) not named by the index: one per block range, or per entry in a lookup (reported to the repair at most every 10 s per process)"),
+        &["network"]
+    )
+    .unwrap();
+
+    static ref OHTTP_LOCAL_CACHE_FLUSHES_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_local_cache_flushes_total", "In-memory LRU cleared after a repair batch started to change stored entries (or, after a failed read, on the first successful read of the repair generation), or when the first clean walk after entries were kept on a store that takes no writes publishes a generation ({chain}final_kept) (a marker naming every pool, after more than seven filters were kept, is not released: every covering clean walk clears the LRUs until it expires, a day after the last kept batch)"),
+        &["network"]
+    )
+    .unwrap();
+
+    static ref OHTTP_FINAL_REPAIR_INSTANCES: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_final_repair_instances", "Distinct lightwalletd instances the repair counted at its last check (resolved addresses, deduplicated, the larger per IP family; -1: unknown)"),
+        &["network"]
+    )
+    .unwrap();
+
+    static ref OHTTP_FINAL_REPAIR_INSTANCE_DISAGREED: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_final_repair_instance_disagreed", "1 while the lightwalletd instance at this address answered other blocks than the indexed chain at the last confirmation that asked it (blocks the repair: result blocked_disagreement), else 0"),
+        &["network", "address"]
+    )
+    .unwrap();
+
+    static ref OHTTP_FINAL_REPAIR_INSTANCE_UNANSWERED: IntGaugeVec = IntGaugeVec::new(
+        Opts::new("ohttp_final_repair_instance_unanswered", "1 while the lightwalletd instance at this address gave no complete answer at the last confirmation that asked it (result unconfirmed), else 0"),
+        &["network", "address"]
     )
     .unwrap();
 }
@@ -954,6 +1005,11 @@ pub fn init_metrics() {
     for c in [
         &*OHTTP_UPSTREAM_CALLS_TOTAL,
         &*OHTTP_BLOCK_CACHE_STALE_TOTAL,
+        &*OHTTP_BLOCK_CACHE_STALE_FINAL_TOTAL,
+        &*OHTTP_FINAL_REPAIR_TOTAL,
+        &*OHTTP_CHAIN_DEEP_REORGS_TOTAL,
+        &*OHTTP_BLOCK_CACHE_FINAL_SUSPECTS_TOTAL,
+        &*OHTTP_LOCAL_CACHE_FLUSHES_TOTAL,
         &*OHTTP_BLOCK_CACHE_UNVALIDATED_TOTAL,
         &*OHTTP_LOCAL_CACHE_TOTAL,
         &*OHTTP_BLOCK_PERMANENT_TOTAL,
@@ -990,6 +1046,9 @@ pub fn init_metrics() {
         &*OHTTP_CHAIN_TIP_TIME_AHEAD_SECONDS,
         &*OHTTP_LWD_BACKEND_TIP_LAG_BLOCKS,
         &*OHTTP_PERMANENT_STORE_REPLICA,
+        &*OHTTP_FINAL_REPAIR_INSTANCES,
+        &*OHTTP_FINAL_REPAIR_INSTANCE_DISAGREED,
+        &*OHTTP_FINAL_REPAIR_INSTANCE_UNANSWERED,
     ] {
         REGISTRY.register(Box::new(g.clone())).ok();
     }
@@ -2583,6 +2642,135 @@ pub fn record_mempool_upstream_ended(network: &str, reason: &str) {
 
 pub fn record_block_cache_continuity_mismatch(network: &str) {
     OHTTP_BLOCK_CACHE_CONTINUITY_MISMATCH_TOTAL
+        .with_label_values(&[network])
+        .inc();
+}
+
+/// `tier`: permanent | cache | index | pinned; `action`: removed | kept | unconfirmed.
+pub fn record_stale_final(network: &str, tier: &str, action: &str, n: u64) {
+    if n > 0 {
+        OHTTP_BLOCK_CACHE_STALE_FINAL_TOTAL
+            .with_label_values(&[network, tier, action])
+            .inc_by(n);
+    }
+}
+
+/// The value of `ohttp_block_cache_stale_final_total` (tests).
+#[cfg(test)]
+pub fn stale_final_count(network: &str, tier: &str, action: &str) -> u64 {
+    OHTTP_BLOCK_CACHE_STALE_FINAL_TOTAL
+        .with_label_values(&[network, tier, action])
+        .get()
+}
+
+/// The value of `ohttp_chain_deep_reorgs_total` (tests).
+#[cfg(test)]
+pub fn deep_reorg_count(network: &str) -> u64 {
+    OHTTP_CHAIN_DEEP_REORGS_TOTAL
+        .with_label_values(&[network])
+        .get()
+}
+
+/// The value of `ohttp_final_repair_total` (tests).
+#[cfg(test)]
+pub fn final_repair_count(network: &str, trigger: &str, result: &str) -> u64 {
+    OHTTP_FINAL_REPAIR_TOTAL
+        .with_label_values(&[network, trigger, result])
+        .get()
+}
+
+pub fn record_final_repair(network: &str, trigger: &str, result: &str) {
+    OHTTP_FINAL_REPAIR_TOTAL
+        .with_label_values(&[network, trigger, result])
+        .inc();
+}
+
+/// The instance count of the repair's last check (None: unknown).
+pub fn set_final_repair_instances(network: &str, instances: Option<usize>) {
+    OHTTP_FINAL_REPAIR_INSTANCES
+        .with_label_values(&[network])
+        .set(instances.map_or(-1, |n| n as i64));
+}
+
+/// How the instance at `address` answered the last confirmation that asked it.
+pub fn set_final_repair_instance(network: &str, address: &str, disagreed: bool, unanswered: bool) {
+    OHTTP_FINAL_REPAIR_INSTANCE_DISAGREED
+        .with_label_values(&[network, address])
+        .set(disagreed as i64);
+    OHTTP_FINAL_REPAIR_INSTANCE_UNANSWERED
+        .with_label_values(&[network, address])
+        .set(unanswered as i64);
+}
+
+/// An address no longer asked: its gauges go.
+pub fn remove_final_repair_instance(network: &str, address: &str) {
+    let _ = OHTTP_FINAL_REPAIR_INSTANCE_DISAGREED.remove_label_values(&[network, address]);
+    let _ = OHTTP_FINAL_REPAIR_INSTANCE_UNANSWERED.remove_label_values(&[network, address]);
+}
+
+/// The disagreement gauge of `address` (tests).
+#[cfg(test)]
+pub fn final_repair_instance_disagreed(network: &str, address: &str) -> i64 {
+    OHTTP_FINAL_REPAIR_INSTANCE_DISAGREED
+        .with_label_values(&[network, address])
+        .get()
+}
+
+pub fn record_deep_reorg(network: &str) {
+    OHTTP_CHAIN_DEEP_REORGS_TOTAL
+        .with_label_values(&[network])
+        .inc();
+}
+
+pub fn record_final_suspect(network: &str) {
+    OHTTP_BLOCK_CACHE_FINAL_SUSPECTS_TOTAL
+        .with_label_values(&[network])
+        .inc();
+}
+
+/// The value of `ohttp_local_cache_flushes_total` (tests).
+#[cfg(test)]
+pub fn local_cache_flush_count(network: &str) -> u64 {
+    OHTTP_LOCAL_CACHE_FLUSHES_TOTAL
+        .with_label_values(&[network])
+        .get()
+}
+
+/// The value of `ohttp_chain_reorgs_total` (tests).
+#[cfg(test)]
+pub fn chain_reorg_count(network: &str) -> u64 {
+    OHTTP_CHAIN_REORGS_TOTAL.with_label_values(&[network]).get()
+}
+
+/// Whether the per-instance gauges carry `address` (tests).
+#[cfg(test)]
+pub fn final_repair_instance_labelled(network: &str, address: &str) -> bool {
+    use prometheus::core::Collector;
+    OHTTP_FINAL_REPAIR_INSTANCE_DISAGREED
+        .collect()
+        .iter()
+        .flat_map(|f| f.get_metric().iter())
+        .any(|m| {
+            let labels = m.get_label();
+            labels
+                .iter()
+                .any(|l| l.get_name() == "network" && l.get_value() == network)
+                && labels
+                    .iter()
+                    .any(|l| l.get_name() == "address" && l.get_value() == address)
+        })
+}
+
+/// The unanswered gauge of `address` (tests).
+#[cfg(test)]
+pub fn final_repair_instance_unanswered(network: &str, address: &str) -> i64 {
+    OHTTP_FINAL_REPAIR_INSTANCE_UNANSWERED
+        .with_label_values(&[network, address])
+        .get()
+}
+
+pub fn record_local_cache_flush(network: &str) {
+    OHTTP_LOCAL_CACHE_FLUSHES_TOTAL
         .with_label_values(&[network])
         .inc();
 }

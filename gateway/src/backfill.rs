@@ -53,6 +53,9 @@ pub struct BackfillConfig {
     pub pause: Duration,
     /// Pool filter variant to fill (the empty filter is what wallets send).
     pub pool: String,
+    /// `FINAL_REPAIR`: write only where no entry is (`SET NX`), so that an entry written
+    /// meanwhile by someone else stays (only the gateway's repair replaces one).
+    pub nx: bool,
 }
 
 #[derive(Debug, Default)]
@@ -174,7 +177,12 @@ async fn process_batch(
         // retry it would, and the next run would resume from the checkpoint).
         let mut written = false;
         for attempt in 0..3u64 {
-            if perm.set_many(entries.clone()).await {
+            let ok = if cfg.nx {
+                perm.set_many_nx(entries.clone()).await.is_some()
+            } else {
+                perm.set_many(entries.clone()).await
+            };
+            if ok {
                 written = true;
                 break;
             }
@@ -337,6 +345,7 @@ pub async fn main() -> Result<()> {
         concurrency: env_u64("BACKFILL_CONCURRENCY", 2) as usize,
         pause: Duration::from_millis(env_u64("BACKFILL_PAUSE_MS", 200)),
         pool: std::env::var("BACKFILL_POOL").unwrap_or_default(),
+        nx: crate::settings::final_repair()?,
     };
     debug!(network = %cfg.network, lwd = %config.lwd_addr, "permanent tier backfill source");
     info!(network = %cfg.network, tip = tip.height, ?cfg, "permanent tier backfill");
@@ -367,6 +376,7 @@ mod tests {
             concurrency: 2,
             pause: Duration::ZERO,
             pool: String::new(),
+            nx: false,
         }
     }
 
@@ -506,5 +516,33 @@ mod tests {
         assert_eq!(perm.len(), 101, "first batch plus the checkpoint");
         // Three attempts were made on the failing batch.
         assert_eq!(chain.range_calls.lock().unwrap().len(), 1 + 3);
+    }
+
+    #[tokio::test]
+    async fn with_final_repair_an_entry_already_there_stays() {
+        // The MGET answers "nothing" (as when the entry was written after it); with NX the
+        // write of the run around the entry does not replace it.
+        for nx in [false, true] {
+            let chain = Arc::new(FakeChain::new(5000));
+            let source = Arc::new(FakeChainSource(chain.clone()));
+            let perm = Arc::new(MemPermanent::default());
+            let key = permanent_block_key("testnet", "", 1005);
+            perm.put(&key, b"entry already there".to_vec());
+            perm.fail_reads
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut c = cfg(1000, 1009, 10);
+            c.nx = nx;
+            run(c, source, perm.clone()).await.unwrap();
+            let want = if nx {
+                Bytes::from_static(b"entry already there")
+            } else {
+                Bytes::from(chain.msg(1005))
+            };
+            assert_eq!(perm.get(&key), Some(want), "nx {nx}");
+            assert_eq!(
+                perm.get(&permanent_block_key("testnet", "", 1004)),
+                Some(Bytes::from(chain.msg(1004)))
+            );
+        }
     }
 }

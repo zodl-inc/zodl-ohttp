@@ -708,6 +708,7 @@ fn every_variable_is_read_through_the_configuration_source_and_classified() {
         "\"OHTTP_FAILOVER_REDIS\"",
         "\"OHTTP_FORWARD_RTT_PORT\"",
         "\"OHTTP_FORWARD_RTT_MAX_MS\"",
+        "\"OHTTP_TEST_PERMANENT_URL\"",
         "\"CI\"",
         "ALLOW_NO_STORE",
     ];

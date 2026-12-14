@@ -56,6 +56,90 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   `ohttp_lwd_tip_polls_total{network, result}`, `ohttp_lwd_tip_learned_total{network}` and
   `ohttp_lwd_backend_tip_lag_blocks{network, position}` (by position in the address list,
   never by address), and the event `below_ignored` of `ohttp_lwd_hedges_total`.
+- Stored final entries of another chain are repaired (`final_repair`, a tuning setting, on by
+  default). The permanent tier, the pinned tier and the blocks the cache tier trusts below the
+  index window are never invalidated by a reorg of the index, so when the backends move to
+  another chain deeper than the finality depth their entries of the old chain stay, and
+  wallets get block ranges that do not link; before, a block range that found such an entry
+  deleted it and wrote what the next fetch answered in its place, whichever backend that was.
+  Now:
+  - Only the repair replaces a stored final entry. Every other permanent tier write (the
+    request path's write-through and copy of final cache-tier blocks, the chain follower's
+    block writes and moves, a reorg's refetch included, the `backfill` command) goes only where
+    no entry is (`SET NX`); final blocks go to the cache tier that way too, none is put in the
+    in-memory LRU from a fetch, a reorg's invalidation leaves the cache tier's final blocks, and
+    a final cache tier block the index does not name is not served, not deleted, and reported;
+    a height once final stays final when the tip goes back. A `GetBlockRange`
+    that finds a stored final entry that does not chain to its neighbour deletes nothing: it
+    serves lightwalletd's blocks for the rest of the range as before, stores none of their final
+    ones (after any mismatch), drops the pair from the LRU and reports the lower height of the
+    pair with its pool filter to the chain follower (a key in the cache Redis, written only
+    when absent, at most every 10 s per process); such a mismatch is logged at warn at most
+    once a minute per network (counted every time). Entries that are not final are handled as
+    before.
+  - The follower's leader repairs on idle ticks, one batch of 100 heights per tick, walking down
+    from its indexed tip, after such a report and after a reorg of the index deeper than the
+    finality depth (fork point 100 or more below the old tip, or none found within the
+    walk-back, now also logged at warn as a chain switch). Every batch must be a complete
+    `prevHash` chain whose top block is the parent the batch above names, starting at the
+    indexed tip. A batch that finds stale entries changes them only after the heights involved
+    are fetched again through the follower's source and from every lightwalletd instance of the
+    request path on its own (one call per resolved address, no hedge, no retry, no other
+    address), each answering exactly the batch's blocks; otherwise nothing changes and the walk
+    ends (`blocked_disagreement` when an instance answered other blocks, never a repair by
+    majority, with that instance's address in `ohttp_final_repair_instance_disagreed`;
+    `unconfirmed` when one gave no complete answer). Before a batch changes anything, the
+    generation it owes other processes is recorded and the record confirmed, and a chain
+    switch's records are written and confirmed before its reorg invalidates anything. No walk starts before the leader's index is 10 blocks above the first tip it held, nor
+    10 blocks above the higher tip of the last chain switch (kept in memory too, and written
+    before any walk starts), so an index that one backend moves between two chains switches
+    again before it settles, as long as it stays less than 10 blocks on each. A walk-back that
+    stops at a missing index entry counts as a chain switch, except the retry of a reorg whose
+    refetch failed after its invalidation. The switch's tip counts only once the reorg's blocks
+    are written, and a reorg's invalidation is bounded like its refetch. While one instance of the request path's pool is on
+    another chain, a batch with stale entries does not confirm: the repair tries again every 5
+    minutes until every instance and the index agree (the instance named may be the correct
+    one when the index follows the other chain: check the indexed chain against the network
+    before fixing or removing an instance).
+  - At every final height a walk compares the permanent entries of at most 8 pool filters (the
+    unfiltered one, the reported one, then those seen), the cache tier's block entries and
+    height-validated answers and its index entry, and the pinned tree state. A stale permanent
+    entry of the unfiltered pool is replaced by the walk's block, other stale permanent and
+    pinned entries are deleted (only through the writer they were read through), a stale index
+    entry is rewritten with the walk's hash and the cached answers at its height deleted; store
+    commands carry at most 256 keys. The cache Redis is written first under the leader
+    lock, the other stores only after that or a check that the lock is still held. Nothing is
+    written to a read-only permanent store or to a pinned store that takes no writes; later
+    walks then go down to the lowest such height and compare its pool filters
+    (`{chain}final_kept`), and the first finished one that covers them and finds nothing stale
+    clears every process's LRU once (a marker naming every pool, after more than seven filters
+    were kept, is not released: every covering clean walk clears the LRUs until it expires, a
+    day after the last kept batch). A store
+    error, three batches in a row that do not link, a lost lock or a second answer that differs
+    end the walk and keep the report for a later one (5 minutes later at the earliest); a
+    finished walk deletes it. The walk ends after two batches in a row with no stale entry below the
+    reported height (or fork point), and 20000 below the tip at the latest; a deeper height is not walked. Once a
+    batch starts to change stored entries a generation key is changed (and read back, retried
+    every tick until it is), and every process clears its in-memory LRU when it sees the change
+    (within five ticks).
+  - `final_repair_min_backends` (default 2): while the request path's lightwalletd pool has
+    fewer distinct instances, the repair changes nothing (`result="insufficient_backends"`); the
+    request path keeps such entries and reports them as with any report.
+  - `final_repair_confirm_permits` (default 4): the repair's own lightwalletd permits for its
+    calls to one instance, which the request load neither takes nor sheds; a pool larger than
+    that is asked in chunks of that size, one chunk per idle tick, and a batch changes nothing
+    until every instance answered the same blocks.
+  - `final_repair_audit_hours` (default 6, `0` off): with no request pending, the leader walks
+    the whole repair depth once per period under the same rules (`trigger="audit"`), so stale
+    entries whose request was lost are found too.
+  - Metrics: `ohttp_block_cache_stale_final_total{network,tier,action}`,
+    `ohttp_final_repair_total{network,trigger,result}`, `ohttp_chain_deep_reorgs_total`,
+    `ohttp_block_cache_final_suspects_total`, `ohttp_local_cache_flushes_total`,
+    `ohttp_final_repair_instances{network}`,
+    `ohttp_final_repair_instance_disagreed{network,address}`,
+    `ohttp_final_repair_instance_unanswered{network,address}`.
+  - `final_repair = false` keeps the earlier behaviour (the deep reorg is still counted and
+    logged).
 - The version 2 envelope can carry the version 2 relay weights object: with
   `configs_v2_relay_weights_file` (a deployment setting, only with the version 2 key pair) the
   object that file holds goes into the envelope of every slot signed while it is read and its

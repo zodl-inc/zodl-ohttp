@@ -865,6 +865,9 @@ pub fn check_startup_parsers(omitted: &[&str]) -> Result<()> {
     crate::cache::FallbackHealth::from_env()?;
     crate::settings::check_pinned_range()?;
     crate::settings::chain_tip_stale_after()?;
+    crate::settings::final_repair_min_backends()?;
+    crate::settings::final_repair_audit_every()?;
+    crate::settings::final_repair_confirm_permits()?;
     crate::prefetch::PrefetchConfig::from_env()?;
     crate::settings::max_inflight_requests()?;
     crate::cache::startup_stores_wait_from_env()?;
