@@ -218,19 +218,20 @@ pub struct PinnedStale {
     pub present: u64,
     /// The heights whose entry names another block than the one given.
     pub heights: Vec<u64>,
-    /// The writer the entries were read through (its generation); None when they were read
-    /// from a store that is a read-only replica (they can only be counted).
+    /// The writer the entries were compared as (its generation: what it held, read through it
+    /// or from a copy whose values it vouched for); None when they were read from a store that
+    /// is a read-only replica (they can only be counted).
     pub writer: Option<u64>,
 }
 
 /// The pinned tree-state tier as the repair of final entries uses it (`final_repair`).
 pub trait PinnedTier: Send + Sync {
     /// The pinned entries at the heights of `blocks` (height, CompactBlock hash) whose tree
-    /// state names another block, read through the store pinned entries are written to, or
-    /// from the pinned store when that one is a read-only replica. None when a store did not
-    /// answer (or its role is not known): nothing can be decided.
+    /// state names another block, as the store pinned entries are written to holds them, or
+    /// read from the pinned store when that one is a read-only replica. None when a store did
+    /// not answer (or its role is not known): nothing can be decided.
     fn stale(&self, blocks: Vec<(u64, Vec<u8>)>) -> BoxFuture<'_, Option<PinnedStale>>;
-    /// Delete the entries `found` names, through the writer they were read through: Some(true)
+    /// Delete the entries `found` names, through the writer they were compared as: Some(true)
     /// when deleted, Some(false) when they were read from a read-only replica or the writer
     /// answers read-only (nothing deleted), None when that writer is no longer the one chosen
     /// or did not answer.

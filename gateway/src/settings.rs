@@ -232,6 +232,8 @@ pub const SETTINGS: &[Setting] = &[
     tuning("FINAL_REPAIR_MIN_BACKENDS", Int),
     tuning("FINAL_REPAIR_AUDIT_HOURS", Int),
     tuning("FINAL_REPAIR_CONFIRM_PERMITS", Int),
+    tuning("FINAL_REPAIR_PINNED_READ_CHUNK", Int),
+    tuning("FINAL_REPAIR_PINNED_READ_TIMEOUT_MS", Int),
     tuning("PREFETCH_TIP", Bool(Flag::Strict)),
     tuning("PREFETCH_BLOCK_TXS_MAX", Int),
     tuning("PREFETCH_TREE_STATE", Bool(Flag::Strict)),
@@ -388,6 +390,39 @@ pub fn final_repair_confirm_permits() -> Result<usize> {
                 ),
             },
             _ => crate::final_repair::DEFAULT_CONFIRM_PERMITS,
+        },
+    )
+}
+
+/// `FINAL_REPAIR_PINNED_READ_CHUNK` (default 25, 10 to 100): how many pinned entries one read
+/// of the repair asks for (`final_repair`).
+pub fn final_repair_pinned_read_chunk() -> Result<usize> {
+    Ok(
+        match crate::config_source::var("FINAL_REPAIR_PINNED_READ_CHUNK") {
+            Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
+                Ok(n) if (10..=100).contains(&n) => n,
+                _ => anyhow::bail!(
+                    "FINAL_REPAIR_PINNED_READ_CHUNK must be an integer from 10 to 100, got '{v}'"
+                ),
+            },
+            _ => crate::cache::DEFAULT_PINNED_REPAIR_READ_CHUNK,
+        },
+    )
+}
+
+/// `FINAL_REPAIR_PINNED_READ_TIMEOUT_MS` (default 3000, 100 to 10000): the bound of each pinned
+/// read of the repair; the whole pinned read of a batch is bounded by four of them
+/// (`final_repair`).
+pub fn final_repair_pinned_read_timeout() -> Result<std::time::Duration> {
+    Ok(
+        match crate::config_source::var("FINAL_REPAIR_PINNED_READ_TIMEOUT_MS") {
+            Ok(v) if !v.trim().is_empty() => match v.trim().parse::<u64>() {
+                Ok(n) if (100..=10_000).contains(&n) => std::time::Duration::from_millis(n),
+                _ => anyhow::bail!(
+                    "FINAL_REPAIR_PINNED_READ_TIMEOUT_MS must be an integer from 100 to 10000, got '{v}'"
+                ),
+            },
+            _ => crate::cache::DEFAULT_PINNED_REPAIR_READ_TIMEOUT,
         },
     )
 }
@@ -1059,6 +1094,16 @@ pub fn parsed_view() -> BTreeMap<String, String> {
         "final_repair_confirm_permits",
         final_repair_confirm_permits(),
     );
+    put(
+        &mut out,
+        "final_repair_pinned_read_chunk",
+        final_repair_pinned_read_chunk(),
+    );
+    put(
+        &mut out,
+        "final_repair_pinned_read_timeout",
+        final_repair_pinned_read_timeout(),
+    );
     put(&mut out, "pinned_range", check_pinned_range());
     put(
         &mut out,
@@ -1269,6 +1314,34 @@ mod tests {
         assert_eq!(permits("0"), None, "refused");
         assert_eq!(permits("65"), None, "refused");
         assert_eq!(audit("-1"), None, "refused");
+        let chunk = |v: &str| {
+            with_vars_in_force(&[("FINAL_REPAIR_PINNED_READ_CHUNK", v)], || {
+                super::final_repair_pinned_read_chunk().ok()
+            })
+        };
+        let read_timeout = |v: &str| {
+            with_vars_in_force(&[("FINAL_REPAIR_PINNED_READ_TIMEOUT_MS", v)], || {
+                super::final_repair_pinned_read_timeout().ok()
+            })
+        };
+        assert_eq!(
+            with_vars_in_force(&[], || super::final_repair_pinned_read_chunk().ok()),
+            Some(25)
+        );
+        assert_eq!(
+            with_vars_in_force(&[], || super::final_repair_pinned_read_timeout().ok()),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(chunk("10"), Some(10));
+        assert_eq!(chunk("9"), None, "refused");
+        assert_eq!(chunk("100"), Some(100));
+        assert_eq!(chunk("0"), None, "refused");
+        assert_eq!(chunk("101"), None, "refused");
+        assert_eq!(read_timeout("100"), Some(Duration::from_millis(100)));
+        assert_eq!(read_timeout("10000"), Some(Duration::from_secs(10)));
+        assert_eq!(read_timeout("99"), None, "refused");
+        assert_eq!(read_timeout("10001"), None, "refused");
+        assert_eq!(read_timeout("3s"), None, "refused");
     }
 
     use super::*;

@@ -145,6 +145,9 @@ thiserror = "2.0"
 
 # Response cache
 redis = { version = "0.25", features = ["tokio-comp", "connection-manager", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+# The repair's digest of a pinned entry (the SHA-1 Redis computes in a script); already in the
+# tree through redis.
+sha1_smol = "=1.0.1"
 
 # Secrets
 hex = "0.4"

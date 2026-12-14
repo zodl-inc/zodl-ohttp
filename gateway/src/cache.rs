@@ -122,6 +122,25 @@ const PINNED_BACKFILL_RESUME_CHECK: Duration = if cfg!(test) {
 /// Lower bound of the operation timeout on the separate pinned write store
 /// (REDIS_PINNED_WRITE_URL), which can be far away; the write is off the request path.
 const PINNED_REMOTE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// `FINAL_REPAIR_PINNED_READ_CHUNK` unset: pinned entries one read of the repair asks for.
+pub const DEFAULT_PINNED_REPAIR_READ_CHUNK: usize = 25;
+/// `FINAL_REPAIR_PINNED_READ_TIMEOUT_MS` unset: the bound of each such read.
+pub const DEFAULT_PINNED_REPAIR_READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// The whole pinned read of one repair batch is bounded by this many read timeouts.
+const PINNED_REPAIR_READ_BUDGET: u32 = 4;
+/// The SHA-1 (hex) of the value at each key, `""` where there is none: what the repair asks
+/// the store pinned entries are written to when it compares the values of a copy of it
+/// (`pinned_repair_values`). Any error of a `GET` (a key of another type, a command the user
+/// may not run) fails the script, so the entries are then read through the store, never taken
+/// as absent. Flagged as writing nothing, so a store that refuses writes (out of memory, too
+/// few replicas) still runs it; a store without script flags refuses it.
+const PINNED_DIGESTS: &str = r"#!lua flags=no-writes
+local out = {}
+for i, k in ipairs(KEYS) do
+  local v = redis.call('GET', k)
+  if v then out[i] = redis.sha1hex(v) else out[i] = '' end
+end
+return out";
 /// Cache key version: bump to orphan old entries on a format change.
 const KEY_VERSION: u32 = 4;
 /// Epoch refresh interval for per-request sync (seconds).
@@ -196,6 +215,10 @@ pub struct ResponseCache {
     /// Sapling activation; 0 = the range start). Below it the light wallet server has no tree
     /// state to answer with, so those heights are never fetched, and holes there are dropped.
     pinned_fill_from: u64,
+    /// Pinned entries one read of the repair asks for, and the bound of each such read
+    /// (`PinnedTier::stale`).
+    pinned_repair_chunk: usize,
+    pinned_repair_timeout: Duration,
     cache_redis_url: String,
     /// The other origins' security Redis (REPLAY_PEER_URLS); None in a single-origin deployment.
     replay_peers: Option<Arc<ReplayPeers>>,
@@ -3413,6 +3436,8 @@ impl ResponseCache {
             pinned_writer_lock: Default::default(),
             pinned_range: None,
             pinned_fill_from: 0,
+            pinned_repair_chunk: DEFAULT_PINNED_REPAIR_READ_CHUNK,
+            pinned_repair_timeout: DEFAULT_PINNED_REPAIR_READ_TIMEOUT,
             cache_redis_url: redis_url.to_string(),
             replay_peers: None,
             replicator: None,
@@ -3459,6 +3484,15 @@ impl ResponseCache {
                 false
             }
         }
+    }
+
+    /// How the repair of final entries reads the pinned tier (`FINAL_REPAIR_PINNED_READ_CHUNK`,
+    /// `FINAL_REPAIR_PINNED_READ_TIMEOUT_MS`): `chunk` entries per read, each read bounded by
+    /// `timeout`.
+    pub fn with_pinned_repair_read(mut self, chunk: usize, timeout: Duration) -> Self {
+        self.pinned_repair_chunk = chunk.max(1);
+        self.pinned_repair_timeout = timeout;
+        self
     }
 
     /// Attach the pinned tier (REDIS_PINNED_URL + PINNED_TREESTATE_RANGE), and optionally a
@@ -6702,11 +6736,245 @@ fn pinned_tree_state_block(response: &[u8], height: u64) -> Option<Vec<u8>> {
     hex::decode(ts.hash.trim()).ok().filter(|h| !h.is_empty())
 }
 
-/// The repair of final entries on the pinned tier (`final_repair`): entries are read from and
-/// deleted on the store they are written to (`pinned_writer_bound`), never on a read replica;
-/// while there is none that takes writes they are read from the pinned store and only counted.
-/// A pinned entry is written with `SET NX`, so nothing replaces one between its read and its
-/// deletion here.
+/// What one read of the repair got from a pinned store (`pinned_repair_read`).
+enum RepairRead<T> {
+    /// One value per key.
+    Answer(Vec<T>),
+    /// The store answered with an error (it refused the command).
+    Refused(String),
+    /// No complete answer, also after the retry; `timed_out`: the last attempt got no answer in
+    /// time (else its connection broke, or the answer was not one value per key).
+    Unanswered { timed_out: bool },
+}
+
+impl ResponseCache {
+    /// `keys` read from `conn` in chunks of `chunk`, each read bounded by `bound`: their values
+    /// (`MGET`), or with `digests` the SHA-1 of each (`PINNED_DIGESTS`). With `retry`, a chunk
+    /// that got no answer in time, or whose connection broke, is asked once more: after a
+    /// timeout on a new connection (an idle connection gone bad is replaced, `retire_quietly`; a
+    /// replacement already running is waited for, at most `bound`); with `retry`, a connection
+    /// whose last read timed out is replaced for the next caller too. Every chunk must answer
+    /// one value per key.
+    async fn pinned_repair_read<T: redis::FromRedisValue>(
+        &self,
+        conn: &Arc<StoreConn>,
+        keys: &[String],
+        chunk: usize,
+        digests: bool,
+        retry: bool,
+        bound: Duration,
+    ) -> RepairRead<T> {
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(chunk.max(1)) {
+            let mut retried = !retry;
+            loop {
+                let mut cmd = if digests {
+                    let mut c = redis::cmd("EVAL");
+                    c.arg(PINNED_DIGESTS).arg(chunk.len());
+                    c
+                } else {
+                    redis::cmd("MGET")
+                };
+                cmd.arg(chunk);
+                let generation = conn.generation();
+                let r = timeout(bound, cmd.query_async::<_, Vec<T>>(&mut conn.get())).await;
+                conn.observe_timed(&r);
+                let timed_out = match r {
+                    Ok(Ok(values)) if values.len() == chunk.len() => {
+                        out.extend(values);
+                        break;
+                    }
+                    Ok(Ok(_)) => return RepairRead::Unanswered { timed_out: false },
+                    Ok(Err(e)) if !(e.is_io_error() || e.is_connection_dropped()) => {
+                        return RepairRead::Refused(store_error(&e))
+                    }
+                    Ok(Err(_)) => false,
+                    Err(_) => true,
+                };
+                if timed_out && retry {
+                    conn.retire_quietly("timeout", generation);
+                }
+                if retried {
+                    return RepairRead::Unanswered { timed_out };
+                }
+                retried = true;
+                crate::health::record_cache_redis_timeout(
+                    &self.network,
+                    "pinned_repair_read_retry",
+                );
+                // A replacement of the connection asked (started here, by `observe_timed`, or
+                // by another caller) is waited for: the retry goes to the new connection. A
+                // broken one is reopened by the connection manager itself.
+                if conn.generation() == generation
+                    && conn.reconnecting()
+                    && !conn.wait_for_reconnect(generation, bound).await
+                {
+                    return RepairRead::Unanswered { timed_out };
+                }
+            }
+        }
+        RepairRead::Answer(out)
+    }
+
+    /// The values at `keys` read through `conn` (`pinned_repair_read`, with its retry). None
+    /// when it did not answer them all.
+    async fn pinned_repair_mget(
+        &self,
+        conn: &Arc<StoreConn>,
+        keys: &[String],
+    ) -> Option<Vec<Option<Vec<u8>>>> {
+        match self
+            .pinned_repair_read(
+                conn,
+                keys,
+                self.pinned_repair_chunk,
+                false,
+                true,
+                self.pinned_repair_timeout,
+            )
+            .await
+        {
+            RepairRead::Answer(values) => Some(values),
+            RepairRead::Refused(_) => {
+                crate::health::record_cache_redis_timeout(&self.network, "pinned_repair_error");
+                None
+            }
+            RepairRead::Unanswered { .. } => {
+                crate::health::record_cache_redis_timeout(&self.network, "pinned_repair_read");
+                None
+            }
+        }
+    }
+
+    /// `read`, the whole pinned read of one repair batch, bounded by PINNED_REPAIR_READ_BUDGET
+    /// read timeouts whatever its chunks and retries. None when it did not end in time.
+    async fn pinned_repair_bounded(
+        &self,
+        read: impl std::future::Future<Output = Option<Vec<Option<Vec<u8>>>>>,
+    ) -> Option<Vec<Option<Vec<u8>>>> {
+        match timeout(self.pinned_repair_timeout * PINNED_REPAIR_READ_BUDGET, read).await {
+            Ok(values) => values,
+            Err(_) => {
+                crate::health::record_cache_redis_timeout(&self.network, "pinned_repair_read");
+                None
+            }
+        }
+    }
+
+    /// The values at `keys` on `writer`, the store pinned entries are written to, for the repair to
+    /// compare. When the pinned store `read` is another store (REDIS_PINNED_WRITE_URL set: normally
+    /// a nearby read replica of the writer), the values are read from it, under the store timeout
+    /// (at most the repair's read timeout) and without a retry, and the writer is asked only for
+    /// the SHA-1 of each (`PINNED_DIGESTS`, in one read: a few bytes per entry instead of the
+    /// entry). A value of `read` is used only when it has the writer's digest; every other key the
+    /// writer has (absent from `read`, different there, in a chunk `read` did not answer, or `read`
+    /// is no copy of it) is read through the writer. So what is compared is what the writer holds
+    /// when it answered, as if it had all been read through it. A writer that refuses the digests,
+    /// or closes the connection on them, has every value read through it. None: the writer did not
+    /// answer (in time, or with values).
+    async fn pinned_repair_values(
+        &self,
+        read: &Arc<StoreConn>,
+        writer: &Arc<StoreConn>,
+        keys: &[String],
+    ) -> Option<Vec<Option<Vec<u8>>>> {
+        if Arc::ptr_eq(read, writer) {
+            return self.pinned_repair_mget(writer, keys).await;
+        }
+        let digests = match self
+            .pinned_repair_read::<String>(
+                writer,
+                keys,
+                keys.len(),
+                true,
+                true,
+                self.pinned_repair_timeout,
+            )
+            .await
+        {
+            RepairRead::Answer(digests) => digests,
+            RepairRead::Unanswered { timed_out: true } => {
+                crate::health::record_cache_redis_timeout(&self.network, "pinned_repair_read");
+                return None;
+            }
+            // A store that refuses the script, or closes the connection on it: every entry is
+            // read through it.
+            failed => {
+                crate::health::record_cache_redis_timeout(
+                    &self.network,
+                    "pinned_repair_digests_refused",
+                );
+                if crate::health::warn_due(&self.network, "pinned_repair_digests") {
+                    let error = match failed {
+                        RepairRead::Refused(e) => e,
+                        _ => "connection closed".to_string(),
+                    };
+                    warn!(network = %self.network, error = %error, "pinned write store refused the repair's digest script or closed the connection on it; reading the entries through it");
+                }
+                return self.pinned_repair_mget(writer, keys).await;
+            }
+        };
+        // Only the keys the writer has are read from `read`; after a chunk it did not answer,
+        // the rest go to the writer.
+        let wanted: Vec<usize> = (0..keys.len())
+            .filter(|i| !digests[*i].is_empty())
+            .collect();
+        let mut values: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        let mut differ = Vec::new();
+        let mut local_up = true;
+        for chunk in wanted.chunks(self.pinned_repair_chunk.max(1)) {
+            let local: Vec<Option<Vec<u8>>> = if local_up {
+                let chunk_keys: Vec<String> = chunk.iter().map(|i| keys[*i].clone()).collect();
+                match self
+                    .pinned_repair_read(
+                        read,
+                        &chunk_keys,
+                        chunk_keys.len(),
+                        false,
+                        false,
+                        self.redis_timeout.min(self.pinned_repair_timeout),
+                    )
+                    .await
+                {
+                    RepairRead::Answer(v) => v,
+                    _ => {
+                        crate::health::record_cache_redis_timeout(
+                            &self.network,
+                            "pinned_repair_local_read",
+                        );
+                        local_up = false;
+                        vec![None; chunk.len()]
+                    }
+                }
+            } else {
+                vec![None; chunk.len()]
+            };
+            for (i, local) in chunk.iter().zip(local) {
+                match local {
+                    Some(v) if sha1_smol::Sha1::from(&v).digest().to_string() == digests[*i] => {
+                        values[*i] = Some(v)
+                    }
+                    _ => differ.push(*i),
+                }
+            }
+        }
+        if !differ.is_empty() {
+            let keys: Vec<String> = differ.iter().map(|i| keys[*i].clone()).collect();
+            let fetched = self.pinned_repair_mget(writer, &keys).await?;
+            for (i, v) in differ.into_iter().zip(fetched) {
+                values[i] = v;
+            }
+        }
+        Some(values)
+    }
+}
+
+/// The repair of final entries on the pinned tier (`final_repair`): entries are compared as the
+/// store they are written to holds them (`pinned_writer_bound`; read from a nearby copy where
+/// the writer vouches for the copy's value, `pinned_repair_values`) and deleted on that store,
+/// never on a read replica; while there is none that takes writes they are read from the pinned
+/// store and only counted. A pinned entry is written with `SET NX`, so nothing replaces one
+/// between its read and its deletion here.
 impl crate::store::PinnedTier for ResponseCache {
     fn stale(
         &self,
@@ -6724,10 +6992,12 @@ impl crate::store::PinnedTier for ResponseCache {
             if blocks.is_empty() {
                 return Some(out);
             }
-            let (conn, op_timeout) = match self.pinned_writer_bound().await {
+            let keys: Vec<String> = blocks.iter().map(|(h, _)| self.pinned_key(*h)).collect();
+            let values = match self.pinned_writer_bound().await {
                 Some(w) => {
                     out.writer = Some(w.generation);
-                    (w.conn, self.pinned_write_timeout())
+                    self.pinned_repair_bounded(self.pinned_repair_values(&read, &w.conn, &keys))
+                        .await?
                 }
                 None => {
                     // No writer now: only a write target (the pinned store itself or a separate
@@ -6743,26 +7013,11 @@ impl crate::store::PinnedTier for ResponseCache {
                     target.observe_timed(&role);
                     match role {
                         Ok(Ok(v)) if crate::store_conn::parse_role(&v) == Some(false) => {
-                            (read, self.redis_timeout)
+                            self.pinned_repair_bounded(self.pinned_repair_mget(&read, &keys))
+                                .await?
                         }
                         _ => return None,
                     }
-                }
-            };
-            let keys: Vec<String> = blocks.iter().map(|(h, _)| self.pinned_key(*h)).collect();
-            let r = timeout(
-                op_timeout,
-                redis::cmd("MGET")
-                    .arg(&keys)
-                    .query_async::<_, Vec<Option<Vec<u8>>>>(&mut conn.get()),
-            )
-            .await;
-            conn.observe_timed(&r);
-            let values = match r {
-                Ok(Ok(values)) if values.len() == keys.len() => values,
-                _ => {
-                    crate::health::record_cache_redis_timeout(&self.network, "pinned_repair_read");
-                    return None;
                 }
             };
             for (i, (height, block)) in blocks.iter().enumerate() {
@@ -9575,6 +9830,8 @@ mod tests {
             pinned_writer_lock: Default::default(),
             pinned_range: None,
             pinned_fill_from: 0,
+            pinned_repair_chunk: DEFAULT_PINNED_REPAIR_READ_CHUNK,
+            pinned_repair_timeout: DEFAULT_PINNED_REPAIR_READ_TIMEOUT,
             cache_redis_url: "redis://127.0.0.1:6379".to_string(),
             replay_peers: None,
             replicator: None,
@@ -14243,6 +14500,555 @@ mod tests {
             .unwrap();
     }
 
+    /// A `GetTreeState` answer of `height` naming `block`, with a tree the size of a real
+    /// answer's (about 2.8 kB).
+    fn large_tree_state_of(height: u64, block: &[u8]) -> Vec<u8> {
+        let mut display = block.to_vec();
+        display.reverse();
+        let mut msg = prost::Message::encode_to_vec(&rpc_cache::TreeStateHead {
+            height,
+            hash: hex::encode(display),
+        });
+        prost::encoding::string::encode(5, &"0".repeat(2800), &mut msg);
+        let mut body = vec![0u8];
+        body.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+        body.extend_from_slice(&msg);
+        bincode::serialize(&crate::ohttp::InnerResponse {
+            status: 200,
+            headers: vec![("grpc-status".to_string(), "0".to_string())],
+            body,
+        })
+        .unwrap()
+    }
+
+    /// A far-away store for the repair's pinned reads: a proxy to database `db` of the test
+    /// store whose answers reach the client at `rate` bytes per second at most (`sent` counts
+    /// them). Connections accepted while their number is below `stall_below` stop answering
+    /// (an idle connection gone bad); those below `close_below` are closed at their next
+    /// request, and while `close_eval` is set every connection is closed at a request that
+    /// runs a script.
+    struct SlowStore {
+        url: String,
+        accepted: Arc<std::sync::atomic::AtomicUsize>,
+        stall_below: Arc<std::sync::atomic::AtomicUsize>,
+        close_below: Arc<std::sync::atomic::AtomicUsize>,
+        close_eval: Arc<AtomicBool>,
+        sent: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn slow_store(db: u8, rate: f64) -> SlowStore {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stall_below = Arc::new(AtomicUsize::new(0));
+        let close_below = Arc::new(AtomicUsize::new(0));
+        let close_eval = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (acc, stall, close, eval, total) = (
+            accepted.clone(),
+            stall_below.clone(),
+            close_below.clone(),
+            close_eval.clone(),
+            sent.clone(),
+        );
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let n = acc.fetch_add(1, Ordering::SeqCst);
+                let (stall, close, eval, total) =
+                    (stall.clone(), close.clone(), eval.clone(), total.clone());
+                tokio::spawn(async move {
+                    let Ok(server) =
+                        tokio::net::TcpStream::connect(crate::store::test_support::TEST_STORE)
+                            .await
+                    else {
+                        return;
+                    };
+                    let (mut cr, mut cw) = client.into_split();
+                    let (mut sr, mut sw) = server.into_split();
+                    let up = async {
+                        let mut buf = vec![0u8; 4096];
+                        loop {
+                            let k = match cr.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(k) => k,
+                            };
+                            let script = eval.load(Ordering::SeqCst)
+                                && buf[..k].windows(4).any(|w| w == b"EVAL");
+                            if n < close.load(Ordering::SeqCst)
+                                || script
+                                || sw.write_all(&buf[..k]).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    };
+                    let down = async {
+                        let mut buf = vec![0u8; 4096];
+                        loop {
+                            let k = match sr.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(k) => k,
+                            };
+                            if n < stall.load(Ordering::SeqCst) {
+                                continue;
+                            }
+                            tokio::time::sleep(Duration::from_secs_f64(k as f64 / rate)).await;
+                            if cw.write_all(&buf[..k]).await.is_err() {
+                                return;
+                            }
+                            total.fetch_add(k, Ordering::SeqCst);
+                        }
+                    };
+                    tokio::select! {
+                        _ = up => {}
+                        _ = down => {}
+                    }
+                });
+            }
+        });
+        SlowStore {
+            url: format!("redis://{addr}/{db}"),
+            accepted,
+            stall_below,
+            close_below,
+            close_eval,
+            sent,
+        }
+    }
+
+    /// A `StoreConn` to `url`.
+    async fn store_at(url: &str, store: &'static str, network: &str) -> Arc<StoreConn> {
+        StoreConn::connect(url, store, network.to_string(), Role::Any)
+            .await
+            .unwrap()
+    }
+
+    /// `SET` each `(height, value)` as a pinned entry of `cache` on `conn`.
+    async fn put_pinned(cache: &ResponseCache, conn: &Arc<StoreConn>, entries: &[(u64, Vec<u8>)]) {
+        let mut c = conn.get();
+        for (h, v) in entries {
+            let _: () = redis::cmd("SET")
+                .arg(cache.pinned_key(*h))
+                .arg(v)
+                .query_async(&mut c)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The pinned entries of `cache` at `heights` on `conn`.
+    async fn pinned_on(
+        cache: &ResponseCache,
+        conn: &Arc<StoreConn>,
+        heights: impl Iterator<Item = u64>,
+    ) -> Vec<Option<Vec<u8>>> {
+        let keys: Vec<String> = heights.map(|h| cache.pinned_key(h)).collect();
+        redis::cmd("MGET")
+            .arg(&keys)
+            .query_async(&mut conn.get())
+            .await
+            .unwrap()
+    }
+
+    /// With a separate write store, the repair compares the write store's values, reading them
+    /// from the pinned store where they are the same there: an entry stale on the write store
+    /// is found whatever the pinned store holds at its height (the same value, another one, or
+    /// none), one the write store does not have is not looked at, and the deletes go to the
+    /// write store only (nothing is written to the pinned store).
+    #[tokio::test]
+    async fn pinned_repair_compares_the_write_stores_values_and_deletes_there() {
+        use crate::store::PinnedTier;
+        let Some(conn) = required_redis().await else {
+            return;
+        };
+        let network = unique_network("pinned-repair-copy");
+        let mut cache = test_cache(conn, None, &network);
+        let base = format!("redis://{}", crate::store::test_support::TEST_STORE);
+        let far = slow_store(0, 1e9).await;
+        let writer = store_at(&far.url, "pinned_write", &network).await;
+        let local = store_at(&format!("{base}/1"), "pinned", &network).await;
+        cache.pinned_conn = Some(local.clone());
+        cache.pinned_write_conn.store(Some(writer.clone()));
+        cache.pinned_range = Some((1, u64::MAX));
+        let (right, wrong) = (vec![0x11u8; 32], vec![0x22u8; 32]);
+        let (r, w) = (
+            |h: u64| large_tree_state_of(h, &right),
+            |h: u64| large_tree_state_of(h, &wrong),
+        );
+        // 500 right on both, 501 stale on both, 502 stale on the writer only, 503 stale on the
+        // copy only, 504 stale and on the writer only, 505 on the copy only.
+        put_pinned(
+            &cache,
+            &writer,
+            &[
+                (500, r(500)),
+                (501, w(501)),
+                (502, w(502)),
+                (503, r(503)),
+                (504, w(504)),
+            ],
+        )
+        .await;
+        put_pinned(
+            &cache,
+            &local,
+            &[
+                (500, r(500)),
+                (501, w(501)),
+                (502, r(502)),
+                (503, w(503)),
+                (505, w(505)),
+            ],
+        )
+        .await;
+        let blocks: Vec<(u64, Vec<u8>)> = (500..=505).map(|h| (h, right.clone())).collect();
+
+        let before = far.sent.load(Ordering::SeqCst);
+        let refused =
+            || crate::health::redis_op_timeout_count(&network, "pinned_repair_digests_refused");
+        let found = cache.stale(blocks).await.unwrap();
+        assert_eq!(refused(), 0, "the digests were read");
+        assert_eq!(found.present, 5, "the writer's entries");
+        assert_eq!(found.heights, vec![501, 502, 504]);
+        assert!(found.writer.is_some(), "read through the writer");
+        // Of the writer's entries, only those the copy does not have the same (502, 503, 504)
+        // came from the writer; 500 and 501 came from the copy.
+        let entry = r(500).len();
+        let from_writer = far.sent.load(Ordering::SeqCst) - before;
+        assert!(
+            (3 * entry..4 * entry).contains(&from_writer),
+            "{from_writer} bytes from the writer, entries of {entry}"
+        );
+        assert_eq!(cache.delete(found).await, Some(true));
+        assert_eq!(
+            pinned_on(&cache, &writer, 500..=505).await,
+            vec![Some(r(500)), None, None, Some(r(503)), None, None],
+            "deleted on the writer"
+        );
+        assert_eq!(
+            pinned_on(&cache, &local, 500..=505).await,
+            vec![
+                Some(r(500)),
+                Some(w(501)),
+                Some(r(502)),
+                Some(w(503)),
+                None,
+                Some(w(505))
+            ],
+            "nothing written to the pinned store"
+        );
+        let keys: Vec<String> = (500..=505).map(|h| cache.pinned_key(h)).collect();
+        for c in [&writer, &local] {
+            let _: i64 = redis::cmd("DEL")
+                .arg(&keys)
+                .query_async(&mut c.get())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A slow write store (about 100 kB/s): a batch of 100 entries of real size (290 kB, about
+    /// 3 s in one read, longer than the 2 s bound a write store had) is read in chunks, each
+    /// well within its bound, and the stale ones are found and deleted.
+    #[tokio::test]
+    async fn pinned_repair_reads_a_slow_write_store_in_chunks() {
+        use crate::store::PinnedTier;
+        let Some(conn) = required_redis().await else {
+            return;
+        };
+        let network = unique_network("pinned-repair-slow");
+        let mut cache = test_cache(conn, None, &network);
+        cache.redis_timeout = Duration::from_millis(500);
+        // One bound for both halves below: a 25-entry chunk takes about 0.7 s of it, the whole
+        // batch in one read about 2.6 s or more.
+        cache.pinned_repair_timeout = Duration::from_millis(1500);
+        let slow = slow_store(0, 100_000.0).await;
+        let writer = store_at(&slow.url, "pinned", &network).await;
+        let direct = store_at(
+            &format!("redis://{}/0", crate::store::test_support::TEST_STORE),
+            "pinned",
+            &network,
+        )
+        .await;
+        cache.pinned_conn = Some(writer.clone());
+        cache.pinned_range = Some((1, u64::MAX));
+        let (right, wrong) = (vec![0x11u8; 32], vec![0x22u8; 32]);
+        let entries: Vec<(u64, Vec<u8>)> = (1000..1100)
+            .map(|h| {
+                let named = if h % 10 == 0 { &wrong } else { &right };
+                (h, large_tree_state_of(h, named))
+            })
+            .collect();
+        put_pinned(&cache, &direct, &entries).await;
+        let blocks: Vec<(u64, Vec<u8>)> = (1000..1100).map(|h| (h, right.clone())).collect();
+
+        let found = cache
+            .stale(blocks.clone())
+            .await
+            .expect("read within the bound");
+        assert_eq!(found.present, 100);
+        assert_eq!(found.heights, (1000..1100).step_by(10).collect::<Vec<_>>());
+        assert_eq!(cache.delete(found).await, Some(true));
+        let left = pinned_on(&cache, &direct, 1000..1100).await;
+        for (i, v) in left.iter().enumerate() {
+            assert_eq!(v.is_some(), i % 10 != 0, "{}", 1000 + i);
+        }
+        // The same batch (90 entries left) in one read, under the same bound: no answer in
+        // time, also when asked again.
+        cache.pinned_repair_chunk = 100;
+        assert_eq!(cache.stale(blocks).await, None);
+        let keys: Vec<String> = (1000..1100).map(|h| cache.pinned_key(h)).collect();
+        let _: i64 = redis::cmd("DEL")
+            .arg(&keys)
+            .query_async(&mut direct.get())
+            .await
+            .unwrap();
+    }
+
+    /// A connection to the write store that stopped answering (an idle connection gone bad),
+    /// or that was closed: the read is asked again on a new connection and the batch is
+    /// decided.
+    #[tokio::test]
+    async fn pinned_repair_asks_again_on_a_new_connection() {
+        use crate::store::PinnedTier;
+        let Some(conn) = required_redis().await else {
+            return;
+        };
+        let network = unique_network("pinned-repair-stall");
+        let mut cache = test_cache(conn, None, &network);
+        let slow = slow_store(0, 1e9).await;
+        let writer = store_at(&slow.url, "pinned", &network).await;
+        cache.pinned_conn = Some(writer.clone());
+        cache.pinned_range = Some((1, u64::MAX));
+        let (right, wrong) = (vec![0x11u8; 32], vec![0x22u8; 32]);
+        put_pinned(
+            &cache,
+            &writer,
+            &[
+                (700, tree_state_of(700, &right)),
+                (701, tree_state_of(701, &wrong)),
+            ],
+        )
+        .await;
+        let blocks = vec![(700, right.clone()), (701, right.clone())];
+        // Every connection open now stops answering.
+        slow.stall_below
+            .store(slow.accepted.load(Ordering::SeqCst), Ordering::SeqCst);
+        let before = crate::health::redis_op_timeout_count(&network, "pinned_repair_read_retry");
+
+        let opened = slow.accepted.load(Ordering::SeqCst);
+        let found = cache.stale(blocks.clone()).await.expect("asked again");
+        assert_eq!(found.heights, vec![701]);
+        assert!(
+            slow.accepted.load(Ordering::SeqCst) > opened,
+            "asked on a new connection"
+        );
+        assert_eq!(
+            crate::health::redis_op_timeout_count(&network, "pinned_repair_read_retry"),
+            before + 1
+        );
+        // The connection is closed at the next request.
+        slow.close_below
+            .store(slow.accepted.load(Ordering::SeqCst), Ordering::SeqCst);
+        let opened = slow.accepted.load(Ordering::SeqCst);
+        let again = cache.stale(blocks).await.expect("asked again");
+        assert_eq!(again, found);
+        assert!(slow.accepted.load(Ordering::SeqCst) > opened, "reopened");
+        assert_eq!(
+            crate::health::redis_op_timeout_count(&network, "pinned_repair_read_retry"),
+            before + 2
+        );
+        assert_eq!(cache.delete(found).await, Some(true));
+        assert_eq!(
+            pinned_on(&cache, &writer, 700..=701).await,
+            vec![Some(tree_state_of(700, &right)), None]
+        );
+        let _: i64 = redis::cmd("DEL")
+            .arg(cache.pinned_key(700))
+            .query_async(&mut writer.get())
+            .await
+            .unwrap();
+    }
+
+    /// The fallbacks of a separate write store: one that refuses the digest script (or a `GET`
+    /// in it), or closes the connection on it, has every entry read from it; a pinned store
+    /// that does not answer has the entries read from the write store; either way the batch is
+    /// decided as through the write store. A write store that does not answer the script ends
+    /// the batch undecided, without the fallback.
+    #[tokio::test]
+    async fn pinned_repair_falls_back_to_the_write_store() {
+        use crate::store::PinnedTier;
+        let Some(conn) = required_redis().await else {
+            return;
+        };
+        let network = unique_network("pinned-repair-fallback");
+        let mut cache = test_cache(conn.clone(), None, &network);
+        cache.redis_timeout = Duration::from_millis(500);
+        let base = crate::store::test_support::TEST_STORE;
+        // A user of the test store that may not run scripts.
+        let user = format!("noscript-{network}");
+        let _: () = redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&user)
+            .arg("on")
+            .arg("nopass")
+            .arg("~*")
+            .arg("&*")
+            .arg("+@all")
+            .arg("-@scripting")
+            .query_async(&mut conn.clone())
+            .await
+            .unwrap();
+        let no_get = format!("noget-{network}");
+        let _: () = redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&no_get)
+            .arg("on")
+            .arg("nopass")
+            .arg("~*")
+            .arg("&*")
+            .arg("+@all")
+            .arg("-get")
+            .query_async(&mut conn.clone())
+            .await
+            .unwrap();
+        let refusing = store_at(
+            &format!("redis://{user}:x@{base}/0"),
+            "pinned_write",
+            &network,
+        )
+        .await;
+        let writer = store_at(&format!("redis://{base}/0"), "pinned_write", &network).await;
+        let stalled = slow_store(1, 1e9).await;
+        let local = store_at(&stalled.url, "pinned", &network).await;
+        cache.pinned_conn = Some(local.clone());
+        cache.pinned_range = Some((1, u64::MAX));
+        let (right, wrong) = (vec![0x11u8; 32], vec![0x22u8; 32]);
+        put_pinned(
+            &cache,
+            &writer,
+            &[
+                (800, large_tree_state_of(800, &right)),
+                (801, large_tree_state_of(801, &wrong)),
+            ],
+        )
+        .await;
+        put_pinned(
+            &cache,
+            &local,
+            &[
+                (800, large_tree_state_of(800, &wrong)),
+                (801, large_tree_state_of(801, &right)),
+            ],
+        )
+        .await;
+        let blocks = vec![
+            (800, right.clone()),
+            (801, right.clone()),
+            (802, right.clone()),
+        ];
+
+        let refused =
+            || crate::health::redis_op_timeout_count(&network, "pinned_repair_digests_refused");
+        cache.pinned_write_conn.store(Some(refusing));
+        let found = cache
+            .stale(blocks.clone())
+            .await
+            .expect("read through the writer");
+        assert_eq!((found.present, found.heights), (2, vec![801]));
+        assert_eq!(refused(), 1, "the script was refused");
+
+        // A user that may run the script but not its `GET`: the same, never "absent".
+        cache.pinned_write_conn.store(Some(
+            store_at(
+                &format!("redis://{no_get}:x@{base}/0"),
+                "pinned_write",
+                &network,
+            )
+            .await,
+        ));
+        let found = cache
+            .stale(blocks.clone())
+            .await
+            .expect("read through the writer");
+        assert_eq!((found.present, found.heights), (2, vec![801]));
+        assert_eq!(refused(), 2, "the script failed");
+
+        // A write store that closes the connection on the script: the same.
+        let closing = slow_store(0, 1e9).await;
+        closing.close_eval.store(true, Ordering::SeqCst);
+        cache
+            .pinned_write_conn
+            .store(Some(store_at(&closing.url, "pinned_write", &network).await));
+        let found = cache
+            .stale(blocks.clone())
+            .await
+            .expect("read through the writer");
+        assert_eq!((found.present, found.heights.clone()), (2, vec![801]));
+        assert_eq!(refused(), 3, "the connection was closed on the script");
+        assert_eq!(cache.delete(found).await, Some(true), "deleted through it");
+        assert_eq!(
+            pinned_on(&cache, &writer, 800..=801).await,
+            vec![Some(large_tree_state_of(800, &right)), None]
+        );
+        put_pinned(&cache, &writer, &[(801, large_tree_state_of(801, &wrong))]).await;
+
+        // The pinned store stops answering.
+        stalled
+            .stall_below
+            .store(stalled.accepted.load(Ordering::SeqCst), Ordering::SeqCst);
+        cache.pinned_write_conn.store(Some(writer.clone()));
+        // One entry per read: after the first chunk the pinned store did not answer, the next
+        // is not asked there.
+        cache.pinned_repair_chunk = 1;
+        let before = crate::health::redis_op_timeout_count(&network, "pinned_repair_local_read");
+        let found = cache.stale(blocks).await.expect("read through the writer");
+        assert_eq!((found.present, found.heights.clone()), (2, vec![801]));
+        assert_eq!(
+            crate::health::redis_op_timeout_count(&network, "pinned_repair_local_read"),
+            before + 1
+        );
+        assert_eq!(cache.delete(found).await, Some(true));
+        assert_eq!(
+            pinned_on(&cache, &writer, 800..=801).await,
+            vec![Some(large_tree_state_of(800, &right)), None]
+        );
+
+        let _: () = redis::cmd("ACL")
+            .arg("DELUSER")
+            .arg(&user)
+            .arg(&no_get)
+            .query_async(&mut conn.clone())
+            .await
+            .unwrap();
+        // A write store that does not answer the script: no fallback within the bound, the
+        // batch is not decided.
+        let silent = slow_store(0, 1e9).await;
+        cache
+            .pinned_write_conn
+            .store(Some(store_at(&silent.url, "pinned_write", &network).await));
+        silent.stall_below.store(usize::MAX, Ordering::SeqCst);
+        cache.pinned_repair_timeout = Duration::from_millis(300);
+        let unanswered = crate::health::redis_op_timeout_count(&network, "pinned_repair_read");
+        let refused_before = refused();
+        put_pinned(&cache, &writer, &[(801, large_tree_state_of(801, &wrong))]).await;
+        assert_eq!(cache.stale(vec![(801, right.clone())]).await, None);
+        assert_eq!(
+            crate::health::redis_op_timeout_count(&network, "pinned_repair_read"),
+            unanswered + 1
+        );
+        assert_eq!(refused(), refused_before, "no fallback on a timeout");
+
+        let mut c = conn;
+        drop_network_keys(&mut c, &network).await;
+        let mut l = store_at(&format!("redis://{base}/1"), "pinned", &network)
+            .await
+            .get();
+        drop_network_keys(&mut l, &network).await;
+    }
+
     /// The cache tier's write where no entry is, on a real store: an entry stays, and nothing is
     /// written under another epoch.
     #[tokio::test]
@@ -14448,6 +15254,108 @@ mod tests {
             let mut p = ConnectionManager::new(client).await.unwrap();
             drop_network_keys(&mut p, &network).await;
         }
+    }
+
+    /// The whole repair with the pinned tier on a far-away write store (about 40 kB/s, a
+    /// batch of its entries would take about 7 s to read) and a nearby copy of it as the
+    /// pinned store: the walk ends `done`, not `store_error`, the old chain's pinned entries
+    /// are deleted on the write store, the others stay, and nothing is written to the copy.
+    #[tokio::test]
+    async fn a_chain_switch_is_repaired_with_a_far_away_pinned_write_store() {
+        use crate::block_cache::test_support::FakeChain;
+        use crate::block_cache::PoolKeys;
+        use crate::chain::test_support::FakeChainSource;
+        use crate::chain::{ChainFollower, Outcome};
+        let Some(conn) = required_redis().await else {
+            return;
+        };
+        let network = unique_network("final-repair-pinned");
+        let mut cache = test_cache(conn.clone(), None, &network);
+        let slow = slow_store(0, 40_000.0).await;
+        let writer = store_at(&slow.url, "pinned_write", &network).await;
+        let base = format!("redis://{}", crate::store::test_support::TEST_STORE);
+        let local = store_at(&format!("{base}/1"), "pinned", &network).await;
+        cache.pinned_conn = Some(local.clone());
+        cache.pinned_write_conn.store(Some(writer.clone()));
+        cache.pinned_range = Some((500, 1000));
+        let chain = Arc::new(FakeChain::new(990));
+        chain.reorg_from(700, 1);
+        // Entries of the chain the backends left (700 to 799) and of the common part (600 to
+        // 699), on both stores.
+        let entries: Vec<(u64, Vec<u8>)> = (600..800)
+            .map(|h| (h, large_tree_state_of(h, &chain.hash_at(h))))
+            .collect();
+        let direct = store_at(&format!("{base}/0"), "pinned", &network).await;
+        put_pinned(&cache, &direct, &entries).await;
+        put_pinned(&cache, &local, &entries).await;
+        let f = ChainFollower::new(
+            Arc::new(cache.clone()),
+            Arc::new(FakeChainSource(chain.clone())),
+            None,
+            Arc::new(PoolKeys::default()),
+            network.clone(),
+        )
+        .with_pinned(Arc::new(cache.clone()))
+        .with_block_source(Arc::new(crate::block_cache::test_support::FakeLwd::new(
+            chain.clone(),
+        )))
+        .with_final_repair(true);
+        assert_eq!(f.tick().await, Outcome::Cold { tip: 990 });
+        for _ in 0..12 {
+            assert_eq!(f.tick().await, Outcome::Idle);
+        }
+        chain.set_tip(1000);
+        assert!(matches!(f.tick().await, Outcome::Advanced { .. }));
+        chain.reorg_from(700, 0);
+        assert!(matches!(f.tick().await, Outcome::Reorg { .. }));
+        chain.set_tip(1000 + crate::final_repair::SETTLE_BLOCKS);
+        assert!(matches!(f.tick().await, Outcome::Advanced { .. }));
+        let mut ended = false;
+        for _ in 0..20 {
+            assert_eq!(f.tick().await, Outcome::Idle);
+            if !f.repair().walking()
+                && cache
+                    .lock_holder(crate::final_repair::suspect_key(&cache.chain_prefix()))
+                    .await
+                    == Some(None)
+            {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "the walk ended");
+        let result = |r| {
+            ["reorg", "mismatch", "audit"]
+                .into_iter()
+                .map(|t| crate::health::final_repair_count(&network, t, r))
+                .sum::<u64>()
+        };
+        assert_eq!(result("store_error"), 0);
+        assert!(result("done") >= 1, "a walk finished");
+        assert_eq!(
+            crate::health::stale_final_count(&network, "pinned", "removed"),
+            100
+        );
+        let on_writer = pinned_on(&cache, &direct, 600..800).await;
+        for (i, v) in on_writer.iter().enumerate() {
+            let h = 600 + i as u64;
+            assert_eq!(v.is_some(), h < 700, "{h} on the write store");
+        }
+        assert!(
+            slow.sent.load(Ordering::SeqCst) < 100_000,
+            "digests from the write store, not the {} entries",
+            entries.len()
+        );
+        let on_local = pinned_on(&cache, &local, 600..800).await;
+        assert!(
+            on_local.iter().all(Option::is_some),
+            "the copy is untouched"
+        );
+
+        let mut c = conn;
+        drop_network_keys(&mut c, &network).await;
+        let mut l = local.get();
+        drop_network_keys(&mut l, &network).await;
     }
 }
 
