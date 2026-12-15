@@ -356,7 +356,8 @@ pub fn chain_tip_stale_after() -> Result<std::time::Duration> {
 
 /// `FINAL_REPAIR` (default on, `0` turns it off): the chain follower's leader repairs stored
 /// final entries of another chain, and request paths never delete or overwrite a final entry
-/// (`final_repair`).
+/// (`final_repair`; the one exception is a permanent `GetTransaction` entry whose bound block
+/// the tier no longer holds, `rpc_cache`).
 pub fn final_repair() -> Result<bool> {
     crate::prefetch::parse_flag(
         "FINAL_REPAIR",

@@ -395,7 +395,7 @@ impl FetchedBlock {
 /// Whether `height` is known not to be final: both known, and not final against `tip` nor
 /// against the highest tip seen before (`highest`): a height once final stays so when the tip
 /// goes back (a backend behind on another chain).
-fn known_not_final_since(height: Option<u64>, tip: Option<&Tip>, highest: u64) -> bool {
+pub(crate) fn known_not_final_since(height: Option<u64>, tip: Option<&Tip>, highest: u64) -> bool {
     matches!((height, tip), (Some(h), Some(t))
         if h.saturating_add(crate::store::PERMANENT_DEPTH) > t.height.max(highest))
 }

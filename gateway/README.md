@@ -195,7 +195,20 @@ chain state:
 - Blocks (`GetBlockRange` per block, `GetBlock`, `GetBlockNullifiers`) are served only while
   their hash matches the index; final blocks can live in the permanent tier
   (`PERMANENT_REDIS_URL`). `GetTreeState`, mined `GetTransaction` and `GetSubtreeRoots` entries
-  are validated against the index the same way. Tip-scoped answers (`GetLightdInfo`,
+  are validated against the index the same way. A `GetTransaction` answer mined 100 or more
+  below the tip also goes to the permanent tier, bound to the tier's block at its height,
+  when that block lists the transaction (so a transparent-only transaction, which an
+  unfiltered block leaves out, stays in the cache tier only), and is served from there when the
+  cache tier has no current entry (waiting at most 500 ms for it), while that block and the
+  index still name the block it was bound to (with no index entry, only below the index
+  window): a repaired height stops serving the transactions of the block it replaced, and a
+  gateway whose permanent store takes writes deletes them when it reads them. Remote read
+  origins with a replicated permanent store serve them from their replica. Final answers found
+  in the cache tier are copied there, once per key and at most four at a time per process. Only
+  the canonical form of the request is kept there (`POST`, `application/grpc`, a `TxFilter`
+  holding only the 32-byte txid), so a transaction has one entry. At most 4 GiB of such
+  answers are written (`perm:{network}:txbytes:v1` counts them, reserved before each write and
+  returned when the budget was passed or an entry was already there). Tip-scoped answers (`GetLightdInfo`,
   `GetLatestTreeState`, `GetAddressUtxos*`) are keyed by the tip hash; a `GetLatestTreeState`
   answer is stored and served only when its height and hash are that tip, a `GetLightdInfo`
   answer only when its `blockHeight` is at least the tip height (no hash to compare: an
@@ -423,7 +436,7 @@ trace ids are never labels. `network` is `NETWORK`.
 | `ohttp_cache_redis_connected` | `network` | Cache Redis connection. |
 | `ohttp_security_redis_connected` | `network` | Security Redis PING (0 also when not configured). |
 | `ohttp_redis_op_timeout_total` | `network, operation` | Redis operation timeouts. |
-| `ohttp_cache_requests_total` | `network, rpc, result` | Cache lookups by result. Also counts answers not stored: `not_positioned`, `not_indexed`. The pinned backfill and sweep count under `rpc="GetTreeState"` (see `PINNED_BACKFILL_WORKERS` in CONFIG.md), among them `pinned_fetch_detached`: a sweep fill was abandoned while one of its upstream calls was in flight (the call runs to its end, its answer unused). |
+| `ohttp_cache_requests_total` | `network, rpc, result` | Cache lookups by result. Also counts answers not stored: `not_positioned`, `not_indexed`. With a permanent tier, `GetTransaction` also counts `permanent_hit` (a lookup the cache tier could not answer, served from the permanent tier: counted instead of its `miss`, `validated_stale` or `unvalidated`). Lookups are then `hit` + `permanent_hit` + `miss` + `validated_stale` + `unvalidated` (the hit ratio is `hit` + `permanent_hit` over those); every other result is an extra event: `permanent_stale` (a permanent entry not served because the tier's block or the index at its height names another block, counted with the lookup's own result), `permanent_promoted` (after a cache tier `hit`: the final answer copied to the permanent tier) and, for every positioned answer to a miss of a canonical request, its finality: `not_final` (also with no fresh tip, or below the tier's floor), or `final_stored`, `final_present` (an entry was there), `final_read_only` (the tier is a read-only replica), `final_unconfirmed` (the tier's block at its height does not list the txid or is missing, the index names another block, or it has no entry inside the index window), `final_full` (the budget is spent, or its counter is unreadable), `final_error`. The pinned backfill and sweep count under `rpc="GetTreeState"` (see `PINNED_BACKFILL_WORKERS` in CONFIG.md), among them `pinned_fetch_detached`: a sweep fill was abandoned while one of its upstream calls was in flight (the call runs to its end, its answer unused). |
 | `ohttp_cache_tip_mismatch_total` | `network, rpc, phase` | Tip-scoped answers not at the tip of their key: `store` (not cached), `store_behind` (an answer without a chain position from an instance whose known tip is below the tip of its key: not cached, nor is the end of a per-entry `GetSubtreeRoots` list remembered for that tip; see `LWD_TIP_AWARE`), `lookup` (a stored entry deleted and fetched again; the request counts as a miss above). |
 | `ohttp_cache_tip_height` | `network` | Tip height known to the cache. |
 | `ohttp_local_cache_total` | `network, result` | In-process LRU `hit`, `miss`, `oversized`. |

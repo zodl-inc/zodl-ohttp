@@ -159,6 +159,19 @@ pub fn permanent_block_key(network: &str, pool: &str, height: u64) -> String {
     format!("perm:{network}:block:v1:{pool}:{height}")
 }
 
+/// The permanent tier key of a final `GetTransaction` answer: `perm:{network}:tx:v1:{hash}`,
+/// where `hash` is the hash of the request the cache tier keys it by (`rpc_cache`). No backend
+/// host, epoch or policy hash, as for blocks.
+pub fn permanent_tx_key(network: &str, request_hash: &str) -> String {
+    format!("perm:{network}:tx:v1:{request_hash}")
+}
+
+/// The permanent tier counter of the bytes its `GetTransaction` answers take
+/// ([`permanent_tx_key`]): `perm:{network}:txbytes:v1`.
+pub fn permanent_tx_bytes_key(network: &str) -> String {
+    format!("perm:{network}:txbytes:v1")
+}
+
 /// The permanent tier (a disk-backed Redis-protocol store): final blocks, no TTL, never evicted.
 /// Fail-open like the cache: errors read as misses and dropped writes.
 pub trait PermanentStore: Send + Sync {
@@ -209,6 +222,11 @@ pub trait PermanentStore: Send + Sync {
     fn writable(&self) -> bool {
         true
     }
+    /// `INCRBY key delta`: the new value, None when not answered (or a read-only replica, or a
+    /// store without counters).
+    fn incr_by(&self, _key: String, _delta: i64) -> BoxFuture<'_, Option<i64>> {
+        Box::pin(async { None })
+    }
 }
 
 /// What [`PinnedTier::stale`] found.
@@ -256,6 +274,11 @@ pub trait CacheStore: Send + Sync {
     fn chain_prefix(&self) -> String;
     /// The in-memory tip.
     fn tip_cell(&self) -> &TipCell;
+    /// The permanent tier final `GetTransaction` answers are kept in, and its lowest height
+    /// (`rpc_cache`); None without one.
+    fn permanent_tier(&self) -> Option<(&dyn PermanentStore, u64)> {
+        None
+    }
     /// Values for `keys`, in order.
     fn mget(&self, keys: Vec<String>) -> BoxFuture<'_, Vec<Option<Bytes>>>;
     /// [`Self::mget`] that tells an error from misses: None when the store did not answer.
@@ -621,6 +644,8 @@ pub(crate) mod test_support {
         pub fail_fenced_del_once: Mutex<Option<String>>,
         /// `epoch_current` answers that the epoch moved on.
         pub epoch_moved: std::sync::atomic::AtomicBool,
+        /// [`CacheStore::permanent_tier`].
+        pub permanent: std::sync::OnceLock<(Arc<dyn PermanentStore>, u64)>,
     }
 
     impl Default for MemStore {
@@ -649,6 +674,7 @@ pub(crate) mod test_support {
                 fenced_del_unanswered_once: Mutex::new(None),
                 fail_fenced_del_once: Mutex::new(None),
                 epoch_moved: std::sync::atomic::AtomicBool::new(false),
+                permanent: std::sync::OnceLock::new(),
             }
         }
     }
@@ -707,6 +733,9 @@ pub(crate) mod test_support {
         }
         fn tip_cell(&self) -> &TipCell {
             &self.tip
+        }
+        fn permanent_tier(&self) -> Option<(&dyn PermanentStore, u64)> {
+            self.permanent.get().map(|(p, min)| (p.as_ref(), *min))
         }
         fn mget(&self, keys: Vec<String>) -> BoxFuture<'_, Vec<Option<Bytes>>> {
             Box::pin(async move {
@@ -1140,6 +1169,10 @@ pub(crate) mod test_support {
         pub dels_before_failing: Mutex<Option<usize>>,
         /// Runs once after the next `del_checked` (another process takes a lock, say).
         pub after_del: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// `incr_by` gives no answer (and changes nothing).
+        pub fail_incr: std::sync::atomic::AtomicBool,
+        /// `set_nx` is applied and gives no answer (a reply lost after the write).
+        pub set_nx_unanswered: std::sync::atomic::AtomicBool,
     }
 
     impl MemPermanent {
@@ -1228,6 +1261,12 @@ pub(crate) mod test_support {
                     return Some(false);
                 }
                 data.insert(key, value);
+                if self
+                    .set_nx_unanswered
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return None;
+                }
                 Some(true)
             })
         }
@@ -1247,6 +1286,26 @@ pub(crate) mod test_support {
         }
         fn writable(&self) -> bool {
             !self.replica.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn incr_by(&self, key: String, delta: i64) -> BoxFuture<'_, Option<i64>> {
+            Box::pin(async move {
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.is_down()
+                    || !self.writable()
+                    || self.fail_incr.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return None;
+                }
+                let mut data = self.data.lock().unwrap();
+                let now = data
+                    .get(&key)
+                    .map(|v| std::str::from_utf8(v).ok()?.parse::<i64>().ok())
+                    .unwrap_or(Some(0))?
+                    + delta;
+                data.insert(key, Bytes::from(now.to_string()));
+                Some(now)
+            })
         }
     }
 

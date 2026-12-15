@@ -35,6 +35,12 @@
 //!   blocks for the rest of its range, stores none of the final ones, and reports the lower
 //!   height of the pair (`block_cache`). A value read from a store before an LRU flush is not
 //!   admitted after it.
+//! - **Transactions**: the permanent tier's final `GetTransaction` answers (`rpc_cache`) are
+//!   bound to the hash of the tier's unfiltered block at their height and served only while
+//!   that block and the index name it, so replacing a block here stops serving every
+//!   transaction bound to the old one; the walk does not visit them. They are the one final
+//!   entry a request path deletes: a writer that reads one whose bound block the tier and the
+//!   index no longer name (and agree on) deletes it, and the next answer takes its place.
 //! - **Who**: only the chain follower's leader, one batch of [`REPAIR_BATCH`] heights per idle
 //!   tick (the tick pause bounds the rate), walking down from its indexed tip.
 //! - **Trust**: an entry is replaced only by a block that is on the follower's indexed chain

@@ -922,9 +922,16 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
         }
         _ => None,
     };
+    // Final GetTransaction answers live in the permanent tier too (rpc_cache), bound to its
+    // block at their height.
+    let cache_state = match (cache_state, &permanent_store) {
+        (Some(c), Some(p)) => Some(c.with_permanent_tx(p.clone(), permanent_min_height)),
+        (c, _) => c,
+    };
 
     // FINAL_REPAIR (default on): the follower's leader repairs stored final entries of another
-    // chain; request paths never delete or overwrite a final entry (final_repair.rs).
+    // chain; request paths never delete or overwrite a final entry (final_repair.rs), except a
+    // permanent GetTransaction entry whose bound block the tier no longer holds (rpc_cache).
     let final_repair = settings::final_repair()?;
     // FINAL_REPAIR_MIN_BACKENDS (default 2) and FINAL_REPAIR_AUDIT_HOURS (default 6, 0 off).
     let final_repair_min_backends = settings::final_repair_min_backends()?;

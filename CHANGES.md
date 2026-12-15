@@ -21,6 +21,32 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- With a permanent tier (`PERMANENT_REDIS_URL`), a `GetTransaction` answer for a transaction
+  mined 100 or more blocks below the tip is also kept there, under the hash of the request (no
+  epoch, policy or backend in the key), so it outlives a cache flush and reaches every gateway
+  that reads that store or a replica of it, remote read origins included. It is written only
+  by a gateway whose store takes writes, only where no entry is, bound to the tier's block at
+  its height and only when that block lists the transaction and the index names that block;
+  a transparent-only transaction, which the unfiltered block leaves out, stays in the cache
+  tier only. It is read when the cache tier has no current entry (for at most 500 ms) and served
+  only while the tier's block and the index at its height name the block it was bound to (with
+  no index entry, only below the index window), at a height not above the tip and not known
+  not to be final, as an answer positioned there. After the final-entry repair replaced a
+  block, its transactions are no longer served, and a gateway whose store takes writes deletes
+  them when it reads them. Final answers found in the cache tier are copied there off the
+  request path, once per key and at most four at a time per process. Only the canonical form
+  of the request (`POST`, `application/grpc`, a `TxFilter` holding only the 32-byte txid) is
+  kept there, so a transaction has one entry. At most 4 GiB of these answers are written
+  (counted under `perm:{network}:txbytes:v1`, reserved before each write and returned when the
+  budget was passed or an entry was already there); an epoch bump does not remove them
+  (CONFIG.md). New `ohttp_cache_requests_total` results for `GetTransaction`: `permanent_hit`
+  (instead of the lookup's `miss`, `validated_stale` or `unvalidated`), and as extra events:
+  `permanent_stale` (with the lookup's result), `permanent_promoted` (after a cache tier
+  `hit`), and the finality of every positioned answer to a miss of a canonical request
+  (`not_final`, `final_stored`, `final_present`, `final_read_only`, `final_unconfirmed`,
+  `final_full`, `final_error`). A
+  permanent read that runs out of time counts `perm_tx_read_timeout` in
+  `ohttp_redis_op_timeout_total`.
 - A `GetAddressUtxos` or `GetAddressUtxosStream` request with `maxEntries` 0 and more than 16
   distinct addresses (`lwd_utxo_split_addresses`, `0` off) is sent to the lightwalletd
   instances of `LWD_ENDPOINTS` as requests of at most 16 addresses each, at most 4 of them at
