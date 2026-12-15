@@ -40,6 +40,23 @@
 //!   another fork at the same height). An entry that does not match (written by an older
 //!   gateway) is deleted on read and fetched again.
 //!
+//! - **Final transactions** (`GetTransaction` answers mined at least
+//!   [`PERMANENT_DEPTH`](crate::store::PERMANENT_DEPTH) below a fresh tip) are also kept in the
+//!   permanent tier when one is attached ([`CacheStore::permanent_tier`]), under
+//!   [`permanent_tx_key`] (the request's hash, no epoch or policy), so they outlive a flush and
+//!   reach every gateway that reads that store or a replica of it. Such an entry is bound to the
+//!   permanent tier's block at its height: it is written only where no entry is (`SET NX`), only
+//!   on a store that takes writes, only when that block (unfiltered pool) lists the requested
+//!   txid and the index, where it has the height, names the same block, and only while the
+//!   tier's `GetTransaction` bytes stay under [`PERMANENT_TX_BUDGET_BYTES`]. It is read when the
+//!   cache tier has no current entry, and served only while that block and the index still name
+//!   the block it was bound to, at a height not known not to be final, as an answer positioned
+//!   at that height. The final-entry repair replaces the permanent blocks and rewrites the index
+//!   of another chain, so a repaired height stops serving every transaction bound to the old
+//!   block at once; a store that takes writes then deletes such an entry when it reads it with
+//!   the block and the index agreeing, and the next answer takes its place. Final answers found
+//!   in the cache tier are copied there too, off the request path.
+//!
 //! Values are bincode `InnerResponse`s (validated ones behind a small header). The keys sit
 //! under the epoch/version/policy prefix, so an epoch bump or a policy change still flushes.
 //! The Redis plumbing (connections, pinned tier, replay, epoch) is `cache::ResponseCache`,
@@ -47,7 +64,10 @@
 
 use crate::block_cache::CompactBlockHead;
 use crate::ohttp::InnerResponse;
-use crate::store::{hash_is_current, index_key, CacheStore, Tip, Validity, INDEX_WINDOW};
+use crate::store::{
+    hash_is_current, index_key, is_final, permanent_block_key, permanent_tx_bytes_key,
+    permanent_tx_key, CacheStore, Tip, Validity, INDEX_WINDOW,
+};
 use bytes::Bytes;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -57,6 +77,16 @@ use tracing::debug;
 pub const MAX_CACHEABLE_SIZE: usize = 8 * 1024 * 1024;
 /// Safety expiry of tip-scoped entries; they are dead after the next block anyway.
 pub const TIP_SCOPED_TTL_SECS: u64 = 600;
+/// The permanent tier takes no more `GetTransaction` answers once the bytes they take there
+/// reach this (4 GiB): [`permanent_tx_bytes_key`] counts them, reserved before each write and
+/// returned when the budget was passed or an entry was already there (never on a deletion).
+pub const PERMANENT_TX_BUDGET_BYTES: u64 = 4 << 30;
+/// A `GetTransaction` miss waits at most this long for the permanent tier (then it is a miss).
+pub const PERMANENT_TX_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Promotions ([`promote`]) one process runs at once; further ones are skipped.
+pub const PROMOTION_PERMITS: usize = 4;
+/// Keys a process remembers having tried to promote (the set is cleared when full).
+pub const PROMOTION_TRIED_KEYS: usize = 4096;
 
 const RPC_PREFIX: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/";
 
@@ -89,6 +119,39 @@ struct LightdInfoHead {
 struct RawTransactionHead {
     #[prost(uint64, tag = "2")]
     height: u64,
+}
+
+/// The transactions of a CompactBlock: height 2, hash 3, vtx 7.
+#[derive(Clone, PartialEq, prost::Message)]
+struct CompactBlockTxids {
+    #[prost(uint64, tag = "2")]
+    height: u64,
+    #[prost(bytes, tag = "3")]
+    hash: Vec<u8>,
+    #[prost(message, repeated, tag = "7")]
+    vtx: Vec<CompactTxId>,
+}
+
+/// CompactTx: txid 2.
+#[derive(Clone, PartialEq, prost::Message)]
+struct CompactTxId {
+    #[prost(bytes, tag = "2")]
+    txid: Vec<u8>,
+}
+
+/// Where a `GetTransaction` request's answer lives in the permanent tier: its key and the
+/// requested txid.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PermanentTx {
+    pub key: String,
+    txid: Vec<u8>,
+}
+
+/// Neither the txid nor the key is printed (nothing about a transaction is logged).
+impl std::fmt::Debug for PermanentTx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PermanentTx(..)")
+    }
 }
 
 /// Where a validated entry's (height, hash) comes from.
@@ -138,6 +201,8 @@ pub struct CacheMiss {
     /// once the answer is there (`lwd_endpoints::AnsweredTip`); None when it is not known. A
     /// tip-scoped answer without a chain position is not stored when this is below [`Self::tip`].
     pub backend_tip: Option<u64>,
+    /// A `GetTransaction` request with a permanent tier attached: where a final answer goes.
+    pub permanent: Option<PermanentTx>,
 }
 
 pub enum CacheLookup {
@@ -392,7 +457,9 @@ pub async fn validated_entry_validity(
     Some(hash_is_current(hash, height, index_hash.as_deref(), tip))
 }
 
-/// Look `method path body` up in `store`. Records `ohttp_cache_requests_total`.
+/// Look `method path body` up in `store`. Records `ohttp_cache_requests_total`. (The request
+/// path uses [`lookup_promoting`].)
+#[cfg(test)]
 pub async fn lookup(
     store: &dyn CacheStore,
     network: &str,
@@ -401,6 +468,73 @@ pub async fn lookup(
     path: &str,
     body: &[u8],
 ) -> CacheLookup {
+    lookup_promoting(store, network, method, content_type, path, body)
+        .await
+        .0
+}
+
+/// A final `GetTransaction` answer found in the cache tier, to be copied to the permanent tier
+/// ([`promote`], with the answer the lookup returned).
+pub struct Promotion {
+    permanent: PermanentTx,
+    height: u64,
+}
+
+impl Promotion {
+    /// The permanent tier key it goes to.
+    pub fn key(&self) -> &str {
+        &self.permanent.key
+    }
+}
+
+/// What bounds the promotions of one process: each key is tried once (until
+/// [`PROMOTION_TRIED_KEYS`] keys were tried, then the set starts again), and at most
+/// [`PROMOTION_PERMITS`] run at once (none waits for a permit: it is skipped, and tried again on
+/// a later hit).
+pub struct PromotionGate {
+    tried: parking_lot::Mutex<std::collections::HashSet<String>>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for PromotionGate {
+    fn default() -> Self {
+        Self::new(PROMOTION_PERMITS)
+    }
+}
+
+impl PromotionGate {
+    pub fn new(permits: usize) -> Self {
+        Self {
+            tried: Default::default(),
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(permits)),
+        }
+    }
+
+    /// A permit for promoting `key` now, None when it was tried already or none is free.
+    pub fn admit(&self, key: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let mut tried = self.tried.lock();
+        if tried.contains(key) {
+            return None;
+        }
+        let permit = self.permits.clone().try_acquire_owned().ok()?;
+        if tried.len() >= PROMOTION_TRIED_KEYS {
+            tried.clear();
+        }
+        tried.insert(key.to_string());
+        Some(permit)
+    }
+}
+
+/// `lookup`, and for a final `GetTransaction` answer found in the cache tier while the
+/// permanent tier takes writes, what [`promote`] copies there.
+pub async fn lookup_promoting(
+    store: &dyn CacheStore,
+    network: &str,
+    method: &str,
+    content_type: &str,
+    path: &str,
+    body: &[u8],
+) -> (CacheLookup, Option<Promotion>) {
     let rpc = crate::health::normalize_rpc_name(path, method);
     let tip = store.tip_cell().get();
     let epoch = store.epoch().await;
@@ -416,11 +550,17 @@ pub async fn lookup(
     let (key, ttl, validate, key_tip) = match pol {
         Policy::Bypass => {
             crate::health::record_cache_request(network, &rpc, "bypass");
-            return CacheLookup::Bypass;
+            return (CacheLookup::Bypass, None);
         }
         Policy::Validated { key, source } => (key, None, Some(source), None),
         Policy::Immutable { key } => (key, None, None, None),
         Policy::TipScoped { key } => (key, Some(TIP_SCOPED_TTL_SECS), None, tip.clone()),
+    };
+    let permanent = match validate {
+        Some(HashSource::Index) if store.permanent_tier().is_some() => {
+            permanent_tx(network, method, content_type, path, body)
+        }
+        _ => None,
     };
     let is_grpc = path.starts_with(RPC_PREFIX);
     let miss = |result: &str| {
@@ -436,50 +576,387 @@ pub async fn lookup(
             pinned_height: None,
             tip: key_tip.clone(),
             backend_tip: None,
+            permanent: permanent.clone(),
         })
     };
 
-    let Some(value) = store
+    let value = store
         .mget(vec![key.clone()])
         .await
         .into_iter()
         .next()
-        .flatten()
-    else {
+        .flatten();
+    if value.is_none() {
         debug!(path, epoch, network, "cache miss");
-        return miss("miss");
-    };
+    }
     let Some(source) = validate else {
+        let Some(value) = value else {
+            return (miss("miss"), None);
+        };
         if let Some(t) = &key_tip {
             if !tip_scoped_entry_matches(path, &value, t) {
                 // Not at the tip of its key (left by an older gateway): fetched again.
                 store.del(vec![key.clone()]).await;
                 crate::health::record_cache_tip_mismatch(network, &rpc, "lookup");
-                return miss("miss");
+                return (miss("miss"), None);
             }
         }
         crate::health::record_cache_request(network, &rpc, "hit");
-        return CacheLookup::Hit(value.to_vec());
+        return (CacheLookup::Hit(value.to_vec()), None);
     };
-    let Some(validity) = validated_entry_validity(store, &value, tip.as_ref()).await else {
-        store.del(vec![key.clone()]).await;
-        return miss("miss");
+    let found = match value {
+        Some(value) => validated_value(store, &key, &value, tip.as_ref()).await,
+        None => Err("miss"),
     };
-    let Some((height, _, payload)) = decode_validated(&value) else {
-        return miss("miss");
-    };
-    match validity {
-        Validity::Current => {
+    match found {
+        Ok((height, payload)) => {
             debug!(path, height, source = ?source, network, "validated cache hit");
             crate::health::record_cache_request(network, &rpc, "hit");
-            CacheLookup::Hit(payload.to_vec())
+            let promotion = permanent
+                .filter(|_| promotable(store, height))
+                .map(|permanent| Promotion { permanent, height });
+            (CacheLookup::Hit(payload), promotion)
         }
-        Validity::Stale => {
-            store.del(vec![key.clone()]).await;
-            miss("validated_stale")
+        Err(result) => {
+            if let Some(p) = &permanent {
+                let read = tokio::time::timeout(
+                    PERMANENT_TX_READ_TIMEOUT,
+                    permanent_lookup(store, network, &rpc, p),
+                )
+                .await;
+                match read {
+                    Ok(Some(payload)) => {
+                        debug!(path, network, "permanent tier hit");
+                        crate::health::record_cache_request(network, &rpc, "permanent_hit");
+                        return (CacheLookup::Hit(payload), None);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        crate::health::record_cache_redis_timeout(network, "perm_tx_read_timeout")
+                    }
+                }
+            }
+            (miss(result), None)
         }
-        Validity::Unknown => miss("unvalidated"),
     }
+}
+
+/// The payload of the validated entry `value` stored under `key`, with its height, when it is
+/// current; else the miss result (a stale or undecodable entry is deleted, as before).
+async fn validated_value(
+    store: &dyn CacheStore,
+    key: &str,
+    value: &[u8],
+    tip: Option<&Tip>,
+) -> Result<(u64, Vec<u8>), &'static str> {
+    let Some(validity) = validated_entry_validity(store, value, tip).await else {
+        store.del(vec![key.to_string()]).await;
+        return Err("miss");
+    };
+    let Some((height, _, payload)) = decode_validated(value) else {
+        return Err("miss");
+    };
+    match validity {
+        Validity::Current => Ok((height, payload.to_vec())),
+        Validity::Stale => {
+            store.del(vec![key.to_string()]).await;
+            Err("validated_stale")
+        }
+        Validity::Unknown => Err("unvalidated"),
+    }
+}
+
+/// The permanent tier place of a `GetTransaction` request by txid; None for any other request.
+/// Only the canonical form is kept there (`POST`, content type `application/grpc` without
+/// parameters as the cache tier compares it, a body that is one uncompressed frame of a
+/// `TxFilter` holding only its 32-byte `hash`), so a transaction has one permanent entry: the
+/// other forms of the same request stay in the cache tier.
+fn permanent_tx(
+    network: &str,
+    method: &str,
+    content_type: &str,
+    path: &str,
+    body: &[u8],
+) -> Option<PermanentTx> {
+    if path.strip_prefix(RPC_PREFIX) != Some("GetTransaction")
+        || method != "POST"
+        || !content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/grpc")
+    {
+        return None;
+    }
+    // One uncompressed frame of 34 bytes: field 3, length 32, the txid.
+    let txid = body.strip_prefix(&[0, 0, 0, 0, 34, 0x1a, 0x20][..])?;
+    (txid.len() == 32).then(|| PermanentTx {
+        key: permanent_tx_key(
+            network,
+            &framed_hash("POST", "application/grpc", path, body),
+        ),
+        txid: txid.to_vec(),
+    })
+}
+
+/// The same 32-byte hash in either byte order (block hashes and txids travel in both).
+fn same_hash(a: &[u8], b: &[u8]) -> bool {
+    !a.is_empty() && a.len() == b.len() && (a == b || a.iter().eq(b.iter().rev()))
+}
+
+/// Whether a final `GetTransaction` answer at `height` found in the cache tier is worth copying
+/// to the permanent tier: one that takes writes, at or above its floor, final against a fresh
+/// tip.
+fn promotable(store: &dyn CacheStore, height: u64) -> bool {
+    let Some((perm, min_height)) = store.permanent_tier() else {
+        return false;
+    };
+    perm.writable()
+        && height >= min_height
+        && store.tip_cell().get().is_some_and(|t| is_final(height, &t))
+}
+
+/// Read the permanent tier entry of `p` and return its answer when it may be served: it decodes,
+/// its height is at or above the tier's floor and not known not to be final, its answer is
+/// positioned at that height, and the tier's block at that height (unfiltered pool) and the
+/// index both name the block it was bound to (with no index entry, only below the index
+/// window), at a height not above a fresh tip. An entry naming another block is counted
+/// (`permanent_stale`); a store that takes writes deletes it when the block and the index agree
+/// with each other (the repair has replaced that block), so the next answer can take its place.
+/// Fail-open: an error reads as a miss.
+async fn permanent_lookup(
+    store: &dyn CacheStore,
+    network: &str,
+    rpc: &str,
+    p: &PermanentTx,
+) -> Option<Vec<u8>> {
+    let (perm, min_height) = store.permanent_tier()?;
+    let value = perm.mget(vec![p.key.clone()]).await.into_iter().next()??;
+    let (height, hash, payload) = decode_validated(&value)?;
+    let tip = store.tip_cell().get();
+    if height < min_height
+        || tip.as_ref().is_some_and(|t| height > t.height)
+        || crate::block_cache::known_not_final_since(
+            Some(height),
+            tip.as_ref(),
+            store.tip_cell().highest(),
+        )
+    {
+        return None;
+    }
+    let positioned = bincode::deserialize::<InnerResponse>(payload)
+        .ok()
+        .and_then(|r| chain_position(HashSource::Index, &r))
+        .is_some_and(|(h, _)| h == height);
+    if !positioned {
+        return None;
+    }
+    let (block, index) = futures_util::join!(
+        perm.mget_checked(vec![permanent_block_key(network, "", height)]),
+        store.mget_checked(vec![index_key(&store.chain_prefix(), height)]),
+    );
+    let block_hash = block?
+        .into_iter()
+        .next()
+        .flatten()
+        .and_then(|b| CompactBlockHead::decode(&b[..]).ok())
+        .filter(|b| b.height == height && !b.hash.is_empty())?
+        .hash;
+    let index_hash = index?.into_iter().next().flatten();
+    if index_hash.is_none()
+        && !tip
+            .as_ref()
+            .is_some_and(|t| height.saturating_add(INDEX_WINDOW) < t.height)
+    {
+        // No index entry inside the window: the block alone does not vouch for it.
+        return None;
+    }
+    let bound_to_block = same_hash(hash, &block_hash);
+    if bound_to_block && index_hash.as_ref().is_none_or(|i| same_hash(hash, i)) {
+        return Some(payload.to_vec());
+    }
+    crate::health::record_cache_request(network, rpc, "permanent_stale");
+    let references_agree = index_hash
+        .as_ref()
+        .is_none_or(|i| same_hash(&block_hash, i));
+    if !bound_to_block && references_agree && perm.writable() {
+        // Deleted only if it is still the entry judged stale: a gateway that deleted it and
+        // stored the next answer in between keeps that one, except in the moment between this
+        // read and the `DEL`, which costs only a rewrite by the next answer.
+        let again = perm
+            .mget(vec![p.key.clone()])
+            .await
+            .into_iter()
+            .next()
+            .flatten();
+        if again.as_deref() == Some(&value[..]) {
+            perm.del_checked(vec![p.key.clone()]).await;
+        }
+    }
+    None
+}
+
+/// What [`permanent_put`] did with a final answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermanentPut {
+    /// Not final against a fresh tip (or no fresh tip, or below the tier's floor): not offered.
+    NotFinal,
+    /// Written.
+    Stored,
+    /// An entry was there already (`SET NX`).
+    Present,
+    /// The tier is a read-only replica: nothing is written.
+    ReadOnly,
+    /// The tier's block at its height does not list the txid, is missing, or the index names
+    /// another block (or has no entry inside its window): not written.
+    Unconfirmed,
+    /// The tier's `GetTransaction` bytes reached [`PERMANENT_TX_BUDGET_BYTES`].
+    Full,
+    /// A store did not answer.
+    Error,
+}
+
+impl PermanentPut {
+    /// The `ohttp_cache_requests_total` result of an answer to a miss.
+    fn result(self) -> &'static str {
+        match self {
+            Self::NotFinal => "not_final",
+            Self::Stored => "final_stored",
+            Self::Present => "final_present",
+            Self::ReadOnly => "final_read_only",
+            Self::Unconfirmed => "final_unconfirmed",
+            Self::Full => "final_full",
+            Self::Error => "final_error",
+        }
+    }
+}
+
+/// Write the `GetTransaction` answer `response` (bincode `InnerResponse`, as the backend sent it)
+/// mined at `height` to the permanent tier under `p` when it is final against a fresh tip, at or
+/// above the tier's floor, the tier takes writes, the tier's block at that height (unfiltered
+/// pool) lists the requested txid, the index names that block (or, with no index entry, the
+/// height is below the index window) and its bytes fit in the budget (reserved first). The entry
+/// is bound to that block's hash and written only where no entry is (`SET NX`).
+async fn permanent_put(
+    store: &dyn CacheStore,
+    network: &str,
+    p: &PermanentTx,
+    height: u64,
+    response: &[u8],
+) -> PermanentPut {
+    let Some((perm, min_height)) = store.permanent_tier() else {
+        return PermanentPut::NotFinal;
+    };
+    let Some(tip) = store.tip_cell().get() else {
+        return PermanentPut::NotFinal;
+    };
+    if height < min_height || !is_final(height, &tip) {
+        return PermanentPut::NotFinal;
+    }
+    if !perm.writable() {
+        return PermanentPut::ReadOnly;
+    }
+    let budget_key = permanent_tx_bytes_key(network);
+    let (found, index) = futures_util::join!(
+        perm.mget_checked(vec![
+            permanent_block_key(network, "", height),
+            budget_key.clone()
+        ]),
+        store.mget_checked(vec![index_key(&store.chain_prefix(), height)]),
+    );
+    let (Some(found), Some(index)) = (found, index) else {
+        return PermanentPut::Error;
+    };
+    let mut found = found.into_iter();
+    let (block, used) = (found.next().flatten(), found.next().flatten());
+    let Some(block) = block
+        .and_then(|b| CompactBlockTxids::decode(&b[..]).ok())
+        .filter(|b| b.height == height && !b.hash.is_empty())
+    else {
+        return PermanentPut::Unconfirmed;
+    };
+    let indexed = match index.into_iter().next().flatten() {
+        Some(i) => same_hash(&block.hash, &i),
+        None => height.saturating_add(INDEX_WINDOW) < tip.height,
+    };
+    if !indexed || !block.vtx.iter().any(|t| same_hash(&t.txid, &p.txid)) {
+        return PermanentPut::Unconfirmed;
+    }
+    let value = encode_validated(height, &block.hash, response);
+    // Signed: a refund that lands after an operator deleted the counter leaves it below 0.
+    let Some(used) = used.map_or(Some(0), |u| {
+        std::str::from_utf8(&u).ok()?.parse::<i64>().ok()
+    }) else {
+        return PermanentPut::Full;
+    };
+    if used >= PERMANENT_TX_BUDGET_BYTES as i64 {
+        return PermanentPut::Full;
+    }
+    // Reserve the bytes first, so concurrent writers never pass the budget together; returned
+    // when the budget was passed or an entry was already there (best effort: a lost refund only
+    // leaves the budget smaller), kept when the `SET NX` was not answered (it may have
+    // written).
+    let len = value.len() as i64;
+    let Some(total) = perm.incr_by(budget_key.clone(), len).await else {
+        return if perm.writable() {
+            PermanentPut::Error
+        } else {
+            PermanentPut::ReadOnly
+        };
+    };
+    if total > PERMANENT_TX_BUDGET_BYTES as i64 {
+        perm.incr_by(budget_key, -len).await;
+        return PermanentPut::Full;
+    }
+    let written = perm.set_nx(p.key.clone(), Bytes::from(value)).await;
+    if written == Some(false) {
+        perm.incr_by(budget_key, -len).await;
+    }
+    match written {
+        Some(true) => PermanentPut::Stored,
+        Some(false) => PermanentPut::Present,
+        None if !perm.writable() => PermanentPut::ReadOnly,
+        None => PermanentPut::Error,
+    }
+}
+
+/// Copy the final `GetTransaction` answer `response` found in the cache tier
+/// ([`lookup_promoting`]) to the permanent tier, unless an entry is there already. Counted
+/// `permanent_promoted` when written.
+pub async fn promote(store: &dyn CacheStore, network: &str, promotion: Promotion, response: &[u8]) {
+    let Some((perm, _)) = store.permanent_tier() else {
+        return;
+    };
+    let p = &promotion.permanent;
+    if perm
+        .mget(vec![p.key.clone()])
+        .await
+        .into_iter()
+        .next()
+        .flatten()
+        .is_some()
+        || !should_admit(response, true)
+    {
+        return;
+    }
+    if permanent_put(store, network, p, promotion.height, response).await == PermanentPut::Stored {
+        crate::health::record_cache_request(network, "GetTransaction", "permanent_promoted");
+    }
+}
+
+/// The permanent tier key of the `GetTransaction` request `body` (`POST`, `application/grpc`).
+#[cfg(test)]
+pub(crate) fn test_permanent_tx_key(network: &str, body: &[u8]) -> String {
+    permanent_tx(
+        network,
+        "POST",
+        "application/grpc",
+        &format!("{RPC_PREFIX}GetTransaction"),
+        body,
+    )
+    .expect("a GetTransaction by txid")
+    .key
 }
 
 /// The write path of a shared upstream call (`singleflight::OnComplete`) for the miss ticket
@@ -498,13 +975,33 @@ pub fn on_answer(
 
 /// Store `response` (bincode `InnerResponse`) under the miss ticket.
 pub async fn store(store: &dyn CacheStore, network: &str, miss: CacheMiss, response: &[u8]) {
+    let permanent = miss.permanent.clone();
+    let rpc = miss.rpc.clone();
+    let Some(height) = store_cache_tier(store, network, miss, response).await else {
+        return;
+    };
+    if let Some(p) = &permanent {
+        // A final transaction also goes to the permanent tier, after the cache tier.
+        let put = permanent_put(store, network, p, height, response).await;
+        crate::health::record_cache_request(network, &rpc, put.result());
+    }
+}
+
+/// The cache tier half of [`store`]: the height of a validated answer with a chain position
+/// (whether the cache tier took it or not), else None.
+async fn store_cache_tier(
+    store: &dyn CacheStore,
+    network: &str,
+    miss: CacheMiss,
+    response: &[u8],
+) -> Option<u64> {
     let path = miss.path.as_str();
     if !should_admit(response, miss.is_grpc) {
         debug!(
             path,
             network, "response not admitted to cache (non-success)"
         );
-        return;
+        return None;
     }
     if let Some(tip) = &miss.tip {
         if !tip_scoped_entry_matches(path, response, tip) {
@@ -513,7 +1010,7 @@ pub async fn store(store: &dyn CacheStore, network: &str, miss: CacheMiss, respo
                 network, "not cached: the answer is not at the tip of its key"
             );
             crate::health::record_cache_tip_mismatch(network, &miss.rpc, "store");
-            return;
+            return None;
         }
         // An answer without a chain position of its own (`GetAddressUtxos`, a `GetSubtreeRoots`
         // `subtree_cache` cannot key) reflects the tip of the instance that gave it: one known to
@@ -525,23 +1022,23 @@ pub async fn store(store: &dyn CacheStore, network: &str, miss: CacheMiss, respo
                 network, "not cached: the instance that answered is behind the tip of its key"
             );
             crate::health::record_cache_tip_mismatch(network, &miss.rpc, "store_behind");
-            return;
+            return None;
         }
     }
+    let mut positioned = None;
     let value: Vec<u8> = match miss.validate {
         None => response.to_vec(),
         Some(source) => {
-            let Ok(resp) = bincode::deserialize::<InnerResponse>(response) else {
-                return;
-            };
+            let resp = bincode::deserialize::<InnerResponse>(response).ok()?;
             let Some((height, mut hash)) = chain_position(source, &resp) else {
                 debug!(
                     path,
                     network, "not cached: no chain position (mempool or undecodable)"
                 );
                 crate::health::record_cache_request(network, &miss.rpc, "not_positioned");
-                return;
+                return None;
             };
+            positioned = Some(height);
             if hash.is_empty() {
                 let index_hash = store
                     .mget(vec![index_key(&store.chain_prefix(), height)])
@@ -562,7 +1059,7 @@ pub async fn store(store: &dyn CacheStore, network: &str, miss: CacheMiss, respo
                                 height, network, "not cached: no index entry inside the window"
                             );
                             crate::health::record_cache_request(network, &miss.rpc, "not_indexed");
-                            return;
+                            return positioned;
                         }
                     }
                 }
@@ -574,6 +1071,7 @@ pub async fn store(store: &dyn CacheStore, network: &str, miss: CacheMiss, respo
         .set(miss.key, Bytes::from(value), miss.ttl, Some(miss.epoch))
         .await;
     debug!(path, epoch = miss.epoch, network, "cache write");
+    positioned
 }
 
 /// The vendored lightwalletd protocol files (`proto/lightwalletd`, see its README) and a
@@ -1250,5 +1748,620 @@ mod tests {
         let other = frame(b"\x0a\x03t1d");
         through_flights(&s, &p, &other, None).await;
         lookup_hit(&s, &p, &other).await;
+    }
+}
+
+/// Final `GetTransaction` answers in the permanent tier.
+#[cfg(test)]
+mod permanent_tx_tests {
+    use super::*;
+    use crate::health::cache_request_count;
+    use crate::store::test_support::{MemPermanent, MemStore};
+    use crate::store::PermanentStore;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    const CT: &str = "application/grpc";
+    const TIP: u64 = 10_000;
+    /// Final and inside the index window: the index has it.
+    const H: u64 = 9_500;
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct RawTransaction {
+        #[prost(bytes, tag = "1")]
+        data: Vec<u8>,
+        #[prost(uint64, tag = "2")]
+        height: u64,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct TxFilter {
+        #[prost(bytes, tag = "3")]
+        hash: Vec<u8>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct CompactTx {
+        #[prost(uint64, tag = "1")]
+        index: u64,
+        #[prost(bytes, tag = "2")]
+        txid: Vec<u8>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct CompactBlock {
+        #[prost(uint64, tag = "2")]
+        height: u64,
+        #[prost(bytes, tag = "3")]
+        hash: Vec<u8>,
+        #[prost(bytes, tag = "4")]
+        prev_hash: Vec<u8>,
+        #[prost(message, repeated, tag = "7")]
+        vtx: Vec<CompactTx>,
+    }
+
+    fn frame(msg: &[u8]) -> Vec<u8> {
+        crate::block_cache::grpc_frame(msg).to_vec()
+    }
+
+    fn path() -> String {
+        format!("{RPC_PREFIX}GetTransaction")
+    }
+
+    fn txid(n: u8) -> Vec<u8> {
+        vec![n; 32]
+    }
+
+    fn request(txid: &[u8]) -> Vec<u8> {
+        frame(
+            &TxFilter {
+                hash: txid.to_vec(),
+            }
+            .encode_to_vec(),
+        )
+    }
+
+    /// The backend's answer for a transaction mined at `height`.
+    fn answer(height: u64) -> Vec<u8> {
+        bincode::serialize(&InnerResponse {
+            status: 200,
+            headers: vec![
+                ("content-type".to_string(), CT.to_string()),
+                ("grpc-status".to_string(), "0".to_string()),
+            ],
+            body: frame(
+                &RawTransaction {
+                    data: vec![0x55; 300],
+                    height,
+                }
+                .encode_to_vec(),
+            ),
+        })
+        .unwrap()
+    }
+
+    fn block_hash(height: u64, fork: u8) -> Vec<u8> {
+        let mut h = vec![fork; 32];
+        h[..8].copy_from_slice(&height.to_be_bytes());
+        h
+    }
+
+    /// The permanent tier's unfiltered block at `height` of `fork`, listing `txids`.
+    fn put_block(perm: &MemPermanent, net: &str, height: u64, fork: u8, txids: &[Vec<u8>]) {
+        let block = CompactBlock {
+            height,
+            hash: block_hash(height, fork),
+            prev_hash: block_hash(height - 1, fork),
+            vtx: txids
+                .iter()
+                .enumerate()
+                .map(|(i, t)| CompactTx {
+                    index: i as u64,
+                    txid: t.clone(),
+                })
+                .collect(),
+        };
+        perm.put(&permanent_block_key(net, "", height), block.encode_to_vec());
+    }
+
+    fn set_index(s: &MemStore, height: u64, fork: u8) {
+        s.put(
+            &index_key(&s.chain_prefix(), height),
+            block_hash(height, fork),
+        );
+    }
+
+    /// A gateway at tip `TIP` with `perm` as its permanent tier (floor 1000).
+    fn gateway(perm: &Arc<MemPermanent>) -> Arc<MemStore> {
+        let s = Arc::new(MemStore::default());
+        s.tip.set(Tip {
+            height: TIP,
+            hash: vec![0xaa; 32],
+        });
+        assert!(s
+            .permanent
+            .set((perm.clone() as Arc<dyn PermanentStore>, 1000))
+            .is_ok());
+        s
+    }
+
+    /// A gateway, its permanent tier, and the block of fork 0 at `H` (indexed) listing txid 1.
+    fn rig(net: &str) -> (Arc<MemStore>, Arc<MemPermanent>) {
+        let perm = Arc::new(MemPermanent::default());
+        let s = gateway(&perm);
+        put_block(&perm, net, H, 0, &[txid(9), txid(1)]);
+        set_index(&s, H, 0);
+        (s, perm)
+    }
+
+    fn perm_key(net: &str, txid: &[u8]) -> String {
+        permanent_tx(net, "POST", CT, &path(), &request(txid))
+            .expect("a GetTransaction by txid")
+            .key
+    }
+
+    async fn look(s: &MemStore, net: &str, txid: &[u8]) -> CacheLookup {
+        lookup(s, net, "POST", CT, &path(), &request(txid)).await
+    }
+
+    /// A miss, then the backend's `response` stored through the ticket.
+    async fn miss_then_store(s: &MemStore, net: &str, txid: &[u8], response: &[u8]) {
+        let CacheLookup::Miss(m) = look(s, net, txid).await else {
+            panic!("expected a miss");
+        };
+        store(s, net, m, response).await;
+    }
+
+    fn hit(found: CacheLookup) -> Vec<u8> {
+        match found {
+            CacheLookup::Hit(v) => v,
+            CacheLookup::Miss(_) => panic!("unexpected miss"),
+            CacheLookup::Bypass => panic!("unexpected bypass"),
+        }
+    }
+
+    fn is_miss(found: &CacheLookup) -> bool {
+        matches!(found, CacheLookup::Miss(_))
+    }
+
+    #[tokio::test]
+    async fn a_final_transaction_is_written_to_the_permanent_tier() {
+        let net = "ptx-written";
+        let (s, perm) = rig(net);
+        let response = answer(H);
+        miss_then_store(&s, net, &txid(1), &response).await;
+        let stored = perm.get(&perm_key(net, &txid(1))).expect("written");
+        assert_eq!(
+            stored,
+            Bytes::from(encode_validated(H, &block_hash(H, 0), &response)),
+            "the backend's bytes, bound to the block at its height"
+        );
+        assert_eq!(
+            perm.get(&permanent_tx_bytes_key(net)),
+            Some(Bytes::from(stored.len().to_string())),
+            "counted against the budget"
+        );
+        assert_eq!(
+            cache_request_count(net, "GetTransaction", "final_stored"),
+            1
+        );
+        // The cache tier is written as before.
+        assert!(matches!(look(&s, net, &txid(1)).await, CacheLookup::Hit(v) if v == response));
+        assert_eq!(cache_request_count(net, "GetTransaction", "hit"), 1);
+        // The other byte order of the txid in the block is the same transaction.
+        let mut reversed = txid(2);
+        reversed[0] = 7;
+        let mut listed = reversed.clone();
+        listed.reverse();
+        put_block(&perm, net, H - 1, 0, &[listed]);
+        set_index(&s, H - 1, 0);
+        miss_then_store(&s, net, &reversed, &answer(H - 1)).await;
+        assert!(perm.get(&perm_key(net, &reversed)).is_some());
+    }
+
+    #[tokio::test]
+    async fn non_final_and_unconfirmed_answers_are_not_written_to_the_permanent_tier() {
+        let net = "ptx-not-written";
+        let (s, perm) = rig(net);
+        // 99 below the tip: not final, cache tier only.
+        let near = TIP - 99;
+        put_block(&perm, net, near, 0, &[txid(1)]);
+        set_index(&s, near, 0);
+        miss_then_store(&s, net, &txid(1), &answer(near)).await;
+        assert!(perm.get(&perm_key(net, &txid(1))).is_none());
+        assert_eq!(cache_request_count(net, "GetTransaction", "not_final"), 1);
+        assert!(
+            !is_miss(&look(&s, net, &txid(1)).await),
+            "cache tier as before"
+        );
+        // Final, but the block at its height does not list the txid (another chain's answer,
+        // or a transaction the unfiltered block leaves out).
+        miss_then_store(&s, net, &txid(3), &answer(H)).await;
+        // Final, the block lists it, but the index names another block there.
+        put_block(&perm, net, H - 2, 0, &[txid(4)]);
+        set_index(&s, H - 2, 1);
+        miss_then_store(&s, net, &txid(4), &answer(H - 2)).await;
+        // Final, inside the index window, with no index entry.
+        put_block(&perm, net, H - 3, 0, &[txid(5)]);
+        miss_then_store(&s, net, &txid(5), &answer(H - 3)).await;
+        // Final, no block entry at its height.
+        set_index(&s, H - 4, 0);
+        miss_then_store(&s, net, &txid(6), &answer(H - 4)).await;
+        // Below the tier's floor.
+        miss_then_store(&s, net, &txid(7), &answer(999)).await;
+        for t in [3, 4, 5, 6, 7] {
+            assert!(perm.get(&perm_key(net, &txid(t))).is_none(), "txid {t}");
+        }
+        assert_eq!(
+            cache_request_count(net, "GetTransaction", "final_unconfirmed"),
+            4
+        );
+        assert_eq!(cache_request_count(net, "GetTransaction", "not_final"), 2);
+        // No fresh tip: finality is never guessed.
+        put_block(&perm, net, H - 5, 0, &[txid(8)]);
+        set_index(&s, H - 5, 0);
+        s.tip.clear();
+        miss_then_store(&s, net, &txid(8), &answer(H - 5)).await;
+        assert!(perm.get(&perm_key(net, &txid(8))).is_none());
+        assert_eq!(perm.writes.load(Ordering::SeqCst), 0, "nothing was written");
+    }
+
+    /// Only the canonical form of a request by txid has a permanent entry, so one transaction
+    /// cannot take the budget many times over.
+    #[tokio::test]
+    async fn only_the_canonical_request_is_kept_in_the_permanent_tier() {
+        let net = "ptx-canonical";
+        let (s, perm) = rig(net);
+        let canonical = request(&txid(1));
+        let with_index = frame(&[grpc_message(&canonical).unwrap(), &[0x10, 0x01]].concat());
+        let with_block = frame(&[&[0x0a, 0x00][..], grpc_message(&canonical).unwrap()].concat());
+        for (ct, body) in [
+            (CT, with_index),
+            (CT, with_block),
+            ("application/grpc+proto", canonical.clone()),
+        ] {
+            let CacheLookup::Miss(m) = lookup(&*s, net, "POST", ct, &path(), &body).await else {
+                panic!("expected a miss");
+            };
+            assert!(m.permanent.is_none());
+            store(&*s, net, m, &answer(H)).await;
+        }
+        assert_eq!(perm.writes.load(Ordering::SeqCst), 0, "nothing written");
+        // A byte after the frame is not the canonical form either.
+        let trailing = [&canonical[..], &[0]].concat();
+        assert!(permanent_tx(net, "POST", CT, &path(), &trailing).is_none());
+        // A content type parameter or another case is the same form, with the same key.
+        for ct in ["application/grpc; charset=utf-8", "Application/GRPC"] {
+            let CacheLookup::Miss(m) = lookup(&*s, net, "POST", ct, &path(), &canonical).await
+            else {
+                panic!("expected a miss");
+            };
+            assert_eq!(m.permanent.expect("canonical").key, perm_key(net, &txid(1)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mempool_answer_is_not_kept_in_the_permanent_tier() {
+        let net = "ptx-mempool";
+        let (s, perm) = rig(net);
+        for height in [0, u64::MAX] {
+            miss_then_store(&s, net, &txid(1), &answer(height)).await;
+        }
+        assert_eq!(perm.len(), 1, "only the block");
+        assert_eq!(perm.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            cache_request_count(net, "GetTransaction", "not_positioned"),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cache_miss_is_served_from_the_permanent_tier() {
+        let net = "ptx-read";
+        let (writer, perm) = rig(net);
+        let response = answer(H);
+        miss_then_store(&writer, net, &txid(1), &response).await;
+        // A gateway with an empty cache tier that reads the same store (or a replica of it).
+        let reader = gateway(&perm);
+        set_index(&reader, H, 0);
+        perm.replica.store(true, Ordering::SeqCst);
+        assert_eq!(hit(look(&reader, net, &txid(1)).await), response);
+        assert_eq!(
+            cache_request_count(net, "GetTransaction", "permanent_hit"),
+            1
+        );
+        assert_eq!(
+            cache_request_count(net, "GetTransaction", "miss"),
+            1,
+            "the writer's"
+        );
+        // Without an index entry at its height (an evicted key): not served inside the index
+        // window, where the block alone does not vouch for it ...
+        let cold = gateway(&perm);
+        assert!(is_miss(&look(&cold, net, &txid(1)).await));
+        // ... and served below it, as the cache tier trusts it there.
+        perm.replica.store(false, Ordering::SeqCst);
+        let deep = TIP - INDEX_WINDOW - 1;
+        put_block(&perm, net, deep, 0, &[txid(3)]);
+        miss_then_store(&writer, net, &txid(3), &answer(deep)).await;
+        assert!(
+            perm.get(&perm_key(net, &txid(3))).is_some(),
+            "written below the window"
+        );
+        perm.replica.store(true, Ordering::SeqCst);
+        assert_eq!(hit(look(&cold, net, &txid(3)).await), answer(deep));
+        // A tip that went back below its finality, in a process that never saw it final: not
+        // served from there.
+        let behind = Arc::new(MemStore::default());
+        behind.tip.set(Tip {
+            height: H + 50,
+            hash: vec![0xbb; 32],
+        });
+        let _ = behind
+            .permanent
+            .set((perm.clone() as Arc<dyn PermanentStore>, 1000));
+        set_index(&behind, H, 0);
+        assert!(is_miss(&look(&behind, net, &txid(1)).await));
+        // An entry whose answer is not positioned at its height is not served either.
+        let odd = perm_key(net, &txid(2));
+        perm.put(&odd, encode_validated(H, &block_hash(H, 0), &answer(H + 1)));
+        assert!(is_miss(&look(&reader, net, &txid(2)).await));
+        // Below the tier's floor: not served.
+        let low = perm_key(net, &txid(4));
+        put_block(&perm, net, 999, 0, &[txid(4)]);
+        set_index(&reader, 999, 0);
+        perm.put(
+            &low,
+            encode_validated(999, &block_hash(999, 0), &answer(999)),
+        );
+        assert!(is_miss(&look(&reader, net, &txid(4)).await));
+        assert_eq!(
+            perm.writes.load(Ordering::SeqCst),
+            4,
+            "the writer's two reservations and sets"
+        );
+    }
+
+    /// In one process: a tip that went back but stays above the height's finality against the
+    /// highest tip seen still serves it; a tip below the height itself does not.
+    #[tokio::test]
+    async fn a_tip_below_the_height_is_not_served_from_the_permanent_tier() {
+        let net = "ptx-tip-back";
+        let (s, perm) = rig(net);
+        miss_then_store(&s, net, &txid(1), &answer(H)).await;
+        let g = gateway(&perm);
+        set_index(&g, H, 0);
+        g.tip.set(Tip {
+            height: H + 50,
+            hash: vec![0xcc; 32],
+        });
+        assert!(
+            !is_miss(&look(&g, net, &txid(1)).await),
+            "final against the highest tip"
+        );
+        g.tip.set(Tip {
+            height: H - 1,
+            hash: vec![0xdd; 32],
+        });
+        assert!(is_miss(&look(&g, net, &txid(1)).await), "above the tip");
+    }
+
+    /// A permanent tier that does not answer delays a miss by at most the read timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_permanent_tier_that_does_not_answer_is_a_miss_in_time() {
+        let net = "ptx-slow";
+        let (s, perm) = rig(net);
+        *perm.slow_mget.lock().unwrap() = Some(std::time::Duration::from_secs(30));
+        let started = tokio::time::Instant::now();
+        assert!(is_miss(&look(&s, net, &txid(1)).await));
+        assert!(
+            started.elapsed() <= PERMANENT_TX_READ_TIMEOUT + std::time::Duration::from_millis(50)
+        );
+    }
+
+    #[test]
+    fn promotions_are_tried_once_per_key_and_a_few_at_a_time() {
+        let gate = PromotionGate::new(1);
+        let first = gate.admit("a").expect("a permit");
+        assert!(gate.admit("a").is_none(), "tried already");
+        assert!(gate.admit("b").is_none(), "no permit free");
+        drop(first);
+        assert!(gate.admit("b").is_some(), "not marked tried while skipped");
+        assert!(gate.admit("a").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_replica_never_writes() {
+        let net = "ptx-replica";
+        let (s, perm) = rig(net);
+        perm.replica.store(true, Ordering::SeqCst);
+        miss_then_store(&s, net, &txid(1), &answer(H)).await;
+        assert_eq!(
+            cache_request_count(net, "GetTransaction", "final_read_only"),
+            1
+        );
+        // The cache tier has it: a hit, and nothing to promote on a replica.
+        let (found, promotion) =
+            lookup_promoting(&*s, net, "POST", CT, &path(), &request(&txid(1))).await;
+        assert!(matches!(found, CacheLookup::Hit(_)));
+        assert!(promotion.is_none());
+        // An entry of a replaced block is not served and not deleted there.
+        let stale = perm_key(net, &txid(2));
+        perm.put(&stale, encode_validated(H, &block_hash(H, 1), &answer(H)));
+        assert!(is_miss(&look(&s, net, &txid(2)).await));
+        assert!(perm.get(&stale).is_some());
+        assert_eq!(
+            perm.writes.load(Ordering::SeqCst),
+            0,
+            "no write was even tried"
+        );
+        assert!(perm.del_sizes.lock().unwrap().is_empty());
+    }
+
+    /// The repair replaces the permanent block and rewrites the index of a height that belonged
+    /// to another chain: the transactions bound to the old block stop being served, a store that
+    /// takes writes deletes them, and the next answer is stored bound to the new block.
+    #[tokio::test]
+    async fn a_repaired_height_stops_serving_its_transactions() {
+        let net = "ptx-repair";
+        let (s, perm) = rig(net);
+        miss_then_store(&s, net, &txid(1), &answer(H)).await;
+        let key = perm_key(net, &txid(1));
+        let reader = gateway(&perm);
+        set_index(&reader, H, 0);
+        assert!(!is_miss(&look(&reader, net, &txid(1)).await), "served");
+        // A block replaced while the index still names the old one: not served, and kept, as
+        // the two disagree.
+        put_block(&perm, net, H, 1, &[txid(1)]);
+        assert!(is_miss(&look(&reader, net, &txid(1)).await));
+        assert!(
+            perm.get(&key).is_some(),
+            "the block and the index disagree: kept"
+        );
+        put_block(&perm, net, H, 0, &[txid(9), txid(1)]);
+        // The repair writes the cache Redis first: index rewritten, block not yet replaced.
+        set_index(&reader, H, 1);
+        assert!(is_miss(&look(&reader, net, &txid(1)).await));
+        assert!(
+            perm.get(&key).is_some(),
+            "the block and the index disagree: kept"
+        );
+        // Then the permanent block (here the new block lists the transaction too).
+        put_block(&perm, net, H, 1, &[txid(1)]);
+        perm.replica.store(true, Ordering::SeqCst);
+        assert!(is_miss(&look(&reader, net, &txid(1)).await));
+        assert!(perm.get(&key).is_some(), "a replica deletes nothing");
+        perm.replica.store(false, Ordering::SeqCst);
+        let found = look(&reader, net, &txid(1)).await;
+        assert!(
+            perm.get(&key).is_none(),
+            "deleted by a store that takes writes"
+        );
+        assert!(
+            cache_request_count(net, "GetTransaction", "permanent_stale") >= 4,
+            "counted"
+        );
+        let CacheLookup::Miss(m) = found else {
+            panic!("expected a miss");
+        };
+        let response = answer(H);
+        store(&*reader, net, m, &response).await;
+        assert_eq!(
+            perm.get(&key),
+            Some(Bytes::from(encode_validated(
+                H,
+                &block_hash(H, 1),
+                &response
+            ))),
+            "bound to the new block"
+        );
+        let fresh = gateway(&perm);
+        set_index(&fresh, H, 1);
+        assert_eq!(hit(look(&fresh, net, &txid(1)).await), response);
+    }
+
+    #[tokio::test]
+    async fn a_final_answer_found_in_the_cache_tier_is_promoted() {
+        let net = "ptx-promote";
+        let perm = Arc::new(MemPermanent::default());
+        // Stored by a gateway before the permanent tier took transactions.
+        let s = Arc::new(MemStore::default());
+        s.tip.set(Tip {
+            height: TIP,
+            hash: vec![0xaa; 32],
+        });
+        set_index(&s, H, 0);
+        put_block(&perm, net, H, 0, &[txid(1)]);
+        let response = answer(H);
+        miss_then_store(&s, net, &txid(1), &response).await;
+        assert!(s
+            .permanent
+            .set((perm.clone() as Arc<dyn PermanentStore>, 1000))
+            .is_ok());
+        let (found, promotion) =
+            lookup_promoting(&*s, net, "POST", CT, &path(), &request(&txid(1))).await;
+        assert_eq!(hit(found), response);
+        promote(&*s, net, promotion.expect("a final hit"), &response).await;
+        assert_eq!(
+            perm.get(&perm_key(net, &txid(1))),
+            Some(Bytes::from(encode_validated(
+                H,
+                &block_hash(H, 0),
+                &response
+            )))
+        );
+        assert_eq!(
+            cache_request_count(net, "GetTransaction", "permanent_promoted"),
+            1
+        );
+        // Once there, a later hit copies nothing again.
+        let writes = perm.writes.load(Ordering::SeqCst);
+        let (_, again) = lookup_promoting(&*s, net, "POST", CT, &path(), &request(&txid(1))).await;
+        promote(&*s, net, again.expect("a final hit"), &response).await;
+        assert_eq!(perm.writes.load(Ordering::SeqCst), writes);
+    }
+
+    #[tokio::test]
+    async fn the_permanent_tier_takes_no_transactions_past_its_budget() {
+        let net = "ptx-budget";
+        let (s, perm) = rig(net);
+        perm.put(
+            &permanent_tx_bytes_key(net),
+            (PERMANENT_TX_BUDGET_BYTES - 10).to_string(),
+        );
+        miss_then_store(&s, net, &txid(1), &answer(H)).await;
+        assert!(perm.get(&perm_key(net, &txid(1))).is_none());
+        assert_eq!(cache_request_count(net, "GetTransaction", "final_full"), 1);
+        assert_eq!(
+            perm.get(&permanent_tx_bytes_key(net)),
+            Some(Bytes::from((PERMANENT_TX_BUDGET_BYTES - 10).to_string())),
+            "the reservation was returned"
+        );
+        // An unreadable counter is spent too.
+        perm.put(&permanent_tx_bytes_key(net), "x");
+        miss_then_store(&s, net, &txid(9), &answer(H)).await;
+        assert!(perm.get(&perm_key(net, &txid(9))).is_none());
+        assert_eq!(cache_request_count(net, "GetTransaction", "final_full"), 2);
+        // A reservation without an answer writes nothing.
+        perm.remove(&permanent_tx_bytes_key(net));
+        perm.fail_incr.store(true, Ordering::SeqCst);
+        let s = gateway(&perm);
+        set_index(&s, H, 0);
+        miss_then_store(&s, net, &txid(9), &answer(H)).await;
+        assert!(perm.get(&perm_key(net, &txid(9))).is_none());
+        assert_eq!(cache_request_count(net, "GetTransaction", "final_error"), 1);
+        // A reservation that the `SET NX` then does not use is returned.
+        perm.fail_incr.store(false, Ordering::SeqCst);
+        perm.put(&perm_key(net, &txid(9)), "there");
+        let s = gateway(&perm);
+        set_index(&s, H, 0);
+        miss_then_store(&s, net, &txid(9), &answer(H)).await;
+        assert_eq!(
+            cache_request_count(net, "GetTransaction", "final_present"),
+            1
+        );
+        assert_eq!(
+            perm.get(&permanent_tx_bytes_key(net)),
+            Some(Bytes::from("0")),
+            "returned"
+        );
+        // A `SET NX` without an answer may have written: its reservation is kept.
+        perm.remove(&perm_key(net, &txid(9)));
+        perm.set_nx_unanswered.store(true, Ordering::SeqCst);
+        let s = gateway(&perm);
+        set_index(&s, H, 0);
+        miss_then_store(&s, net, &txid(9), &answer(H)).await;
+        let stored = perm.get(&perm_key(net, &txid(9))).expect("applied");
+        assert_eq!(cache_request_count(net, "GetTransaction", "final_error"), 2);
+        assert_eq!(
+            perm.get(&permanent_tx_bytes_key(net)),
+            Some(Bytes::from(stored.len().to_string())),
+            "kept"
+        );
+        // A counter below 0 (a refund after an operator deleted it) still takes writes.
+        perm.set_nx_unanswered.store(false, Ordering::SeqCst);
+        perm.put(&permanent_tx_bytes_key(net), "-5");
+        miss_then_store(&s, net, &txid(1), &answer(H)).await;
+        assert!(perm.get(&perm_key(net, &txid(1))).is_some());
     }
 }

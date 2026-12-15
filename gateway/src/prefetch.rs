@@ -456,6 +456,7 @@ impl Inner {
             pinned_height: None,
             tip: ttl.is_some().then(|| tip.clone()),
             backend_tip: None,
+            permanent: None,
         };
         let store = self.store.clone();
         let network = self.network.clone();

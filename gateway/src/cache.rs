@@ -38,7 +38,8 @@
 //
 // The permanent block tier (PERMANENT_REDIS_URL, `PermanentRedis` below) is a fourth store,
 // a disk-backed Redis-protocol store: every final CompactBlock (depth >= 100,
-// height >= Sapling activation), no TTL, never evicted. `block_cache` routes by height.
+// height >= Sapling activation), no TTL, never evicted. `block_cache` routes by height. Final
+// `GetTransaction` answers live there too, bound to the block at their height (`rpc_cache`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -251,6 +252,12 @@ pub struct ResponseCache {
     /// shared by the clones): each call holds one from before it is spawned until its task is
     /// gone (`pinned_fill`, `FillMode::Detached`).
     pinned_sweep_fetch_permits: Arc<tokio::sync::Semaphore>,
+    /// The permanent tier final `GetTransaction` answers go to, and its lowest height
+    /// (`with_permanent_tx`, `rpc_cache`); None without one.
+    permanent_tx: Option<(Arc<dyn PermanentStore>, u64)>,
+    /// Bounds the copies of final `GetTransaction` answers found in the cache tier to the
+    /// permanent tier (`rpc_cache::promote`), shared by the clones.
+    promotions: Arc<rpc_cache::PromotionGate>,
 }
 
 /// The shared epoch's state besides its value (`ResponseCache::epoch`, written under the same
@@ -3456,6 +3463,8 @@ impl ResponseCache {
             pinned_sweep_fetch_permits: Arc::new(tokio::sync::Semaphore::new(
                 PINNED_SWEEP_FETCH_PERMITS,
             )),
+            permanent_tx: None,
+            promotions: Default::default(),
         };
 
         if cache.cache_conn.load().is_none() {
@@ -3484,6 +3493,18 @@ impl ResponseCache {
                 false
             }
         }
+    }
+
+    /// Keep final `GetTransaction` answers in the permanent tier `permanent` (heights
+    /// `>= min_height`, its floor for blocks too), next to the blocks they are checked against
+    /// (`rpc_cache`).
+    pub fn with_permanent_tx(
+        mut self,
+        permanent: Arc<dyn PermanentStore>,
+        min_height: u64,
+    ) -> Self {
+        self.permanent_tx = Some((permanent, min_height));
+        self
     }
 
     /// How the repair of final entries reads the pinned tier (`FINAL_REPAIR_PINNED_READ_CHUNK`,
@@ -6657,7 +6678,23 @@ impl ResponseCache {
             crate::health::record_cache_request(&self.network, &rpc, "pinned_miss");
         }
 
-        match rpc_cache::lookup(self, &self.network, method, content_type, path, body).await {
+        let (found, promotion) =
+            rpc_cache::lookup_promoting(self, &self.network, method, content_type, path, body)
+                .await;
+        if let (Some(promotion), CacheLookup::Hit(response)) = (promotion, &found) {
+            // A final transaction found in the cache tier: copied to the permanent tier off the
+            // request path, once per key and a few at a time (`PromotionGate`).
+            if let Some(permit) = self.promotions.admit(promotion.key()) {
+                let cache = self.clone();
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let network = cache.network.clone();
+                    rpc_cache::promote(&cache, &network, promotion, &response).await;
+                });
+            }
+        }
+        match found {
             CacheLookup::Miss(mut miss) => {
                 miss.pinned_height = pinned_height;
                 CacheLookup::Miss(miss)
@@ -7105,6 +7142,12 @@ impl CacheStore for ResponseCache {
 
     fn tip_cell(&self) -> &TipCell {
         &self.tip
+    }
+
+    fn permanent_tier(&self) -> Option<(&dyn PermanentStore, u64)> {
+        self.permanent_tx
+            .as_ref()
+            .map(|(p, min)| (p.as_ref() as &dyn PermanentStore, *min))
     }
 
     fn mget(&self, keys: Vec<String>) -> BoxFuture<'_, Vec<Option<Bytes>>> {
@@ -7694,9 +7737,9 @@ impl CacheStore for ResponseCache {
     }
 }
 
-/// The permanent block tier on a disk-backed Redis-protocol store. Plain PING/GET/MGET/SET/MSET/DEL
-/// only: no TTL, no epoch check, no Lua, so it works on any store that implements those.
-/// Fail-open with the same operation timeout as the cache; errors are counted under
+/// The permanent block tier on a disk-backed Redis-protocol store. Plain
+/// PING/GET/MGET/SET/MSET/DEL/INCRBY only: no TTL, no epoch check, no Lua, so it works on any
+/// store that implements those. Fail-open with the same operation timeout as the cache; errors are counted under
 /// `ohttp_redis_op_timeout_total` with `perm_*` operations.
 #[derive(Clone)]
 pub struct PermanentRedis {
@@ -7984,6 +8027,17 @@ impl PermanentStore for PermanentRedis {
 
     fn writable(&self) -> bool {
         !self.replica.load(Ordering::Relaxed)
+    }
+
+    fn incr_by(&self, key: String, delta: i64) -> BoxFuture<'_, Option<i64>> {
+        Box::pin(async move {
+            if self.skip_write("incrby") {
+                return None;
+            }
+            let mut cmd = redis::cmd("INCRBY");
+            cmd.arg(&key).arg(delta);
+            self.run::<i64>("incrby", cmd).await
+        })
     }
 }
 
@@ -9850,6 +9904,8 @@ mod tests {
             pinned_sweep_fetch_permits: Arc::new(tokio::sync::Semaphore::new(
                 PINNED_SWEEP_FETCH_PERMITS,
             )),
+            permanent_tx: None,
+            promotions: Default::default(),
         }
     }
 
@@ -15178,7 +15234,8 @@ mod tests {
             .await
             .expect("the permanent test store");
         assert!(perm.writable(), "a primary");
-        let cache = test_cache(conn.clone(), None, &network);
+        let cache =
+            test_cache(conn.clone(), None, &network).with_permanent_tx(Arc::new(perm.clone()), 500);
         let chain = Arc::new(FakeChain::new(990));
         chain.reorg_from(700, 1);
         let f = ChainFollower::new(
@@ -15208,6 +15265,44 @@ mod tests {
             stored(vec![key(750)]).await,
             vec![Some(Bytes::from(block_msg(750, 1)))]
         );
+        // A final transaction of the old chain at 750, bound to its block there: served from
+        // the permanent tier while that block stands.
+        use crate::block_cache::grpc_frame;
+        let tx_path = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction";
+        let tx_body = grpc_frame(&[&[0x1a, 32][..], &[7u8; 32][..]].concat()).to_vec();
+        let tx_answer = bincode::serialize(&crate::ohttp::InnerResponse {
+            status: 200,
+            headers: vec![("grpc-status".to_string(), "0".to_string())],
+            body: grpc_frame(&[0x0a, 1, 0x55, 0x10, 0xee, 0x05]).to_vec(),
+        })
+        .unwrap();
+        let tx_key = rpc_cache::test_permanent_tx_key(&network, &tx_body);
+        assert!(
+            perm.set(
+                tx_key.clone(),
+                Bytes::from(rpc_cache::encode_validated(
+                    750,
+                    &chain.hash_at(750),
+                    &tx_answer
+                ))
+            )
+            .await
+        );
+        let tx_lookup = || {
+            rpc_cache::lookup(
+                &cache,
+                &network,
+                "POST",
+                "application/grpc",
+                tx_path,
+                &tx_body,
+            )
+        };
+        assert!(matches!(tx_lookup().await, CacheLookup::Hit(v) if v == tx_answer));
+        // The budget counter's reservation and refund on the real store.
+        let budget = crate::store::permanent_tx_bytes_key(&network);
+        assert_eq!(perm.incr_by(budget.clone(), 100).await, Some(100));
+        assert_eq!(perm.incr_by(budget, -100).await, Some(0));
         chain.reorg_from(700, 0);
         assert!(matches!(f.tick().await, Outcome::Reorg { fork: 799, .. }));
         chain.set_tip(1000 + crate::final_repair::SETTLE_BLOCKS);
@@ -15231,6 +15326,9 @@ mod tests {
             let h = 500 + i as u64;
             assert_eq!(v, Some(Bytes::from(chain.msg(h))), "{h}");
         }
+        // The repair replaced the block it was bound to: no longer served, and deleted.
+        assert!(matches!(tx_lookup().await, CacheLookup::Miss(_)));
+        assert_eq!(stored(vec![tx_key]).await, vec![None]);
         let index = cache
             .mget(
                 (699..=800)
