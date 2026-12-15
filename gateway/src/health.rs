@@ -1033,6 +1033,7 @@ pub fn init_metrics() {
         &*OHTTP_REPLAY_WAIT_SATURATED_TOTAL,
         &*OHTTP_EPOCH_BUMP_SEEN_AT_PEER_TOTAL,
         &*OHTTP_LWD_HEDGES_TOTAL,
+        &*OHTTP_LWD_UTXO_SPLIT_TOTAL,
         &*OHTTP_LWD_TIP_PICKS_TOTAL,
         &*OHTTP_LWD_TIP_POLLS_TOTAL,
         &*OHTTP_LWD_TIP_LEARNED_TOTAL,
@@ -2252,6 +2253,14 @@ pub fn record_lwd_timeout(network: &str, class: &str, phase: &str) {
 }
 
 lazy_static::lazy_static! {
+    static ref OHTTP_LWD_UTXO_SPLIT_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_lwd_utxo_split_total", "GetAddressUtxos and GetAddressUtxosStream reads of more distinct addresses than lwd_utxo_split_addresses (utxo_split), by outcome: split (answered from chunks run at once), chunk_error (a chunk failed: the request failed with the first failed chunk's answer), and sent unsplit: chunk_unanswered (an instance did not answer a chunk, a transport error, or the lightwalletd concurrency limit refused one), unsplit_max_entries (maxEntries other than 0), unsplit_addresses (more addresses than 64 chunks), unsplit_body (a body that does not encode back to the same bytes), no_permit (fewer than two chunk permits free), tip_unknown (no chosen instance answered its tip), tip_moved (an instance answered another tip after the chunks, or none, or an output is above it), unmergeable (outputs of different transactions at one height in different chunks, or an answer the merge cannot read), oversize (the chunk answers went over 8 MiB, or a unary answer over 10000 outputs)"),
+        &["network", "rpc", "outcome"]
+    )
+    .unwrap();
+}
+
+lazy_static::lazy_static! {
     static ref OHTTP_LWD_HEDGES_TOTAL: IntCounterVec = IntCounterVec::new(
         Opts::new("ohttp_lwd_hedges_total", "Hedged lightwalletd reads (lwd_endpoints): event started (a read without a head after LWD_HEDGE_DELAY_MS was sent to another instance as well), won (the hedge's head came first), no_permit (no hedge: LWD_HEDGE_MAX_INFLIGHT hedges in flight), rate_limited (no hedge: six or more hedges in the last minute already, and one more would exceed one in ten of its hedgeable reads), loser_skipped (an instance lost its second or a later hedge in a row and is skipped for a while), loser_detached (the attempt that lost the race runs to its end in a task of its own, its answer discarded), loser_cancelled (the attempt that lost the race was cancelled: as many detached ones as LWD_HEDGE_MAX_INFLIGHT were running), loser_expired (a detached one was cut by its head deadline or by the bound on reading its body), below_ignored (the hedge of a read of a height only the first attempt's instance is known to have, sent to an instance within LWD_TIP_READ_SLACK_BLOCKS below it, answered an error head while the first attempt still ran: ignored, the call waits for the first attempt)"),
         &["network", "event"]
@@ -2585,6 +2594,31 @@ pub fn record_upstream_call(network: &str, rpc: &str) {
     OHTTP_UPSTREAM_CALLS_TOTAL
         .with_label_values(&[network, rpc])
         .inc();
+}
+
+/// `n` calls sent to lightwalletd for `rpc` besides the one already counted (the chunks of a
+/// split read, `utxo_split`, and its tip checks).
+pub fn record_upstream_calls(network: &str, rpc: &str, n: usize) {
+    if n > 0 {
+        OHTTP_UPSTREAM_CALLS_TOTAL
+            .with_label_values(&[network, rpc])
+            .inc_by(n as u64);
+    }
+}
+
+/// A many-address UTXO read and what the split did with it (`ohttp_lwd_utxo_split_total`).
+pub fn record_lwd_utxo_split(network: &str, rpc: &str, outcome: &str) {
+    OHTTP_LWD_UTXO_SPLIT_TOTAL
+        .with_label_values(&[network, rpc, outcome])
+        .inc();
+}
+
+/// For tests: `ohttp_lwd_utxo_split_total` of one outcome.
+#[cfg(test)]
+pub fn lwd_utxo_split_count(network: &str, rpc: &str, outcome: &str) -> u64 {
+    OHTTP_LWD_UTXO_SPLIT_TOTAL
+        .with_label_values(&[network, rpc, outcome])
+        .get()
 }
 
 pub fn record_block_cache_stale(network: &str) {

@@ -198,6 +198,9 @@ pub const SETTINGS: &[Setting] = &[
     tuning("LWD_TIP_AWARE", Bool(Flag::Strict)),
     tuning("LWD_TIP_POLL_MS", Int),
     tuning("LWD_TIP_READ_SLACK_BLOCKS", Int),
+    tuning("LWD_UTXO_SPLIT_ADDRESSES", Int),
+    tuning("LWD_UTXO_SPLIT_REQUEST_INFLIGHT", Int),
+    tuning("LWD_UTXO_SPLIT_MAX_INFLIGHT", Int),
     tuning("LONG_POLL_MAX_INITIAL_SILENCE_SECS", Int),
     tuning("LONG_POLL_IDLE_SECS", Int),
     tuning("SSE_KEEPALIVE_SECS", Int),
@@ -392,6 +395,58 @@ pub fn final_repair_confirm_permits() -> Result<usize> {
             _ => crate::final_repair::DEFAULT_CONFIRM_PERMITS,
         },
     )
+}
+
+/// The integer setting `name` of value `value` in `range` (`default` when unset or blank).
+fn int_in<E>(
+    name: &str,
+    value: std::result::Result<String, E>,
+    range: std::ops::RangeInclusive<usize>,
+    zero_ok: bool,
+    default: usize,
+) -> Result<usize> {
+    match value {
+        Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
+            Ok(n) if range.contains(&n) || (zero_ok && n == 0) => Ok(n),
+            _ => bail!(
+                "{name} must be an integer from {} to {}{}, got '{v}'",
+                range.start(),
+                range.end(),
+                if zero_ok { " or 0" } else { "" }
+            ),
+        },
+        _ => Ok(default),
+    }
+}
+
+/// `LWD_UTXO_SPLIT_ADDRESSES` (default 16, 2 to 128, `0` off), `LWD_UTXO_SPLIT_REQUEST_INFLIGHT`
+/// (default 4, 2 to 16) and `LWD_UTXO_SPLIT_MAX_INFLIGHT` (default 16, 2 to 256): the split of
+/// many-address UTXO reads ([`crate::utxo_split`]).
+pub fn lwd_utxo_split() -> Result<crate::utxo_split::SplitSettings> {
+    use crate::utxo_split as u;
+    Ok(u::SplitSettings {
+        addresses: int_in(
+            "LWD_UTXO_SPLIT_ADDRESSES",
+            crate::config_source::var("LWD_UTXO_SPLIT_ADDRESSES"),
+            2..=128,
+            true,
+            u::DEFAULT_SPLIT_ADDRESSES,
+        )?,
+        request_inflight: int_in(
+            "LWD_UTXO_SPLIT_REQUEST_INFLIGHT",
+            crate::config_source::var("LWD_UTXO_SPLIT_REQUEST_INFLIGHT"),
+            2..=16,
+            false,
+            u::DEFAULT_REQUEST_INFLIGHT,
+        )?,
+        max_inflight: int_in(
+            "LWD_UTXO_SPLIT_MAX_INFLIGHT",
+            crate::config_source::var("LWD_UTXO_SPLIT_MAX_INFLIGHT"),
+            2..=256,
+            false,
+            u::DEFAULT_MAX_INFLIGHT,
+        )?,
+    })
 }
 
 /// `FINAL_REPAIR_PINNED_READ_CHUNK` (default 25, 10 to 100): how many pinned entries one read
@@ -1104,6 +1159,7 @@ pub fn parsed_view() -> BTreeMap<String, String> {
         "final_repair_pinned_read_timeout",
         final_repair_pinned_read_timeout(),
     );
+    put(&mut out, "lwd_utxo_split", lwd_utxo_split());
     put(&mut out, "pinned_range", check_pinned_range());
     put(
         &mut out,
@@ -1342,6 +1398,42 @@ mod tests {
         assert_eq!(read_timeout("99"), None, "refused");
         assert_eq!(read_timeout("10001"), None, "refused");
         assert_eq!(read_timeout("3s"), None, "refused");
+    }
+
+    #[test]
+    fn the_utxo_split_settings_parse_with_their_defaults_and_bounds() {
+        use crate::config_source::with_vars_in_force;
+        use crate::utxo_split::SplitSettings;
+        let parse =
+            |vars: &[(&str, &str)]| with_vars_in_force(vars, || super::lwd_utxo_split().ok());
+        assert_eq!(
+            parse(&[]),
+            Some(SplitSettings {
+                addresses: 16,
+                request_inflight: 4,
+                max_inflight: 16
+            })
+        );
+        let addresses = |v: &str| parse(&[("LWD_UTXO_SPLIT_ADDRESSES", v)]).map(|s| s.addresses);
+        let request =
+            |v: &str| parse(&[("LWD_UTXO_SPLIT_REQUEST_INFLIGHT", v)]).map(|s| s.request_inflight);
+        let max = |v: &str| parse(&[("LWD_UTXO_SPLIT_MAX_INFLIGHT", v)]).map(|s| s.max_inflight);
+        assert_eq!(addresses("0"), Some(0), "off");
+        assert_eq!(addresses("2"), Some(2));
+        assert_eq!(addresses("128"), Some(128));
+        assert_eq!(addresses(" "), Some(16), "blank: the default");
+        assert_eq!(addresses("1"), None, "refused");
+        assert_eq!(addresses("129"), None, "refused");
+        assert_eq!(addresses("x"), None, "refused");
+        assert_eq!(request("2"), Some(2));
+        assert_eq!(request("16"), Some(16));
+        assert_eq!(request("0"), None, "refused");
+        assert_eq!(request("1"), None, "refused");
+        assert_eq!(request("17"), None, "refused");
+        assert_eq!(max("2"), Some(2));
+        assert_eq!(max("256"), Some(256));
+        assert_eq!(max("0"), None, "refused");
+        assert_eq!(max("257"), None, "refused");
     }
 
     use super::*;

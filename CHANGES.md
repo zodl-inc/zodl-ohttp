@@ -21,6 +21,26 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- A `GetAddressUtxos` or `GetAddressUtxosStream` request with `maxEntries` 0 and more than 16
+  distinct addresses (`lwd_utxo_split_addresses`, `0` off) is sent to the lightwalletd
+  instances of `LWD_ENDPOINTS` as requests of at most 16 addresses each, at most 4 of them at
+  once per request (`lwd_utxo_split_request_inflight`) and 16 per process
+  (`lwd_utxo_split_max_inflight`, held to half of `MAX_INFLIGHT_LWD` and of
+  `MAX_INFLIGHT_LWD_HEAVY`), and answered as the one request. It is on by default, while
+  `LWD_ENDPOINTS` resolves to two distinct addresses or more, each one backend. It requires
+  backends that answer `GetLatestBlock` from the state their address query reads (a
+  lightwalletd that asks its node, not its block cache), order the outputs of one height by
+  transaction position (behind lightwalletd, a Zebra-family node) and do not cap a unary
+  answer below 10000 outputs; otherwise set `lwd_utxo_split_addresses` to `0` (CONFIG.md). A
+  backend that reads the addresses of one request a few at a time then answers many addresses
+  in fewer rounds. The
+  answer is the one the request gets unsplit: the same outputs in the same order, each
+  distinct address answered once, `startHeight` as asked, the first failing chunk's error in
+  request order. All chunks are answered at one tip: the instances that take them are asked
+  `GetLatestBlock` before and after, and the merged answer is returned only when every answer
+  names the same block; otherwise, and when the order of two chunks' outputs at one height is
+  not known, the request is sent as it is. `maxEntries` other than 0 is never split. Metric
+  `ohttp_lwd_utxo_split_total`; the chunks count in `ohttp_upstream_calls_total`.
 - After a short reorg, the chain follower rewrites its index at the replaced heights also when
   the source is several lightwalletd instances a block apart behind one address. Before, a
   walk-back answered by an instance still on the orphaned block took the reorged height for the

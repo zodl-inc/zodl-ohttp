@@ -1492,6 +1492,69 @@ mod tests {
         assert_eq!(crate::health::lwd_tip_learned(&network), before + 2);
     }
 
+    #[test]
+    fn a_call_after_a_split_gets_only_what_is_left_of_its_deadline() {
+        let opts = super::StreamOpts {
+            overall: Some(std::time::Duration::from_secs(80)),
+            head: Some(std::time::Duration::from_secs(20)),
+            gap: Some(std::time::Duration::from_secs(20)),
+            ..Default::default()
+        };
+        let cut = super::within(
+            opts,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(cut.overall.unwrap() <= std::time::Duration::from_secs(5));
+        assert!(cut.head.unwrap() <= std::time::Duration::from_secs(5));
+        assert_eq!(cut.gap, Some(std::time::Duration::from_secs(20)));
+        let unbounded = super::StreamOpts {
+            overall: None,
+            ..opts
+        };
+        let cut = super::within(
+            unbounded,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(cut.overall, None, "no overall bound is added");
+        assert!(cut.head.unwrap() <= std::time::Duration::from_secs(5));
+        let kept = super::within(
+            opts,
+            std::time::Instant::now() + std::time::Duration::from_secs(600),
+        )
+        .unwrap();
+        assert_eq!(kept.overall, Some(std::time::Duration::from_secs(80)));
+        assert_eq!(kept.head, Some(std::time::Duration::from_secs(20)));
+        assert!(
+            super::within(opts, std::time::Instant::now()).is_none(),
+            "nothing left"
+        );
+        assert!(
+            super::within(
+                opts,
+                std::time::Instant::now() + std::time::Duration::from_millis(20)
+            )
+            .is_none(),
+            "less than MIN_CALL_TIME left: not worth a call"
+        );
+    }
+
+    #[test]
+    fn the_split_keeps_half_of_the_lightwalletd_permits_for_other_calls() {
+        let mut config = test_config();
+        config.max_inflight_lwd = 128;
+        config.max_inflight_lwd_heavy = 8;
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(128));
+        let on = super::LwdSources::new(config.clone(), sem.clone())
+            .with_utxo_split(crate::utxo_split::SplitSettings::default());
+        assert_eq!(on.utxo_split.as_ref().map(|s| s.max_inflight()), Some(4));
+        config.max_inflight_lwd_heavy = 3;
+        let off = super::LwdSources::new(config, sem)
+            .with_utxo_split(crate::utxo_split::SplitSettings::default());
+        assert!(off.utxo_split.is_none(), "fewer than two chunks: off");
+    }
+
     fn test_config() -> crate::config::Config {
         crate::config::Config {
             port: 8080,
@@ -1930,6 +1993,7 @@ const MEMPOOL_STREAM_MAX: Duration = Duration::from_secs(20 * 60);
 /// (`enforcement::is_heavy_lwd_call`) also take one of the smaller heavy limit, so heavy calls
 /// alone cannot use up the permits that SendTransaction and the tip need (as long as the heavy
 /// limit is below the general one).
+#[derive(Clone)]
 pub struct LwdSources {
     config: Config,
     semaphore: std::sync::Arc<tokio::sync::Semaphore>,
@@ -1939,6 +2003,11 @@ pub struct LwdSources {
     reserved: std::sync::Arc<tokio::sync::Semaphore>,
     general_waiters: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     heavy_waiters: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The split of many-address `GetAddressUtxos(Stream)` reads (`utxo_split`); None: off.
+    utxo_split: Option<std::sync::Arc<crate::utxo_split::Splitter>>,
+    /// For tests: the instances of a split, instead of `LWD_ENDPOINTS`.
+    #[cfg(test)]
+    split_instances: Option<Vec<std::net::SocketAddr>>,
 }
 
 impl LwdSources {
@@ -1955,6 +2024,9 @@ impl LwdSources {
             )),
             general_waiters: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             heavy_waiters: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            utxo_split: None,
+            #[cfg(test)]
+            split_instances: None,
         }
     }
 
@@ -1974,7 +2046,51 @@ impl LwdSources {
             )),
             general_waiters: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             heavy_waiters: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            utxo_split: None,
+            #[cfg(test)]
+            split_instances: None,
         }
+    }
+
+    /// `lwd_utxo_split_*`: split many-address `GetAddressUtxos(Stream)` reads
+    /// ([`crate::utxo_split`]); `addresses` 0 leaves them unsplit.
+    ///
+    /// The chunks in flight of the process are held to half of `MAX_INFLIGHT_LWD` and of
+    /// `MAX_INFLIGHT_LWD_HEAVY` (these reads are heavy), so that they never take the permits
+    /// the other calls rely on; below two the split is off.
+    pub fn with_utxo_split(mut self, settings: crate::utxo_split::SplitSettings) -> Self {
+        let cap = self
+            .config
+            .max_inflight_lwd
+            .min(self.config.max_inflight_lwd_heavy)
+            / 2;
+        let applied = crate::utxo_split::SplitSettings {
+            max_inflight: settings.max_inflight.min(cap),
+            ..settings
+        };
+        if settings.addresses > 0 && applied.max_inflight < settings.max_inflight {
+            tracing::info!(
+                configured = settings.max_inflight,
+                applied = applied.max_inflight,
+                on = applied.max_inflight >= 2,
+                "lwd_utxo_split_max_inflight held to half of MAX_INFLIGHT_LWD and MAX_INFLIGHT_LWD_HEAVY"
+            );
+        }
+        let settings = applied;
+        self.utxo_split = (settings.addresses > 0 && settings.max_inflight >= 2).then(|| {
+            std::sync::Arc::new(crate::utxo_split::Splitter::new(
+                settings,
+                &self.config.network,
+            ))
+        });
+        self
+    }
+
+    /// For tests: the instances a split sends its chunks to.
+    #[cfg(test)]
+    pub fn with_split_instances(mut self, addrs: Vec<std::net::SocketAddr>) -> Self {
+        self.split_instances = Some(addrs);
+        self
     }
 
     /// `FINAL_REPAIR_CONFIRM_PERMITS`: the permits of the repair's confirmation calls.
@@ -2159,10 +2275,11 @@ impl crate::singleflight::RpcSource for LwdSources {
         body: Vec<u8>,
         request_id: Option<uuid::Uuid>,
     ) -> futures_util::future::BoxFuture<'static, Result<crate::singleflight::RpcResponse>> {
-        let opts = self.default_opts(&path);
-        self.stream(path, body, request_id, Vec::new(), opts)
+        self.call_with_headers(path, body, request_id, Vec::new())
     }
 
+    /// A many-address `GetAddressUtxos(Stream)` read is split ([`crate::utxo_split`]) when the
+    /// split is on; sent as it is when the split declines it.
     fn call_with_headers(
         &self,
         path: String,
@@ -2171,6 +2288,92 @@ impl crate::singleflight::RpcSource for LwdSources {
         headers: Vec<(String, String)>,
     ) -> futures_util::future::BoxFuture<'static, Result<crate::singleflight::RpcResponse>> {
         let opts = self.default_opts(&path);
+        let Some((splitter, plan)) = self
+            .utxo_split
+            .as_ref()
+            .and_then(|s| s.plan(&path, &body).map(|p| (s.clone(), p)))
+        else {
+            return self.stream(path, body, request_id, headers, opts);
+        };
+        let this = self.clone();
+        // The split, its tip checks, its chunks and a request then sent as it is: all within
+        // the deadline of the one call.
+        let end = Instant::now()
+            + opts
+                .overall
+                .unwrap_or(Duration::from_secs(self.config.lwd_timeout_secs));
+        Box::pin(async move {
+            let backend: std::sync::Arc<dyn crate::utxo_split::SplitBackend> =
+                std::sync::Arc::new(this.clone());
+            match splitter
+                .run(backend, plan, &path, request_id, &headers, end)
+                .await
+            {
+                crate::utxo_split::Split::Answer(answer) => answer,
+                crate::utxo_split::Split::Unsplit => match within(opts, end) {
+                    Some(opts) => this.stream(path, body, request_id, headers, opts).await,
+                    None => {
+                        if let Some(class) = opts.class {
+                            crate::health::record_lwd_timeout(&this.config.network, class, "head");
+                        }
+                        Err(anyhow!("LWD response deadline"))
+                    }
+                },
+            }
+        })
+    }
+}
+
+/// Less than this left of a deadline is not worth a call.
+const MIN_CALL_TIME: Duration = Duration::from_millis(50);
+
+/// `opts` with its head and overall deadlines cut to what is left until `end`; None when less
+/// than [`MIN_CALL_TIME`] is.
+fn within(opts: StreamOpts, end: Instant) -> Option<StreamOpts> {
+    let left = end.saturating_duration_since(Instant::now());
+    if left < MIN_CALL_TIME {
+        return None;
+    }
+    Some(StreamOpts {
+        // A call without an overall bound gets none here either: only its head waits for `end`.
+        overall: opts.overall.map(|o| o.min(left)),
+        head: Some(opts.head.map_or(left, |h| h.min(left))),
+        ..opts
+    })
+}
+
+impl crate::utxo_split::SplitBackend for LwdSources {
+    fn instances(
+        &self,
+        path: &str,
+        body: &[u8],
+        n: usize,
+    ) -> futures_util::future::BoxFuture<'static, Vec<std::net::SocketAddr>> {
+        #[cfg(test)]
+        if let Some(addrs) = &self.split_instances {
+            let addrs: Vec<_> = addrs.iter().copied().take(n).collect();
+            return Box::pin(async move { addrs });
+        }
+        let (path, body) = (path.to_string(), body.to_vec());
+        Box::pin(async move { crate::lwd_endpoints::split_instances(&path, &body, n).await })
+    }
+
+    fn call_at(
+        &self,
+        addr: std::net::SocketAddr,
+        path: String,
+        body: Vec<u8>,
+        request_id: Option<uuid::Uuid>,
+        headers: Vec<(String, String)>,
+        end: Instant,
+    ) -> futures_util::future::BoxFuture<'static, Result<crate::singleflight::RpcResponse>> {
+        let Some(opts) = within(self.default_opts(&path), end) else {
+            return Box::pin(async { Err(anyhow!("LWD response deadline")) });
+        };
+        let opts = StreamOpts {
+            instance: Some(addr),
+            ..opts
+        };
         self.stream(path, body, request_id, headers, opts)
     }
 }
