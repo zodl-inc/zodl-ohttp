@@ -1176,6 +1176,51 @@ impl EndpointSet {
         s.failed.insert(addr, now);
         true
     }
+
+    /// Up to `n` distinct addresses of `addrs` for the first attempts of reads that need
+    /// `need`, each chosen as [`Self::pick_for`] chooses one among those not chosen yet, less
+    /// the ones whose known tip is below the highest known tip among them (when one is known):
+    /// the chunks of a split transparent-address read (`utxo_split`, which checks the tips of
+    /// the instances itself before and after).
+    pub fn pick_distinct(
+        &self,
+        addrs: &[SocketAddr],
+        n: usize,
+        now: Instant,
+        need: Need,
+    ) -> Vec<SocketAddr> {
+        let mut left = dedup_addrs(addrs.to_vec());
+        let mut out: Vec<(SocketAddr, Option<u64>)> = Vec::new();
+        while out.len() < n && !left.is_empty() {
+            let (Some(addr), _) = self.pick_for(&left, None, now, Some(need), Turn::First) else {
+                break;
+            };
+            left.retain(|a| *a != addr);
+            out.push((addr, self.known_tip(addr)));
+        }
+        let top = out.iter().filter_map(|(_, t)| *t).max();
+        out.into_iter()
+            .filter(|(_, t)| top.is_none() || *t == top)
+            .map(|(a, _)| a)
+            .collect()
+    }
+}
+
+/// Up to `n` distinct instances of `LWD_ENDPOINTS` for the chunks of a split read of `path`
+/// with `body` ([`EndpointSet::pick_distinct`]); empty without `LWD_ENDPOINTS` (or before
+/// [`init`], or while it has not resolved), and while it resolves to fewer than two distinct
+/// addresses: the chunks and their tip checks must reach one backend per address.
+pub async fn split_instances(path: &str, body: &[u8], n: usize) -> Vec<SocketAddr> {
+    let Some(set) = TRANSPORT.get().and_then(|t| t.endpoints.as_ref()) else {
+        return Vec::new();
+    };
+    let addrs = set.addrs().await;
+    // One address may front several instances: the tip checks of a split would not see the
+    // state its chunks read. As the tip poll, only with two instances or more.
+    if distinct_instances(&addrs) < 2 {
+        return Vec::new();
+    }
+    set.pick_distinct(&addrs, n, Instant::now(), need_of(path, body))
 }
 
 /// The hedge [`EndpointSet::hedge_pick`] chose.
@@ -5681,6 +5726,53 @@ pub(crate) mod tests {
         })
         .await;
         poller.abort();
+    }
+
+    #[test]
+    fn the_chunks_of_a_split_read_go_to_distinct_instances_at_the_highest_tip() {
+        let (a, b, c) = three();
+        let all = [a, b, c];
+        let set = EndpointSet::fixed(all.to_vec()).with_tip_aware(true);
+        tip(&set, a, 100);
+        tip(&set, b, 100);
+        tip(&set, c, 99);
+        for _ in 0..50 {
+            let mut got = set.pick_distinct(&all, 3, Instant::now(), Need::Tip);
+            got.sort();
+            assert_eq!(got, vec![a, b], "the one a block behind is left out");
+            // One: as any read of the tip, within the slack.
+            assert_eq!(
+                set.pick_distinct(&all, 1, Instant::now(), Need::Tip).len(),
+                1
+            );
+            let two = set.pick_distinct(&all, 2, Instant::now(), Need::Tip);
+            assert!(!two.is_empty() && !two.contains(&c), "{two:?}");
+        }
+        // Within a wider slack it may be chosen, and is still left out.
+        let wide = EndpointSet::fixed(all.to_vec())
+            .with_tip_aware(true)
+            .with_tip_read_slack(2);
+        tip(&wide, a, 100);
+        tip(&wide, b, 99);
+        tip(&wide, c, 98);
+        assert_eq!(
+            wide.pick_distinct(&all, 3, Instant::now(), Need::Tip),
+            vec![a]
+        );
+        // No known tip: distinct instances at random, as many as asked for.
+        let random = EndpointSet::fixed(all.to_vec());
+        let got = random.pick_distinct(&[a, b, c, a], 2, Instant::now(), Need::Tip);
+        assert_eq!(got.len(), 2);
+        assert_ne!(got[0], got[1]);
+        assert_eq!(
+            random
+                .pick_distinct(&all, 5, Instant::now(), Need::Tip)
+                .len(),
+            3
+        );
+        assert!(random
+            .pick_distinct(&[], 2, Instant::now(), Need::Tip)
+            .is_empty());
     }
 
     #[test]

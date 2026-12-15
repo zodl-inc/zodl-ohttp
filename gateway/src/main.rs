@@ -85,6 +85,7 @@ mod store_conn;
 mod subtree_cache;
 mod third_party_cache;
 mod upstream_meta;
+mod utxo_split;
 mod write_fallback;
 mod write_forward;
 
@@ -833,9 +834,12 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
     // FINAL_REPAIR_CONFIRM_PERMITS (default 4): the repair's own permits for its calls to one
     // instance, and its confirmation chunk.
     let final_repair_confirm_permits = settings::final_repair_confirm_permits()?;
+    // lwd_utxo_split_*: many-address GetAddressUtxos(Stream) reads split into chunks run at once.
+    let utxo_split = settings::lwd_utxo_split()?;
     let sources = Arc::new(
         lwd::LwdSources::new(config.clone(), lwd_semaphore.clone())
-            .with_reserved_permits(final_repair_confirm_permits),
+            .with_reserved_permits(final_repair_confirm_permits)
+            .with_utxo_split(utxo_split),
     );
 
     // Singleflight for every RPC except SendTransaction, and the mempool fan-out (one upstream stream per process).
