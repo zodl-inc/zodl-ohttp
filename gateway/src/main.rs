@@ -2829,7 +2829,7 @@ async fn handle_ohttp_request(
     if route_class == origin::RouteClass::Write && local_check.is_some() {
         health::observe_write_stage(
             &network,
-            "local",
+            health::WriteStage::Local,
             if local_unavailable {
                 "unavailable"
             } else {
@@ -2885,19 +2885,27 @@ async fn handle_ohttp_request(
     ) {
         let backend = route.backend_label(&state.config, &inner_request.authority);
         let method_label = health::normalize_method(&inner_request.method);
+        // The `rpc` label of the request, as in ohttp_request_duration_seconds: for a request
+        // the light client server answers, its method name; else `proxy::rpc_label_in`: the first
+        // configured rule for a dynamic host or an alias, a known method name or `other` for
+        // anything else (bounded, never the request's own path).
+        let rpc = if cache_allowed {
+            health::normalize_rpc_name(&inner_request.path, &inner_request.method)
+        } else {
+            proxy::rpc_label_in(&state.config, &inner_request, &route)
+        };
         let requires = state
             .cache
             .as_ref()
             .map(forward_requirements)
             .unwrap_or_default();
-        match forwarder.forward(body.clone(), &requires).await {
+        let kind = write_forward::RequestKind {
+            backend: &backend,
+            rpc: &rpc,
+        };
+        match forwarder.forward(body.clone(), &requires, kind).await {
             write_forward::Forwarded::Answer(answer) => {
                 // The duration the client sees, observed here (the receiving gateway does not).
-                let rpc = if cache_allowed {
-                    health::normalize_rpc_name(&inner_request.path, &inner_request.method)
-                } else {
-                    proxy::rpc_label_in(&state.config, &inner_request, &route)
-                };
                 health::record_duration(
                     &network,
                     "ohttp",
@@ -3378,7 +3386,7 @@ async fn handle_ohttp_request(
         if route_class == origin::RouteClass::Write {
             health::observe_write_stage(
                 &network,
-                "upstream_third_party",
+                health::WriteStage::UpstreamThirdParty,
                 if resp.status < 500 { "ok" } else { "error" },
                 started.elapsed(),
             );
@@ -3417,7 +3425,7 @@ async fn handle_ohttp_request(
             if route_class == origin::RouteClass::Write {
                 health::observe_write_stage(
                     &network,
-                    "upstream_third_party",
+                    health::WriteStage::UpstreamThirdParty,
                     match &fetched {
                         Ok(resp) if resp.status < 500 => "ok",
                         _ => "error",
@@ -3483,7 +3491,7 @@ async fn handle_ohttp_request(
         if route_class == origin::RouteClass::Write {
             health::observe_write_stage(
                 &network,
-                "upstream_third_party",
+                health::WriteStage::UpstreamThirdParty,
                 match &forwarded {
                     Ok((status, _, _)) if *status < 500 => "ok",
                     _ => "error",
@@ -3750,7 +3758,7 @@ async fn handle_ohttp_request(
         if route_class == origin::RouteClass::Write {
             health::observe_write_stage(
                 &network,
-                "upstream_lwd",
+                health::WriteStage::UpstreamLwd,
                 if sent.is_ok() { "ok" } else { "error" },
                 started.elapsed(),
             );
@@ -6630,15 +6638,27 @@ mod handler_tests {
     /// its WRITEs there with `secret` (the hub accepts `forward-secret`), each with upstreams of
     /// its own; `url` replaces the hub's listener (an unreachable one).
     async fn pair(net: &str, secret: &str, url: Option<&str>) -> Pair {
+        pair_with(net, secret, url, |_| {}).await
+    }
+
+    /// `pair` with `tweak` applied to both gateways' configuration.
+    async fn pair_with(
+        net: &str,
+        secret: &str,
+        url: Option<&str>,
+        tweak: impl Fn(&mut Config),
+    ) -> Pair {
         let (hub_tp_url, hub_tp) = upstream(true).await;
         let (hub_lwd_url, hub_lwd) = upstream(false).await;
-        let hub_config = config(net, "redis://127.0.0.1:6379/7", &hub_lwd_url, &hub_tp_url);
+        let mut hub_config = config(net, "redis://127.0.0.1:6379/7", &hub_lwd_url, &hub_tp_url);
+        tweak(&mut hub_config);
         let hub_cache = own_store_cache(&hub_config).await;
         let hub = app_state(hub_config, read_routes_origin(), hub_cache);
         let listener = forward_listener(hub.clone(), "forward-secret").await;
         let (tp_url, tp) = upstream(true).await;
         let (lwd_url, lwd) = upstream(false).await;
-        let read_config = config(net, "redis://127.0.0.1:6379/8", &lwd_url, &tp_url);
+        let mut read_config = config(net, "redis://127.0.0.1:6379/8", &lwd_url, &tp_url);
+        tweak(&mut read_config);
         let read_cache = own_store_cache(&read_config).await;
         let read = forwarding(
             app_state(read_config, read_routes_origin(), read_cache),
@@ -6757,7 +6777,168 @@ mod handler_tests {
         assert_eq!(p.hub_tp.load(Ordering::SeqCst), 2, "not run again");
         assert_eq!(p.tp.load(Ordering::SeqCst), 0);
         assert_eq!(health::write_forwards(net, "replay"), 1);
-        assert!(health::write_stage_count(net, "forward", "answered") >= 2);
+        assert_eq!(health::write_stage_count(net, "forward", "answered"), 2);
+        assert_eq!(
+            health::write_stage_samples(&[
+                ("network", net),
+                ("stage", "forward"),
+                ("result", "replay"),
+                ("backend", "api.example.com"),
+                ("rpc", "other"),
+            ]),
+            1
+        );
+        // The forward stage tells the two kinds of WRITE apart: the light client server's
+        // method name, and the third-party backend with its route label (`other`: this test's
+        // policy has no entry for it). Never the request's own path.
+        let forward_of = |backend: &str, rpc: &str| {
+            health::write_stage_samples(&[
+                ("network", net),
+                ("stage", "forward"),
+                ("result", "answered"),
+                ("backend", backend),
+                ("rpc", rpc),
+            ])
+        };
+        assert_eq!(forward_of("lwd", "SendTransaction"), 1);
+        assert_eq!(forward_of("api.example.com", "other"), 1);
+    }
+
+    /// The forward stage's `backend` and `rpc` come from the configuration only: a third-party
+    /// WRITE is labelled by the configured alias (whatever the case of the request's authority)
+    /// or dynamic host source and by the method and pattern of the first configured rule that
+    /// matches it (not the request's method, path or query); an authority the configuration does
+    /// not know is `other`.
+    #[tokio::test]
+    async fn the_forward_stage_is_labelled_by_configured_names_only() {
+        if !store_up("redis://127.0.0.1:6379", "the test Redis").await {
+            return;
+        }
+        health::init_metrics();
+        let net = "testnet-forward-labels";
+        let p = pair_with(net, "forward-secret", None, |c| {
+            c.backends_policy.insert(
+                "api.example.com".to_string(),
+                vec![("*".to_string(), "/v1/*".to_string())],
+            );
+            // A dynamic host source `labels` whose list serves `dyn.example.org` with the
+            // routes `POST /round/*` (a dynamic host's class comes from its lists, and GET is the
+            // only read route of the test source's list, so a POST is a WRITE), pointed at an
+            // address nothing listens on (the request stays off the network).
+            c.dynamic_hosts = dynamic_hosts::DynamicHosts::for_tests(
+                "labels",
+                "POST /round/*",
+                &["https://dyn.example.org"],
+                dynamic_hosts::Reserved::default(),
+            );
+            c.dynamic_hosts
+                .redirect_unvalidated("dyn.example.org", "http://127.0.0.1:1");
+        })
+        .await;
+        let n = Uuid::new_v4().to_string();
+        let write = |authority: &str, path: &str, tag: &str| {
+            bhttp(
+                "POST",
+                authority,
+                path,
+                "application/json",
+                format!("{{\"n\":\"{n}-{tag}\"}}").as_bytes(),
+            )
+        };
+        let (status, _, _) = post(&p.read, write("api.example.com", "/v1/send", "a")).await;
+        assert_eq!(status, 200);
+        // The alias in another case, a path with an id and a query: labelled by the configured
+        // alias and rule (whatever the receiving gateway answers).
+        post(
+            &p.read,
+            write("API.Example.COM", "/v1/accounts/0x1234abcd?id=987", "b"),
+        )
+        .await;
+        // Not a configured authority: forwarded like any WRITE, labelled `other`.
+        post(
+            &p.read,
+            write("unknown.example.org", "/v1/send/secret-id", "c"),
+        )
+        .await;
+        // A host of the dynamic source, with an id and a query: the source's configured name
+        // and its list's route, never the host or the path.
+        post(&p.read, write("dyn.example.org", "/round/abc123?id=7", "d")).await;
+        post(&p.read, send_tx(&n)).await;
+        // All five were forwarded and answered by the receiving gateway.
+        assert_eq!(health::write_forwards(net, "answered"), 5);
+
+        let mut labels: Vec<(String, String)> =
+            health::write_stage_series(&[("network", net), ("stage", "forward")])
+                .iter()
+                .map(|m| {
+                    (
+                        health::label_value(m, "backend").unwrap_or_default(),
+                        health::label_value(m, "rpc").unwrap_or_default(),
+                    )
+                })
+                .collect();
+        labels.sort();
+        labels.dedup();
+        assert_eq!(
+            labels,
+            [
+                ("api.example.com".to_string(), "* /v1/*".to_string()),
+                ("dynamic:labels".to_string(), "POST /round/*".to_string()),
+                ("lwd".to_string(), "SendTransaction".to_string()),
+                ("other".to_string(), "other".to_string()),
+            ],
+            "only configured names, never the request's own authority, method, path or query"
+        );
+        assert_eq!(
+            health::write_stage_samples(&[
+                ("network", net),
+                ("stage", "forward"),
+                ("result", "answered"),
+                ("backend", "api.example.com"),
+                ("rpc", "* /v1/*"),
+            ]),
+            2
+        );
+        // The unknown authority and the dynamic host were forwarded and the receiving gateway
+        // answered them (with its own refusal or upstream error), each under its configured
+        // names.
+        for (backend, rpc) in [("other", "other"), ("dynamic:labels", "POST /round/*")] {
+            assert_eq!(
+                health::write_stage_samples(&[
+                    ("network", net),
+                    ("stage", "forward"),
+                    ("result", "answered"),
+                    ("backend", backend),
+                    ("rpc", rpc),
+                ]),
+                1,
+                "{backend} {rpc}"
+            );
+        }
+        // The same pairs as the requests' own durations (ohttp_request_duration_seconds).
+        let mut durations: Vec<(String, String)> = health::REGISTRY
+            .gather()
+            .into_iter()
+            .filter(|f| f.get_name() == "ohttp_request_duration_seconds")
+            .flat_map(|f| f.get_metric().to_vec())
+            .filter(|m| health::label_value(m, "network").as_deref() == Some(net))
+            .map(|m| {
+                (
+                    health::label_value(&m, "backend").unwrap_or_default(),
+                    health::label_value(&m, "rpc").unwrap_or_default(),
+                )
+            })
+            .collect();
+        durations.sort();
+        durations.dedup();
+        assert_eq!(durations, labels);
+        // The other stages keep empty `backend` and `rpc` labels.
+        let local = health::write_stage_series(&[("network", net), ("stage", "local")]);
+        assert!(!local.is_empty(), "the local stage ran");
+        assert!(local
+            .iter()
+            .all(|m| health::label_value(m, "backend").as_deref() == Some("")
+                && health::label_value(m, "rpc").as_deref() == Some("")));
     }
 
     /// Where the gateway at the hub store did not run the WRITE (no connection, a refused
@@ -6777,6 +6958,17 @@ mod handler_tests {
         assert_eq!((status, body.as_slice()), (200, &b"ok"[..]));
         assert_eq!(p.tp.load(Ordering::SeqCst), 1, "decided and run here");
         assert_eq!(health::write_forwards(net, "connect"), 1);
+        // Not run there, decided here: the forward stage carries the request's labels too.
+        assert_eq!(
+            health::write_stage_samples(&[
+                ("network", net),
+                ("stage", "forward"),
+                ("result", "declined"),
+                ("backend", "api.example.com"),
+                ("rpc", "other"),
+            ]),
+            1
+        );
         post(&p.read, third_party_write(&Uuid::new_v4().to_string())).await;
         assert_eq!(p.tp.load(Ordering::SeqCst), 2);
         assert_eq!(
@@ -6849,6 +7041,17 @@ mod handler_tests {
         assert_eq!(status, 503, "{}", String::from_utf8_lossy(&body));
         assert_eq!(tp.load(Ordering::SeqCst), 0, "nothing run here");
         assert_eq!(health::write_forwards(net, "timeout"), 1);
+        // A WRITE that failed closed carries its request's labels too.
+        assert_eq!(
+            health::write_stage_samples(&[
+                ("network", net),
+                ("stage", "forward"),
+                ("result", "failed"),
+                ("backend", "api.example.com"),
+                ("rpc", "other"),
+            ]),
+            1
+        );
     }
 
     /// The receiving gateway decides a forwarded WRITE at every store it checks itself, as a

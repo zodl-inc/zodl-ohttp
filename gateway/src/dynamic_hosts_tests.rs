@@ -1481,6 +1481,161 @@ fn the_per_host_cap_is_counted_in_the_entry() {
     assert!(hosts.lookup("a.example.org").unwrap().check_rate().is_err());
 }
 
+/// The `backend` and `rpc` labels of a request (those of `ohttp_request_duration_seconds` and of
+/// the forward stage of `ohttp_write_stage_duration_seconds`) come from the configuration and
+/// the fixed method names only: a dynamic host's source name and list route, an alias (in any
+/// case) and its policy rule, never the request's own authority, method, path or query.
+#[test]
+fn request_labels_come_from_the_configuration_only() {
+    let config = routed_config("labels", &["https://a.example.org"]);
+    // An alias: its configured key and rule, whatever the case or the query.
+    for authority in ["prices.example.com", "PRICES.Example.COM"] {
+        assert_eq!(
+            proxy::backend_label(&config, authority),
+            "prices.example.com"
+        );
+        assert_eq!(
+            proxy::rpc_label(&config, &get(authority, "/v1/quotes?id=12345")),
+            "GET /v1/quotes",
+            "{authority}"
+        );
+    }
+    assert_eq!(
+        proxy::rpc_label(&config, &get("prices.example.com", "/v2/secret-id")),
+        "other",
+        "no rule matches"
+    );
+    // An alias named with a port is not that alias (routing looks the authority up as given):
+    // `backend` is the alias (port stripped), `rpc` the fallback, as in
+    // ohttp_request_duration_seconds.
+    assert_eq!(
+        proxy::backend_label(&config, "prices.example.com:443"),
+        "prices.example.com"
+    );
+    assert_eq!(
+        proxy::rpc_label(&config, &get("prices.example.com:443", "/v1/quotes")),
+        "other"
+    );
+    assert_eq!(
+        proxy::rpc_label(
+            &config,
+            &request(
+                "POST",
+                "prices.example.com:443",
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/SendTransaction"
+            )
+        ),
+        "SendTransaction"
+    );
+    // An alias configured with a port: `backend` drops the port before its lookup (`other`),
+    // `rpc` looks the authority up as given (the alias's rule): both as in
+    // ohttp_request_duration_seconds.
+    let mut ported = config.clone();
+    ported.backends.insert(
+        "ported.example.com:8443".to_string(),
+        "https://ported-upstream.example.com".to_string(),
+    );
+    ported.backends_policy.insert(
+        "ported.example.com:8443".to_string(),
+        vec![("POST".to_string(), "/v1/*".to_string())],
+    );
+    assert_eq!(
+        proxy::backend_label(&ported, "ported.example.com:8443"),
+        "other"
+    );
+    assert_eq!(
+        proxy::rpc_label(
+            &ported,
+            &request("POST", "ported.example.com:8443", "/v1/send")
+        ),
+        "POST /v1/*"
+    );
+    // With the same host configured without the port too, `backend` names that one.
+    ported.backends.insert(
+        "ported.example.com".to_string(),
+        "https://ported-upstream.example.com".to_string(),
+    );
+    assert_eq!(
+        proxy::backend_label(&ported, "ported.example.com:8443"),
+        "ported.example.com"
+    );
+    // An unknown authority: backend other; its rpc is a known light client server method name
+    // or other, never its path.
+    assert_eq!(proxy::backend_label(&config, "unknown.example"), "other");
+    assert_eq!(
+        proxy::rpc_label(&config, &get("unknown.example", "/v1/quotes/abc")),
+        "other"
+    );
+    assert_eq!(
+        proxy::rpc_label(
+            &config,
+            &request(
+                "POST",
+                "unknown.example",
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/SendTransaction"
+            )
+        ),
+        "SendTransaction"
+    );
+    // The light client server: its known method names, or other.
+    let lwd = config.gateway_hosts[0].clone();
+    assert_eq!(proxy::backend_label(&config, &lwd), "lwd");
+    assert_eq!(
+        proxy::rpc_label(
+            &config,
+            &request(
+                "POST",
+                &lwd,
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/SendTransaction"
+            )
+        ),
+        "SendTransaction"
+    );
+    assert_eq!(
+        proxy::rpc_label(
+            &config,
+            &request(
+                "POST",
+                &lwd,
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/Made9Up"
+            )
+        ),
+        "other"
+    );
+    for authority in ["a.example.org", "A.Example.ORG", "a.example.org:443"] {
+        assert_eq!(
+            proxy::backend_label(&config, authority),
+            "dynamic:labels",
+            "{authority}"
+        );
+        assert_eq!(
+            proxy::rpc_label(&config, &get(authority, "/shielded-vote/round/7")),
+            "GET /shielded-vote/*",
+            "{authority}"
+        );
+    }
+    assert_eq!(
+        proxy::rpc_label(
+            &config,
+            &get("a.example.org", "/shielded-vote/round/abc123?id=9")
+        ),
+        "GET /shielded-vote/*"
+    );
+    assert_eq!(
+        proxy::rpc_label(
+            &config,
+            &request("POST", "a.example.org", "/shielded-vote/v1/submit")
+        ),
+        "POST /shielded-vote/v1/submit"
+    );
+    assert_eq!(
+        proxy::rpc_label(&config, &request("DELETE", "a.example.org", "/x/1")),
+        "other",
+        "no route admits it"
+    );
+    assert_eq!(proxy::backend_label(&config, "z.example.org"), "other");
+}
+
 #[test]
 fn the_served_set_is_swapped_whole_under_load() {
     let config = routed_config("swap", &["https://a.example.org", "https://b.example.org"]);

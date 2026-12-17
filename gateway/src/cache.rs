@@ -3986,7 +3986,7 @@ impl ResponseCache {
         );
         crate::health::observe_write_stage(
             &self.network,
-            "replica_wait",
+            crate::health::WriteStage::ReplicaWait,
             if matches!(local, LocalWait::Acked) {
                 "acknowledged"
             } else {
@@ -5878,7 +5878,7 @@ impl ResponseCache {
                     };
                     crate::health::observe_write_stage(
                         &self.network,
-                        "hub",
+                        crate::health::WriteStage::Hub,
                         result,
                         started.elapsed(),
                     );
@@ -5901,7 +5901,7 @@ impl ResponseCache {
                         };
                         crate::health::observe_write_stage(
                             &self.network,
-                            "standby",
+                            crate::health::WriteStage::Standby,
                             result,
                             started.elapsed(),
                         );
