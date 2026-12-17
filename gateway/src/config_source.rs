@@ -112,7 +112,8 @@ pub fn wipe_settings(keys: &[&str], installed: Option<&mut Installed>) {
 /// ([`settings::secret_variables`]: the HPKE private keys `HPKE_KEYS`, `HPKE_PRIVATE_KEY` and
 /// `HPKE_ACCEPT_ONLY_KEYS`, the signing seed `CONFIGS_SIGNING_SEED_HEX`, the relay secrets
 /// `RELAY_SECRET` and `RELAY_SECRETS`, the WRITE forwarding secrets `REPLAY_WRITE_FORWARD_SECRET`
-/// and `WRITE_FORWARD_SECRETS`, the Flexa key `FLEXA_PUBLISHABLE_KEY`, the version 2 envelope's
+/// and `WRITE_FORWARD_SECRETS` and TLS keys `REPLAY_WRITE_FORWARD_TLS_KEY` and
+/// `WRITE_FORWARD_TLS_KEY`, the Flexa key `FLEXA_PUBLISHABLE_KEY`, the version 2 envelope's
 /// key pair `CONFIGS_SIGNING_V2_KEYS`) to anything but an empty
 /// or blank value (which counts as unset, as every variable does). Secrets are read from secret
 /// files only (`{ file = "/run/secrets/..." }`); none is ever read from the environment, and a

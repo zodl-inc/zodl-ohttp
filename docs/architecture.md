@@ -250,8 +250,15 @@ whose store there gave no verdict after the nonce may have been stored (deciding
 would find the request's own nonce and answer a replay); the client retries
 with a new Encapsulated Request. The connection is PINGed every 2 s, so a receiving gateway that
 vanished without closing it is noticed within seconds. Third-party WRITEs take the same path, so
-the receiving gateway's per-backend caps and third-party rules apply to them. The link must be
-private and must not answer on the receiving gateway's behalf (no proxy of its own in between).
+the receiving gateway's per-backend caps and third-party rules apply to them. The link must not
+answer on the receiving gateway's behalf (no proxy of its own in between, so no TLS-terminating
+proxy either). In cleartext (`http://`) it must also be private. With `https://` it is TLS 1.3
+between the two gateways themselves (`WRITE_FORWARD_TLS` on the listener, a client certificate on
+the read origin where the listener requires one, hybrid X25519MLKEM768 key exchange by default):
+the forwarding client hands a connection to its HTTP/2 client only once the receiving gateway has
+sent its HTTP/2 preface after the handshake, so a refused client certificate (which TLS 1.3
+reports after the client's side of the handshake is done) is still "no connection" and decided
+locally, never a failure after sending.
 
 The receiving gateway's own security store must be the hub store of the read origins, its second
 store their standby stores, with the same one-sided routes and fail-closed settings; the two

@@ -785,6 +785,7 @@ fn every_variable_is_read_through_the_configuration_source_and_classified() {
             "settings.rs:env",
             "settings.rs:env",
             "write_forward.rs:k",
+            "write_forward.rs:k",
         ],
         "a new indirect read: list it here once its variables are in SETTINGS or the policy"
     );

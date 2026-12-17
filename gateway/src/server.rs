@@ -218,14 +218,52 @@ const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// in flight, so its requests never queue in its client for a stream.
 const HTTP2_MAX_STREAMS: u32 = 1024;
 
-/// `serve` for a listener that speaks cleartext HTTP/2 only (prior knowledge, no HTTP/1): the
+/// `serve` for a listener that speaks HTTP/2 only (prior knowledge, no HTTP/1): the
 /// forwarded-WRITE listener (`WRITE_FORWARD_BIND_ADDR`), whose one client is the pooled HTTP/2
 /// client of the read origins, which multiplexes their WRITEs on one connection (an HTTP/1
 /// keep-alive connection closed by the server while a request is being written would also fail
 /// a WRITE closed that never arrived). A connection must send the client
 /// preface within `HTTP2_PREFACE_DEADLINE`, at most `HTTP2_MAX_CONNECTIONS` are kept, and one
 /// whose PINGs go unanswered is closed.
-pub async fn serve_http2<M, S>(listener: TcpListener, mut make_service: M) -> io::Result<()>
+///
+/// `tls` (`WRITE_FORWARD_TLS` `optional` or `required`, `forward_tls.rs`): a connection whose
+/// first byte is a TLS handshake record is a TLS connection. Its handshake must be done within
+/// `HTTP2_PREFACE_DEADLINE` of the accept; the HTTP/2 connection then starts at once, so the
+/// server's preface (its SETTINGS) is the first thing the client receives (the forwarding client
+/// waits for it before it sends a request), and the client preface has `HTTP2_PREFACE_DEADLINE`
+/// again from there. Any other connection is cleartext HTTP/2, served through the same watched
+/// path as a TLS connection (the server's preface first, the whole client preface by the
+/// deadline counted from the accept). In `optional` mode its requests are run as before; in
+/// `required` mode the receiving handler, which runs only requests marked
+/// [`crate::forward_tls::ForwardTransport::Tls`] with a verified client certificate, answers
+/// them with a lasting decline, so that a forwarder still on cleartext decides its WRITEs
+/// itself instead of losing them to a closed connection. Every request is marked with its
+/// transport. Connections are counted (`ohttp_write_forward_connections_total`) when they
+/// fail (no bytes, a failed handshake, no ALPN `h2`) or once their client preface arrived or did
+/// not in time. `None`: cleartext only, as before.
+pub async fn serve_http2<M, S>(
+    listener: TcpListener,
+    make_service: M,
+    tls: Option<std::sync::Arc<crate::forward_tls::ForwardTlsServer>>,
+) -> io::Result<()>
+where
+    M: Service<SocketAddr, Response = S, Error = Infallible>,
+    S: Service<Request<Incoming>, Response = axum::response::Response, Error = Infallible>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
+    serve_http2_with_deadline(listener, make_service, tls, HTTP2_PREFACE_DEADLINE).await
+}
+
+/// [`serve_http2`] with another preface deadline (tests).
+pub(crate) async fn serve_http2_with_deadline<M, S>(
+    listener: TcpListener,
+    mut make_service: M,
+    tls: Option<std::sync::Arc<crate::forward_tls::ForwardTlsServer>>,
+    preface_deadline: Duration,
+) -> io::Result<()>
 where
     M: Service<SocketAddr, Response = S, Error = Infallible>,
     S: Service<Request<Incoming>, Response = axum::response::Response, Error = Infallible>
@@ -248,6 +286,8 @@ where
             continue;
         };
         set_nodelay(&stream, remote_addr);
+        // From the accept, not from when the connection's service or task is ready.
+        let until = tokio::time::Instant::now() + preface_deadline;
         poll_fn(|cx| make_service.poll_ready(cx))
             .await
             .unwrap_or_else(|never| match never {});
@@ -255,27 +295,218 @@ where
             .call(remote_addr)
             .await
             .unwrap_or_else(|never| match never {});
+        let tls = tls.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if !preface_arrives(&stream, HTTP2_PREFACE_DEADLINE).await {
-                debug!(peer = %remote_addr, "no HTTP/2 client preface in time, closing");
+            let Some(tls) = tls else {
+                serve_cleartext_h2(stream, remote_addr, until, service).await;
                 return;
-            }
-            let mut builder = auto::Builder::new(TokioExecutor::new()).http2_only();
-            builder
-                .http2()
-                .timer(TokioTimer::new())
-                .keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
-                .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
-                .max_concurrent_streams(HTTP2_MAX_STREAMS);
-            let io = TokioIo::new(stream);
-            if let Err(err) = builder
-                .serve_connection(io, TowerToHyperService::new(service))
-                .await
-            {
-                debug!(peer = %remote_addr, error = %err, "connection ended with an error");
+            };
+            use crate::forward_tls::{
+                Admission, ClientCert, ForwardTransport, ListenerMode, TLS_HANDSHAKE_RECORD,
+            };
+            match first_byte_by(&stream, until).await {
+                None => {
+                    tls.record(ClientCert::None, "-", Admission::Refused);
+                    debug!(peer = %remote_addr, "no bytes in time, closing");
+                }
+                Some(TLS_HANDSHAKE_RECORD) => {
+                    match tokio::time::timeout_at(until, tls.accept(stream, remote_addr)).await {
+                        Ok(Some((stream, cert, group))) => {
+                            // The client preface gets a window of its own from here: the
+                            // server's preface goes out first, and a client that got it must
+                            // not find the connection closing as it answers.
+                            let preface_until = tokio::time::Instant::now() + preface_deadline;
+                            let counted =
+                                |preface: bool| tls.admitted(remote_addr, cert, group, preface);
+                            let marked = mark(
+                                service,
+                                ForwardTransport::Tls {
+                                    client_verified: cert == ClientCert::Verified,
+                                },
+                            );
+                            serve_watched_h2(stream, remote_addr, preface_until, marked, counted)
+                                .await;
+                        }
+                        // Refused: counted and logged by `accept`.
+                        Ok(None) => {}
+                        Err(_) => {
+                            tls.record(ClientCert::Failed, "-", Admission::Refused);
+                            debug!(peer = %remote_addr, "TLS handshake not done in time, closing");
+                        }
+                    }
+                }
+                // Counted once the client preface is there (a probe or other bytes are not a
+                // cleartext forwarder).
+                Some(_) if tls.mode() == ListenerMode::Required => {
+                    let marked = mark(service, ForwardTransport::Cleartext);
+                    let counted = |preface: bool| {
+                        let admission = if preface {
+                            Admission::Declined
+                        } else {
+                            Admission::Refused
+                        };
+                        tls.record(ClientCert::Plaintext, "-", admission)
+                    };
+                    serve_watched_h2(stream, remote_addr, until, marked, counted).await;
+                }
+                Some(_) => {
+                    let counted = |preface: bool| {
+                        let admission = if preface {
+                            Admission::Accepted
+                        } else {
+                            Admission::Refused
+                        };
+                        tls.record(ClientCert::Plaintext, "-", admission)
+                    };
+                    let marked = mark(service, ForwardTransport::Cleartext);
+                    serve_watched_h2(stream, remote_addr, until, marked, counted).await;
+                }
             }
         });
+    }
+}
+
+/// `service` with every request marked as having come over `transport`.
+fn mark<S>(
+    service: S,
+    transport: crate::forward_tls::ForwardTransport,
+) -> impl Service<
+    Request<Incoming>,
+    Response = axum::response::Response,
+    Error = Infallible,
+    Future = S::Future,
+> + Clone
+       + Send
+       + 'static
+where
+    S: Service<Request<Incoming>, Response = axum::response::Response, Error = Infallible>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
+    use tower::ServiceExt;
+    service.map_request(move |mut request: Request<Incoming>| {
+        request.extensions_mut().insert(transport);
+        request
+    })
+}
+
+/// The HTTP/2 server of one forwarded-WRITE connection.
+fn http2_builder() -> auto::Builder<TokioExecutor> {
+    let mut builder = auto::Builder::new(TokioExecutor::new()).http2_only();
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+        .max_concurrent_streams(HTTP2_MAX_STREAMS);
+    builder
+}
+
+/// A cleartext HTTP/2 connection to a listener without TLS: the client preface must be there
+/// by `until` (peeked), then it is served.
+async fn serve_cleartext_h2<S>(
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    until: tokio::time::Instant,
+    service: S,
+) where
+    S: Service<Request<Incoming>, Response = axum::response::Response, Error = Infallible>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
+    if !preface_arrives_by(&stream, until).await {
+        debug!(peer = %peer, "no HTTP/2 client preface in time, closing");
+        return;
+    }
+    if let Err(err) = http2_builder()
+        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service))
+        .await
+    {
+        debug!(peer = %peer, error = %err, "connection ended with an error");
+    }
+}
+
+/// A connection to a listener with `WRITE_FORWARD_TLS` set (an accepted TLS connection, or
+/// cleartext): served at once (the server's preface goes out first), and closed at `until`
+/// unless the whole client preface (its fixed part and SETTINGS frame) has been read by then.
+/// `preface`: told once whether it was.
+async fn serve_watched_h2<IO, S>(
+    stream: IO,
+    peer: SocketAddr,
+    until: tokio::time::Instant,
+    service: S,
+    preface: impl FnOnce(bool),
+) where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: Service<Request<Incoming>, Response = axum::response::Response, Error = Infallible>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
+    let (stream, signal) = crate::forward_tls::PrefaceWatch::new(stream);
+    let builder = http2_builder();
+    let conn = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
+    tokio::pin!(conn);
+    let arrived = || signal.complete();
+    // Told once: when the client preface has been read, or at `until` without it.
+    let mut preface = Some(preface);
+    let preface_read = signal.wait();
+    tokio::pin!(preface_read);
+    let deadline = tokio::time::sleep_until(until);
+    tokio::pin!(deadline);
+    let ended = loop {
+        tokio::select! {
+            ended = &mut conn => {
+                if let Some(told) = preface.take() {
+                    told(arrived());
+                }
+                break ended;
+            }
+            complete = &mut preface_read, if preface.is_some() => {
+                if let Some(told) = preface.take() {
+                    told(complete);
+                }
+                // Not a client preface: closed at once.
+                if !complete {
+                    debug!(peer = %peer, "not an HTTP/2 client preface, closing");
+                    return;
+                }
+            }
+            _ = &mut deadline, if preface.is_some() => {
+                // The preface may have completed in this same round (select polls in any
+                // order): then it arrived in time.
+                if arrived() {
+                    if let Some(told) = preface.take() {
+                        told(true);
+                    }
+                    continue;
+                }
+                if let Some(told) = preface.take() {
+                    told(false);
+                }
+                debug!(peer = %peer, "no HTTP/2 client preface in time, closing");
+                return;
+            }
+        }
+    };
+    if let Err(err) = ended {
+        debug!(peer = %peer, error = %err, "connection ended with an error");
+    }
+}
+
+/// The first byte of `stream` (peeked, left for the connection to read), if one arrives by
+/// `until`.
+async fn first_byte_by(stream: &tokio::net::TcpStream, until: tokio::time::Instant) -> Option<u8> {
+    let mut buf = [0u8; 1];
+    match tokio::time::timeout_at(until, stream.peek(&mut buf)).await {
+        Ok(Ok(1)) => Some(buf[0]),
+        _ => None,
     }
 }
 
@@ -291,8 +522,13 @@ fn set_nodelay(stream: &tokio::net::TcpStream, peer: SocketAddr) {
 
 /// Whether the 24 bytes of the HTTP/2 client preface arrive on `stream` within `deadline`
 /// (peeked, left for the connection to read).
+#[cfg(test)]
 async fn preface_arrives(stream: &tokio::net::TcpStream, deadline: Duration) -> bool {
-    let until = tokio::time::Instant::now() + deadline;
+    preface_arrives_by(stream, tokio::time::Instant::now() + deadline).await
+}
+
+/// [`preface_arrives`] by the instant `until`.
+async fn preface_arrives_by(stream: &tokio::net::TcpStream, until: tokio::time::Instant) -> bool {
     let mut buf = [0u8; 24];
     loop {
         // Checked on every round: a peek with part of the preface waiting returns at once, so

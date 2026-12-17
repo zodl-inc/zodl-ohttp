@@ -19,7 +19,7 @@ tokio-util = "0.7"
 
 # HTTP server
 axum = "0.8"
-tower = "0.5"
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace", "timeout", "cors"] }
 hyper = { version = "1.5", features = ["full"] }
 # Used directly by `server.rs` (TokioTimer, auto::Builder, TowerToHyperService); these features
@@ -37,6 +37,12 @@ openssl-sys = "0.9"
 foreign-types = "0.3"
 openssl-probe = "0.2"
 http-body-util = "0.1"
+# TLS on the WRITE forwarding link (`forward_tls.rs`): rustls with the aws-lc-rs provider and its
+# defaults, which offer the hybrid X25519MLKEM768 first (`prefer-post-quantum`); TLS 1.3 only.
+# The link names its provider explicitly; `ring`, which the crates already in the tree enable,
+# is installed as the process default at startup (`main`), as it was the only provider before.
+rustls = { version = "0.23.45", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "ring", "std", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false }
 
 # OHTTP / HPKE: the classic suite (`x25519`, `aes`) and the hybrid MLKEM1024-P384, HKDF-SHA384,
 # AES-256-GCM (`mlkem`, `nistp`, `hkdfsha2`). Pinned exactly, as in the client: the release that
@@ -177,6 +183,8 @@ pin-signature = { package = "signature", version = "=3.0.0", default-features = 
 zeroize = "1"
 
 [dev-dependencies]
+# Throwaway certificate authorities and certificates for the WRITE forwarding TLS tests.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # Paused-clock tests of the streaming encoder and the block cache.
 tokio = { version = "1.42", features = ["full", "test-util"] }
 # The client half of the chunked HPKE exchange in the tests, with hpke's own random source
