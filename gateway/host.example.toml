@@ -10,6 +10,8 @@ schema = 1
 cache_password = { file = "/run/secrets/cache_password" }
 peer_urls = { file = "/run/secrets/replay_peer_urls" }
 forward_secret = { file = "/run/secrets/replay_write_forward_secret" }
+# The forwarding client's TLS key: the DER private key, base64 on one line.
+forward_tls_key = { file = "/run/secrets/replay_write_forward_tls_key" }
 
 [settings]
 network = "mainnet"                            # NETWORK
@@ -28,5 +30,9 @@ redis_security_url = "rediss://security.example:6380"
 replay_peer_urls = { secret = "peer_urls" }    # REPLAY_PEER_URLS
 replay_peer_mode = "async-reads"               # REPLAY_PEER_MODE
 replay_standby_urls = ["rediss://standby.example:6380"]   # REPLAY_STANDBY_URLS
-replay_write_forward_url = "http://hub.example:9443"      # REPLAY_WRITE_FORWARD_URL
+replay_write_forward_url = "https://hub.example:9443"     # REPLAY_WRITE_FORWARD_URL
 replay_write_forward_secret = { secret = "forward_secret" }
+# TLS to the receiving gateway (an https:// URL): its trust anchors, this origin's certificate.
+replay_write_forward_tls_ca_file = "/run/secrets/forward-ca.pem"
+replay_write_forward_tls_cert_file = "/run/secrets/forward-client.pem"
+replay_write_forward_tls_key = { secret = "forward_tls_key" }

@@ -39,6 +39,31 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   second); any other query (no `sum by`, `sum without (...)`, a series count, an alert on such a
   series, a one-to-one match on the old labels) now sees one series per `backend` and `rpc`:
   aggregate it with `sum by (le, ...)` first.
+- WRITE forwarding can run over TLS. A read origin with an `https://`
+  `REPLAY_WRITE_FORWARD_URL` speaks TLS 1.3 to the receiving gateway (rustls, aws-lc-rs provider,
+  its default groups with X25519MLKEM768 first, ALPN `h2`, no resumption, no early data), checks
+  its certificate against `REPLAY_WRITE_FORWARD_TLS_CA_FILE` (for
+  `REPLAY_WRITE_FORWARD_TLS_SERVER_NAME` or the URL's host) and presents
+  `REPLAY_WRITE_FORWARD_TLS_CERT_FILE` with the secret `REPLAY_WRITE_FORWARD_TLS_KEY`. The
+  receiving gateway's listener gets `WRITE_FORWARD_TLS`: `off` (the default: cleartext as
+  before), `optional` (TLS with the client certificate verified against
+  `WRITE_FORWARD_TLS_CLIENT_CA_FILE` when presented, a failing one refusing the handshake; TLS
+  without one and cleartext on the same port served; every connection counted) or `required` (a
+  verified client certificate or no TLS connection; a cleartext request gets a lasting decline), with `WRITE_FORWARD_TLS_CERT_FILE` and
+  the secret `WRITE_FORWARD_TLS_KEY`. The keys are `[secrets]` entries (the DER key in base64 on
+  one line); the certificate and trust anchor files are read once at startup. The forwarding
+  secret is still checked in every mode. The failure semantics stay those of cleartext: a TCP
+  failure, a failed handshake, a certificate either end refuses, or no HTTP/2 preface from the
+  receiving gateway within the connect timeout (the client waits for it before sending, since
+  TLS 1.3 reports a refused client certificate after the client's side of the handshake) is "no
+  connection" and the WRITE is decided at the read origin; only a request that was sent and lost
+  fails closed. With `https://` the connect timeout is one budget for the whole connection (name
+  resolution, TCP, the handshake and the preface). With either scheme, a
+  WRITE whose forward timeout passes, or whose connection breaks, before the HTTP client asked
+  for its body (none of it sent, and its body then never is) is decided at the read origin
+  (`ohttp_write_forward_total{result="unsent"}`) instead of failing closed. New metrics `ohttp_write_forward_connections_total` (listener) and
+  `ohttp_write_forward_client_connections_total` (forwarding client). Nothing about TLS changes
+  until these settings are set.
 - With a permanent tier (`PERMANENT_REDIS_URL`), a `GetTransaction` answer for a transaction
   mined 100 or more blocks below the tip is also kept there, under the hash of the request (no
   epoch, policy or backend in the key), so it outlives a cache flush and reaches every gateway

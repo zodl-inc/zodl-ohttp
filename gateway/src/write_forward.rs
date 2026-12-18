@@ -40,6 +40,13 @@
 //!   (no connection, the secret, readiness, a requirement, not a receiving gateway at that URL),
 //!   after an unclear answer of its store, or after three one-off declines in a row, for
 //!   `REPLAY_WRITE_FORWARD_BACKOFF_MS` does so at once (`skipped`);
+//! - a WRITE whose time is up, or whose connection breaks, before the HTTP client asked for its
+//!   body (still waiting for its connection): not a byte
+//!   of its Encapsulated Request was sent, and none will be (its body is given up first), so it
+//!   is decided here, as with no connection (`unsent`), and forwarding pauses for the backoff.
+//!   Once the HTTP client has the body (it asks for it once the request is dispatched on a
+//!   connection, before flow control or even its stream allows sending, and may hold it), the
+//!   WRITE may be sent and fails closed as below;
 //! - no answer in time, a connection that broke after the request was sent, or an answer saying
 //!   its replay store gave no verdict after the nonce may have been stored (`DECLINE_UNCLEAR`):
 //!   the receiving gateway may have taken the nonce (and in the first two cases run the WRITE),
@@ -66,10 +73,17 @@
 //! say, and opens it before it asks its replay store, so a request it cannot open costs no
 //! nonce.
 //!
-//! The link carries the Encapsulated Request, the sealed answer and the forwarding secret in
-//! clear (cleartext HTTP/2): use it on a private network only. A holder of the secret can submit
-//! Encapsulated Requests like a relay; replay protection, freshness and the route policy still
-//! apply to them.
+//! With an `http://` URL the link carries the Encapsulated Request, the sealed answer and the
+//! forwarding secret in clear (cleartext HTTP/2): use it on a private network only. With an
+//! `https://` URL it is TLS 1.3 (`forward_tls.rs`): the receiving gateway's certificate is
+//! checked against `REPLAY_WRITE_FORWARD_TLS_CA_FILE`, the read origin may present a client
+//! certificate of its own (`REPLAY_WRITE_FORWARD_TLS_CERT_FILE`), and the receiving gateway's
+//! listener (`WRITE_FORWARD_TLS`) verifies one presented when `optional` (and counts what it
+//! saw) and requires one when `required`. A TLS connection
+//! that cannot be established, the client certificate refused included, is "no connection"
+//! (the read origin decides the WRITE), as it is without TLS. A holder of the secret (and, with
+//! `required`, of a client certificate) can submit Encapsulated Requests like a relay; replay
+//! protection, freshness and the route policy still apply to them.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -77,10 +91,18 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper_util::client::legacy::{connect::HttpConnector, Client};
+use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use crate::config::RelaySecret;
+use crate::forward_tls::{
+    ClientTlsSettings, ForwardConnector, KeySecret, ListenerMode, ServerTlsSettings,
+};
+
+/// The secret setting of a read origin's TLS client key (`forward_tls::KeySecret`).
+pub const CLIENT_KEY_SETTING: &str = "REPLAY_WRITE_FORWARD_TLS_KEY";
+/// The secret setting of the receiving gateway's TLS listener key.
+pub const RECEIVER_KEY_SETTING: &str = "WRITE_FORWARD_TLS_KEY";
 
 /// The path forwarded WRITEs are posted to on the receiving gateway's listener.
 pub const FORWARD_PATH: &str = "/ohttp-gateway/internal/v1/write";
@@ -159,27 +181,67 @@ const ONE_OFF_DECLINES_BEFORE_PAUSE: u64 = 3;
 /// The forwarding side (`REPLAY_WRITE_FORWARD_*`).
 #[derive(Clone, Debug)]
 pub struct ForwardConfig {
-    /// `http://host:port`, the path set to `FORWARD_PATH`.
+    /// `http://host:port` or `https://host:port`, the path set to `FORWARD_PATH`.
     pub url: hyper::Uri,
     pub secret: String,
     pub connect_timeout: Duration,
     pub timeout: Duration,
     pub backoff: Duration,
+    /// With an `https://` URL: `REPLAY_WRITE_FORWARD_TLS_*`.
+    pub tls: Option<ClientTlsSettings>,
+}
+
+/// The raw `REPLAY_WRITE_FORWARD_TLS_*` values (`ForwardConfig::parse_with_tls`). Its `Debug`
+/// never shows the key.
+#[derive(Clone, Copy, Default)]
+pub struct RawClientTls<'a> {
+    pub ca_file: Option<&'a str>,
+    pub server_name: Option<&'a str>,
+    pub cert_file: Option<&'a str>,
+    pub key: Option<&'a str>,
+}
+
+impl std::fmt::Debug for RawClientTls<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawClientTls")
+            .field("ca_file", &self.ca_file)
+            .field("server_name", &self.server_name)
+            .field("cert_file", &self.cert_file)
+            .field("key", &self.key.map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// A setting's value, trimmed; `None` when unset or blank.
+fn given(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
 impl ForwardConfig {
     pub fn from_env() -> anyhow::Result<Option<Self>> {
         let get = |k: &str| crate::config_source::var(k).ok();
-        Self::parse(
+        let (ca_file, server_name, cert_file, key) = (
+            get("REPLAY_WRITE_FORWARD_TLS_CA_FILE"),
+            get("REPLAY_WRITE_FORWARD_TLS_SERVER_NAME"),
+            get("REPLAY_WRITE_FORWARD_TLS_CERT_FILE"),
+            get(CLIENT_KEY_SETTING).map(zeroize::Zeroizing::new),
+        );
+        Self::parse_with_tls(
             get("REPLAY_WRITE_FORWARD_URL").as_deref(),
             get("REPLAY_WRITE_FORWARD_SECRET").as_deref(),
             get("REPLAY_WRITE_FORWARD_CONNECT_TIMEOUT_MS").as_deref(),
             get("REPLAY_WRITE_FORWARD_TIMEOUT_SECS").as_deref(),
             get("REPLAY_WRITE_FORWARD_BACKOFF_MS").as_deref(),
+            RawClientTls {
+                ca_file: ca_file.as_deref(),
+                server_name: server_name.as_deref(),
+                cert_file: cert_file.as_deref(),
+                key: key.as_deref().map(String::as_str),
+            },
         )
     }
 
-    /// None when `url` is unset or empty. Errors never contain the secret.
+    /// `parse_with_tls` without TLS settings.
     pub fn parse(
         url: Option<&str>,
         secret: Option<&str>,
@@ -187,15 +249,63 @@ impl ForwardConfig {
         timeout_secs: Option<&str>,
         backoff_ms: Option<&str>,
     ) -> anyhow::Result<Option<Self>> {
-        let Some(url) = url.map(str::trim).filter(|s| !s.is_empty()) else {
+        Self::parse_with_tls(
+            url,
+            secret,
+            connect_timeout_ms,
+            timeout_secs,
+            backoff_ms,
+            RawClientTls::default(),
+        )
+    }
+
+    /// None when `url` is unset or empty. Errors never contain a secret. An `https://` URL needs
+    /// `REPLAY_WRITE_FORWARD_TLS_CA_FILE`; the `REPLAY_WRITE_FORWARD_TLS_*` settings are refused
+    /// with an `http://` one. The files are not read here, and the key is only kept:
+    /// `ClientTlsSettings::check` (in `--check-config`) checks that a key comes with
+    /// `REPLAY_WRITE_FORWARD_TLS_CERT_FILE` and decodes, without reading any file;
+    /// `ClientTlsSettings::load` (at startup) reads the files and matches certificate and key.
+    pub fn parse_with_tls(
+        url: Option<&str>,
+        secret: Option<&str>,
+        connect_timeout_ms: Option<&str>,
+        timeout_secs: Option<&str>,
+        backoff_ms: Option<&str>,
+        tls: RawClientTls<'_>,
+    ) -> anyhow::Result<Option<Self>> {
+        let tls_set: Vec<&str> = [
+            ("REPLAY_WRITE_FORWARD_TLS_CA_FILE", tls.ca_file),
+            ("REPLAY_WRITE_FORWARD_TLS_SERVER_NAME", tls.server_name),
+            ("REPLAY_WRITE_FORWARD_TLS_CERT_FILE", tls.cert_file),
+            (CLIENT_KEY_SETTING, tls.key),
+        ]
+        .into_iter()
+        .filter(|(_, v)| given(*v).is_some())
+        .map(|(k, _)| k)
+        .collect();
+        let Some(url) = given(url) else {
+            if !tls_set.is_empty() {
+                anyhow::bail!(
+                    "{} set but REPLAY_WRITE_FORWARD_URL is not",
+                    tls_set.join(",")
+                );
+            }
             return Ok(None);
         };
         let parsed: hyper::Uri = url
             .parse()
             .context("REPLAY_WRITE_FORWARD_URL is not a URL")?;
-        if parsed.scheme_str() != Some("http") {
+        let scheme = match parsed.scheme_str() {
+            Some("http") => "http",
+            Some("https") => "https",
+            _ => anyhow::bail!(
+                "REPLAY_WRITE_FORWARD_URL must be an http:// URL (cleartext HTTP/2 on a private network) or an https:// URL (TLS)"
+            ),
+        };
+        if scheme == "http" && !tls_set.is_empty() {
             anyhow::bail!(
-                "REPLAY_WRITE_FORWARD_URL must be an http:// URL (cleartext HTTP/2 on a private network)"
+                "{} set but REPLAY_WRITE_FORWARD_URL is an http:// URL (TLS needs https://)",
+                tls_set.join(",")
             );
         }
         let Some(authority) = parsed.authority() else {
@@ -212,9 +322,26 @@ impl ForwardConfig {
                 "REPLAY_WRITE_FORWARD_URL takes no path or query (the path is {FORWARD_PATH})"
             );
         }
-        let url: hyper::Uri = format!("http://{authority}{FORWARD_PATH}")
+        let url: hyper::Uri = format!("{scheme}://{authority}{FORWARD_PATH}")
             .parse()
             .context("REPLAY_WRITE_FORWARD_URL")?;
+        let tls = if scheme == "https" {
+            let Some(ca_file) = given(tls.ca_file) else {
+                anyhow::bail!(
+                    "REPLAY_WRITE_FORWARD_URL is an https:// URL but REPLAY_WRITE_FORWARD_TLS_CA_FILE is not set"
+                );
+            };
+            let settings = ClientTlsSettings {
+                ca_file: ca_file.to_string(),
+                server_name: given(tls.server_name).map(str::to_string),
+                cert_file: given(tls.cert_file).map(str::to_string),
+                key: given(tls.key).map(|k| KeySecret::new(CLIENT_KEY_SETTING, k)),
+            };
+            settings.check_name(authority.host())?;
+            Some(settings)
+        } else {
+            None
+        };
         let secret = secret.unwrap_or("");
         if secret.is_empty() {
             anyhow::bail!("REPLAY_WRITE_FORWARD_URL is set but REPLAY_WRITE_FORWARD_SECRET is not");
@@ -233,6 +360,7 @@ impl ForwardConfig {
         };
         Ok(Some(Self {
             url,
+            tls,
             secret: secret.to_string(),
             connect_timeout: Duration::from_millis(millis(
                 "REPLAY_WRITE_FORWARD_CONNECT_TIMEOUT_MS",
@@ -302,11 +430,11 @@ pub struct RequestKind<'a> {
     pub rpc: &'a str,
 }
 
-/// The forwarding client of a read origin: one pooled cleartext HTTP/2 client, with a pause
-/// after a declined WRITE or a failed connection attempt.
+/// The forwarding client of a read origin: one pooled HTTP/2 client (cleartext, or TLS with an
+/// `https://` URL), with a pause after a declined WRITE or a failed connection attempt.
 pub struct Forwarder {
     config: ForwardConfig,
-    client: Client<HttpConnector, Full<Bytes>>,
+    client: Client<ForwardConnector, TrackedBody>,
     network: String,
     base: Instant,
     /// Forwarding is skipped (`Declined("skipped")`) until this many ms after `base`.
@@ -316,10 +444,20 @@ pub struct Forwarder {
 }
 
 impl Forwarder {
-    pub fn new(config: ForwardConfig, network: String) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_connect_timeout(Some(config.connect_timeout));
-        connector.set_nodelay(true);
+    /// With an `https://` URL this reads the TLS files (`ClientTlsSettings::load`); the key
+    /// then lives in the TLS configuration only (the copy in `config` is dropped and wiped).
+    pub fn new(mut config: ForwardConfig, network: String) -> anyhow::Result<Self> {
+        let tls = match &mut config.tls {
+            Some(settings) => {
+                let loaded = settings.load(config.url.host().unwrap_or_default())?;
+                settings.key = None;
+                Some(std::sync::Arc::new(loaded))
+            }
+            None => None,
+        };
+        // TCP as before (the connect timeout, TCP_NODELAY); with TLS, the handshake and the
+        // receiving gateway's first bytes within the connect timeout again (forward_tls.rs).
+        let connector = ForwardConnector::new(config.connect_timeout, tls, &network);
         let client = Client::builder(TokioExecutor::new())
             .http2_only(true)
             .pool_timer(TokioTimer::new())
@@ -331,14 +469,14 @@ impl Forwarder {
             .http2_keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
             .http2_keep_alive_while_idle(true)
             .build(connector);
-        Self {
+        Ok(Self {
             config,
             client,
             network,
             base: Instant::now(),
             skip_until_ms: AtomicU64::new(0),
             one_off_declines: AtomicU64::new(0),
-        }
+        })
     }
 
     pub fn config(&self) -> &ForwardConfig {
@@ -386,15 +524,32 @@ impl Forwarder {
             let list: Vec<String> = requires.iter().map(|r| r.render()).collect();
             request = request.header(REQUIRES_HEADER, list.join(","));
         }
-        let request = match request.body(Full::new(body)) {
+        let (body, sent) = TrackedBody::new(body);
+        let request = match request.body(body) {
             Ok(r) => r,
             // A secret that is not a header value is refused at startup; never sent.
             Err(_) => return Forwarded::Declined("declined"),
         };
         let answer =
             match tokio::time::timeout(self.config.timeout, self.client.request(request)).await {
+                // The time was up before the HTTP client asked for the body (still waiting for
+                // a connection): not a byte of the
+                // Encapsulated Request left here, and none will (`abandon`; the request head may
+                // have), so the receiving gateway can neither take its nonce nor run it, as with
+                // no connection.
+                Err(_) if sent.abandon() => Forwarded::Declined("unsent"),
                 Err(_) => Forwarded::Failed("timeout"),
-                Ok(Err(e)) if e.is_connect() => Forwarded::Declined("connect"),
+                // No connection: TCP, or with TLS a connection the connector could not establish
+                // (a failed handshake, a refused client certificate, no HTTP/2 preface from the
+                // receiving gateway): nothing was sent.
+                // (Its body was never asked for either: checked, so that a local decision never
+                // follows a body that may have left.)
+                Ok(Err(e)) if e.is_connect() && (sent.abandon() || sent.empty()) => {
+                    Forwarded::Declined("connect")
+                }
+                // The connection broke before the HTTP client asked for the body: none of it was
+                // sent, and none will be.
+                Ok(Err(_)) if sent.abandon() => Forwarded::Declined("unsent"),
                 Ok(Err(_)) => Forwarded::Failed("transport"),
                 Ok(Ok(r)) => classify(r),
             };
@@ -422,6 +577,100 @@ impl Forwarder {
             );
         }
         answer
+    }
+}
+
+/// The body of a forwarded WRITE: the Encapsulated Request, and whether the HTTP client has
+/// asked for it, which it does once the request is dispatched on an established connection,
+/// possibly before its stream is open or has a flow-control window (`BODY_PENDING` ->
+/// `BODY_POLLED`; it may then hold the bytes, so a polled body counts as possibly sent). A forward that gives up first marks it `BODY_ABANDONED`
+/// (`BodyState::abandon`), after which the body yields no byte, only an error (the stream is
+/// reset). The request head (the forwarding secret, the requirements) may have been sent by
+/// then, the Encapsulated Request never: the receiving gateway may decline on the head alone,
+/// but takes no nonce and runs nothing before it has read the whole body (the nonce is computed
+/// from it: `handle_ohttp`), so it can neither take nor run the WRITE. The swap decides it once: either the body was asked for
+/// (possibly sent: fail closed) or the forward gave up first (decided here).
+struct TrackedBody {
+    inner: Full<Bytes>,
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+const BODY_PENDING: u8 = 0;
+const BODY_POLLED: u8 = 1;
+const BODY_ABANDONED: u8 = 2;
+
+/// The forward's handle on its `TrackedBody`; `empty`: the body has no bytes at all.
+struct BodyState(std::sync::Arc<std::sync::atomic::AtomicU8>, bool);
+
+impl BodyState {
+    /// Whether the body has no bytes at all (nothing of it can be on the wire before the
+    /// request head).
+    fn empty(&self) -> bool {
+        self.1
+    }
+
+    /// Give up on a body the HTTP client has not asked for: `true` when nothing of it was or
+    /// will be sent.
+    fn abandon(&self) -> bool {
+        self.0
+            .compare_exchange(
+                BODY_PENDING,
+                BODY_ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+impl TrackedBody {
+    fn new(body: Bytes) -> (Self, BodyState) {
+        // An empty body is never asked for (the request head ends the stream): it counts as
+        // sent from the start, so it is never taken for unsent.
+        let empty = body.is_empty();
+        let initial = if empty { BODY_POLLED } else { BODY_PENDING };
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(initial));
+        (
+            Self {
+                inner: Full::new(body),
+                state: state.clone(),
+            },
+            BodyState(state, empty),
+        )
+    }
+}
+
+impl hyper::body::Body for TrackedBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        match this.state.compare_exchange(
+            BODY_PENDING,
+            BODY_POLLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(BODY_POLLED) => {
+                hyper::body::Body::poll_frame(std::pin::Pin::new(&mut this.inner), cx)
+                    .map(|frame| frame.map(|r| r.map_err(|never| match never {})))
+            }
+            Err(_) => std::task::Poll::Ready(Some(Err(std::io::Error::other(
+                "the forward gave up before the request was sent",
+            )))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        hyper::body::Body::is_end_stream(&self.inner)
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::Body::size_hint(&self.inner)
     }
 }
 
@@ -455,6 +704,8 @@ pub fn classify(answer: hyper::Response<hyper::body::Incoming>) -> Forwarded {
 pub struct ReceiverConfig {
     pub bind: std::net::SocketAddr,
     pub secrets: Vec<RelaySecret>,
+    /// `WRITE_FORWARD_TLS` `optional` or `required`: the listener's TLS settings.
+    pub tls: Option<ServerTlsSettings>,
 }
 
 impl std::fmt::Debug for ReceiverConfig {
@@ -463,30 +714,114 @@ impl std::fmt::Debug for ReceiverConfig {
         f.debug_struct("ReceiverConfig")
             .field("bind", &self.bind)
             .field("secrets", &names)
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+/// The raw `WRITE_FORWARD_TLS*` values (`ReceiverConfig::parse_with_tls`). Its `Debug` never
+/// shows the key.
+#[derive(Clone, Copy, Default)]
+pub struct RawServerTls<'a> {
+    pub mode: Option<&'a str>,
+    pub cert_file: Option<&'a str>,
+    pub key: Option<&'a str>,
+    pub client_ca_file: Option<&'a str>,
+}
+
+impl std::fmt::Debug for RawServerTls<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawServerTls")
+            .field("mode", &self.mode)
+            .field("cert_file", &self.cert_file)
+            .field("key", &self.key.map(|_| "<redacted>"))
+            .field("client_ca_file", &self.client_ca_file)
             .finish()
     }
 }
 
 impl ReceiverConfig {
     pub fn from_env() -> anyhow::Result<Option<Self>> {
-        Self::parse(
-            crate::config_source::var("WRITE_FORWARD_BIND_ADDR")
-                .ok()
-                .as_deref(),
-            crate::config_source::var("WRITE_FORWARD_SECRETS")
-                .ok()
-                .as_deref(),
+        let get = |k: &str| crate::config_source::var(k).ok();
+        let (mode, cert_file, key, client_ca_file) = (
+            get("WRITE_FORWARD_TLS"),
+            get("WRITE_FORWARD_TLS_CERT_FILE"),
+            get(RECEIVER_KEY_SETTING).map(zeroize::Zeroizing::new),
+            get("WRITE_FORWARD_TLS_CLIENT_CA_FILE"),
+        );
+        Self::parse_with_tls(
+            get("WRITE_FORWARD_BIND_ADDR").as_deref(),
+            get("WRITE_FORWARD_SECRETS").as_deref(),
+            RawServerTls {
+                mode: mode.as_deref(),
+                cert_file: cert_file.as_deref(),
+                key: key.as_deref().map(String::as_str),
+                client_ca_file: client_ca_file.as_deref(),
+            },
         )
     }
 
-    /// None when `bind` is unset or empty. `secrets`: `RELAY_SECRETS` syntax (`name=secret`,
-    /// comma-separated); the names label the metrics like relay names.
+    /// `parse_with_tls` without TLS settings (`WRITE_FORWARD_TLS` off).
+    #[allow(dead_code)] // the tests
     pub fn parse(bind: Option<&str>, secrets: Option<&str>) -> anyhow::Result<Option<Self>> {
-        let Some(bind) = bind.map(str::trim).filter(|s| !s.is_empty()) else {
-            if secrets.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        Self::parse_with_tls(bind, secrets, RawServerTls::default())
+    }
+
+    /// None when `bind` is unset or empty. `secrets`: `RELAY_SECRETS` syntax (`name=secret`,
+    /// comma-separated); the names label the metrics like relay names. `WRITE_FORWARD_TLS`
+    /// `optional` or `required` needs `WRITE_FORWARD_TLS_CERT_FILE` and
+    /// `WRITE_FORWARD_TLS_CLIENT_CA_FILE` (and the key, checked where the secrets are known:
+    /// `ServerTlsSettings::check`); with `off` the other `WRITE_FORWARD_TLS_*` settings are
+    /// refused. The files are not read here.
+    pub fn parse_with_tls(
+        bind: Option<&str>,
+        secrets: Option<&str>,
+        tls: RawServerTls<'_>,
+    ) -> anyhow::Result<Option<Self>> {
+        let mode = ListenerMode::parse(tls.mode)?;
+        let tls_set: Vec<&str> = [
+            ("WRITE_FORWARD_TLS_CERT_FILE", tls.cert_file),
+            (RECEIVER_KEY_SETTING, tls.key),
+            ("WRITE_FORWARD_TLS_CLIENT_CA_FILE", tls.client_ca_file),
+        ]
+        .into_iter()
+        .filter(|(_, v)| given(*v).is_some())
+        .map(|(k, _)| k)
+        .collect();
+        let Some(bind) = given(bind) else {
+            if given(secrets).is_some() {
                 anyhow::bail!("WRITE_FORWARD_SECRETS is set but WRITE_FORWARD_BIND_ADDR is not");
             }
+            if mode != ListenerMode::Off || !tls_set.is_empty() {
+                anyhow::bail!(
+                    "WRITE_FORWARD_TLS settings are set but WRITE_FORWARD_BIND_ADDR is not"
+                );
+            }
             return Ok(None);
+        };
+        let tls = match mode {
+            ListenerMode::Off => {
+                if !tls_set.is_empty() {
+                    anyhow::bail!("{} set but WRITE_FORWARD_TLS is off", tls_set.join(","));
+                }
+                None
+            }
+            ListenerMode::Optional | ListenerMode::Required => {
+                let need = |name: &str, v: Option<&str>| {
+                    given(v).map(str::to_string).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "WRITE_FORWARD_TLS is {} but {name} is not set",
+                            mode.label()
+                        )
+                    })
+                };
+                Some(ServerTlsSettings {
+                    mode,
+                    cert_file: need("WRITE_FORWARD_TLS_CERT_FILE", tls.cert_file)?,
+                    key: given(tls.key).map(|k| KeySecret::new(RECEIVER_KEY_SETTING, k)),
+                    client_ca_file: need("WRITE_FORWARD_TLS_CLIENT_CA_FILE", tls.client_ca_file)?,
+                })
+            }
         };
         let bind: std::net::SocketAddr = bind.parse().map_err(|_| {
             anyhow::anyhow!("WRITE_FORWARD_BIND_ADDR must be IP:port, got '{bind}'")
@@ -497,7 +832,7 @@ impl ReceiverConfig {
         }
         let secrets = crate::config::parse_relay_secrets(raw)
             .map_err(|e| anyhow::anyhow!("WRITE_FORWARD_SECRETS: {e}"))?;
-        Ok(Some(Self { bind, secrets }))
+        Ok(Some(Self { bind, secrets, tls }))
     }
 }
 
@@ -539,7 +874,7 @@ mod tests {
         assert_eq!(c.backoff, Duration::from_millis(DEFAULT_BACKOFF_MS));
         assert!(parse(Some("http://gw.example.com:8081/"), Some("s")).is_ok());
         for bad in [
-            "https://gw.example.com:8081",
+            "ftp://gw.example.com:8081",
             "http://gw.example.com",
             "http://gw.example.com:8081/other",
             "http://gw.example.com:8081/?a=b",
@@ -548,6 +883,176 @@ mod tests {
         ] {
             assert!(parse(Some(bad), Some("s")).is_err(), "{bad}");
         }
+    }
+
+    /// The body of a forwarded WRITE is either asked for by the HTTP client first (then the
+    /// forward cannot give up on it: possibly sent) or given up first (then it never yields a
+    /// byte): the swap decides it once.
+    #[test]
+    fn a_forward_body_is_either_sent_or_abandoned_never_both() {
+        use hyper::body::Body;
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        // Given up before it was asked for: no data, an error, and abandon only once.
+        let (mut body, state) = TrackedBody::new(Bytes::from_static(b"encapsulated"));
+        assert!(state.abandon());
+        assert!(!state.abandon());
+        match std::pin::Pin::new(&mut body).poll_frame(&mut cx) {
+            std::task::Poll::Ready(Some(Err(_))) => {}
+            other => panic!("{other:?}"),
+        }
+        // Asked for first: the whole body, and the forward can no longer give up on it.
+        let (mut body, state) = TrackedBody::new(Bytes::from_static(b"encapsulated"));
+        match std::pin::Pin::new(&mut body).poll_frame(&mut cx) {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                assert_eq!(frame.into_data().unwrap(), &b"encapsulated"[..])
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!state.abandon());
+        assert!(matches!(
+            std::pin::Pin::new(&mut body).poll_frame(&mut cx),
+            std::task::Poll::Ready(None)
+        ));
+        // An empty body ends with the request head: never taken for unsent.
+        let (_body, state) = TrackedBody::new(Bytes::new());
+        assert!(!state.abandon());
+    }
+
+    #[test]
+    fn an_https_forward_url_needs_a_trust_anchor_and_tls_settings_need_https() {
+        let tls = |ca: Option<&'static str>| RawClientTls {
+            ca_file: ca,
+            ..RawClientTls::default()
+        };
+        let parse = |url: &str, raw: RawClientTls<'_>| {
+            ForwardConfig::parse_with_tls(Some(url), Some("s"), None, None, None, raw)
+        };
+        let c = parse(
+            "https://gw.example.com:8443",
+            tls(Some("/run/secrets/ca.pem")),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            c.url.to_string(),
+            format!("https://gw.example.com:8443{FORWARD_PATH}")
+        );
+        let t = c.tls.unwrap();
+        assert_eq!(t.ca_file, "/run/secrets/ca.pem");
+        // The client key never shows in the configuration's Debug.
+        let keyed = parse(
+            "https://gw.example.com:8443",
+            RawClientTls {
+                ca_file: Some("/ca.pem"),
+                cert_file: Some("/cert.pem"),
+                key: Some("a-key-value-sentinel"),
+                ..RawClientTls::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!format!("{keyed:?}").contains("a-key-value-sentinel"));
+        assert!(t.cert_file.is_none() && t.key.is_none() && t.server_name.is_none());
+        // No trust anchor: refused.
+        let e = parse("https://gw.example.com:8443", tls(None)).unwrap_err();
+        assert!(
+            e.to_string().contains("REPLAY_WRITE_FORWARD_TLS_CA_FILE"),
+            "{e}"
+        );
+        // TLS settings with an http:// URL, or without a URL: refused by name.
+        let e = parse("http://gw.example.com:8081", tls(Some("/ca.pem"))).unwrap_err();
+        assert!(e.to_string().contains("https://"), "{e}");
+        let e = ForwardConfig::parse_with_tls(None, None, None, None, None, tls(Some("/ca.pem")))
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("REPLAY_WRITE_FORWARD_URL is not"),
+            "{e}"
+        );
+        let key_only = RawClientTls {
+            key: Some("a-key-value"),
+            ..RawClientTls::default()
+        };
+        let e = parse("http://gw.example.com:8081", key_only).unwrap_err();
+        assert!(!e.to_string().contains("a-key-value"), "{e}");
+        // A server name that is not one.
+        let bad_name = RawClientTls {
+            ca_file: Some("/ca.pem"),
+            server_name: Some("two words"),
+            ..RawClientTls::default()
+        };
+        assert!(parse("https://gw.example.com:8443", bad_name).is_err());
+        // An IP address URL needs no override, IPv6 included (its brackets are not part of
+        // the name).
+        let ip = parse("https://192.0.2.10:8443", tls(Some("/ca.pem")))
+            .unwrap()
+            .unwrap();
+        ip.tls.unwrap().check("192.0.2.10").unwrap();
+        let ip = parse("https://[::1]:8443", tls(Some("/ca.pem")))
+            .unwrap()
+            .unwrap();
+        let host = ip.url.host().unwrap().to_string();
+        ip.tls.unwrap().check(&host).unwrap();
+        // Without TLS settings the http:// form is unchanged.
+        assert!(parse("http://192.0.2.10:8081", RawClientTls::default())
+            .unwrap()
+            .unwrap()
+            .tls
+            .is_none());
+    }
+
+    #[test]
+    fn the_listener_tls_settings_go_with_its_mode() {
+        let raw = |mode: Option<&'static str>, cert: bool, ca: bool, key: bool| RawServerTls {
+            mode,
+            cert_file: cert.then_some("/run/secrets/listener.pem"),
+            key: key.then_some("a-key-value"),
+            client_ca_file: ca.then_some("/run/secrets/client-ca.pem"),
+        };
+        let parse = |r: RawServerTls<'_>| {
+            ReceiverConfig::parse_with_tls(Some("0.0.0.0:8081"), Some("a=b"), r)
+        };
+        // Off (unset or `off`): no TLS, and the other settings are refused.
+        assert!(parse(raw(None, false, false, false))
+            .unwrap()
+            .unwrap()
+            .tls
+            .is_none());
+        assert!(parse(raw(Some("off"), false, false, false))
+            .unwrap()
+            .unwrap()
+            .tls
+            .is_none());
+        let e = parse(raw(None, true, false, false)).unwrap_err();
+        assert!(e.to_string().contains("WRITE_FORWARD_TLS is off"), "{e}");
+        let e = parse(raw(Some("off"), false, false, true)).unwrap_err();
+        assert!(!e.to_string().contains("a-key-value"), "{e}");
+        // Optional / required: the certificate and the client trust anchors are required.
+        for mode in ["optional", "required"] {
+            let r = parse(raw(Some(mode), true, true, true)).unwrap().unwrap();
+            let t = r.tls.as_ref().unwrap();
+            assert_eq!(t.mode.label(), mode);
+            assert!(!format!("{r:?}").contains("a-key-value"));
+            assert!(parse(raw(Some(mode), false, true, true)).is_err());
+            assert!(parse(raw(Some(mode), true, false, true)).is_err());
+            // The key is checked where the secrets are known.
+            let r = parse(raw(Some(mode), true, true, false)).unwrap().unwrap();
+            assert!(r.tls.unwrap().check().is_err());
+        }
+        assert!(parse(raw(Some("on"), true, true, true)).is_err());
+        // Without a listener address none of them may be set.
+        assert!(ReceiverConfig::parse_with_tls(
+            None,
+            None,
+            raw(Some("required"), true, true, true)
+        )
+        .is_err());
+        assert!(ReceiverConfig::parse_with_tls(None, None, raw(None, false, true, false)).is_err());
+        assert!(
+            ReceiverConfig::parse_with_tls(None, None, RawServerTls::default())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

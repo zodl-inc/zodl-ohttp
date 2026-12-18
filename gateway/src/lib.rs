@@ -24,6 +24,7 @@ pub mod config_source;
 pub mod dynamic_hosts;
 pub mod enforcement;
 pub mod flexa;
+pub mod forward_tls;
 pub mod freshness;
 pub mod health;
 pub mod host_list;

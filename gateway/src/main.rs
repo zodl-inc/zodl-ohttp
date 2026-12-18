@@ -54,6 +54,7 @@ mod config_source;
 mod dynamic_hosts;
 mod enforcement;
 mod final_repair;
+mod forward_tls;
 mod freshness;
 mod health;
 mod host_list;
@@ -117,6 +118,10 @@ fn main() -> anyhow::Result<()> {
     // Secrets come from secret files only: a secret variable in the environment refuses the
     // start, checked here on the one thread of the process, before the runtime exists.
     config_source::refuse_secret_environment(&command.cli.action)?;
+    // Two rustls providers are compiled in (ring for the crates that already used it, aws-lc-rs
+    // for the WRITE forwarding link, which names it explicitly): a caller that relies on the
+    // process default keeps ring, as before, instead of finding no default.
+    forward_tls::install_default_provider();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -1058,6 +1063,8 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
             connect_timeout_ms = c.connect_timeout.as_millis() as u64,
             timeout_secs = c.timeout.as_secs(),
             backoff_ms = c.backoff.as_millis() as u64,
+            tls = c.tls.is_some(),
+            client_certificate = c.tls.as_ref().is_some_and(|t| t.cert_file.is_some()),
             "WRITE forwarding to the gateway at the hub store (REPLAY_WRITE_FORWARD_URL)"
         );
         // Any other mode writes the nonce to the peers' stores before the request is
@@ -1071,8 +1078,28 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
             );
         }
     }
+    // With TLS (forward_tls.rs) the certificate files are read here, once; the keys then live
+    // in the TLS configurations only and are wiped from the settings in force.
     let write_forward = write_forward_config
-        .map(|c| Arc::new(write_forward::Forwarder::new(c, config.network.clone())));
+        .map(|c| write_forward::Forwarder::new(c, config.network.clone()).map(Arc::new))
+        .transpose()?;
+    let mut write_forward_receiver = write_forward_receiver;
+    let write_forward_listener_tls = write_forward_receiver
+        .as_mut()
+        .and_then(|r| r.tls.as_mut())
+        .map(|t| {
+            let loaded = t.load(&config.network).map(Arc::new);
+            t.key = None;
+            loaded
+        })
+        .transpose()?;
+    config_source::wipe_settings(
+        &[
+            write_forward::CLIENT_KEY_SETTING,
+            write_forward::RECEIVER_KEY_SETTING,
+        ],
+        Some(&mut policy_source),
+    );
 
     let app_state = Arc::new(AppState {
         write_forward,
@@ -1323,6 +1350,7 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
     let forward_server = match write_forward_receiver {
         Some(receiver) => {
             info!(
+                tls = receiver.tls.as_ref().map_or("off", |t| t.mode.label()),
                 "Forwarded WRITE listener on {} ({} accepted forwarding secret(s))",
                 receiver.bind,
                 receiver.secrets.len()
@@ -1348,6 +1376,10 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
                 .with_state(Arc::new(ForwardState {
                     app: forward_app_state.clone(),
                     secrets: receiver.secrets,
+                    require_tls: receiver
+                        .tls
+                        .as_ref()
+                        .is_some_and(|t| t.mode == forward_tls::ListenerMode::Required),
                 }));
             Some((listener, app))
         }
@@ -1372,7 +1404,14 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
     // Run the servers concurrently
     let forward = async {
         match forward_server {
-            Some((listener, app)) => server::serve_http2(listener, app.into_make_service()).await,
+            Some((listener, app)) => {
+                server::serve_http2(
+                    listener,
+                    app.into_make_service(),
+                    write_forward_listener_tls,
+                )
+                .await
+            }
             None => Ok(()),
         }
     };
@@ -2059,14 +2098,21 @@ async fn gateway_handler(
 struct ForwardState {
     app: Arc<AppState>,
     secrets: Vec<config::RelaySecret>,
+    /// WRITE_FORWARD_TLS=required: only requests the listener marked as TLS with a verified
+    /// client certificate are run.
+    require_tls: bool,
 }
 
 /// POST `write_forward::FORWARD_PATH` on the forwarded-WRITE listener: an Encapsulated Request a
 /// read origin forwarded (write_forward.rs), handled like one from a relay once its forwarding
-/// secret matched, as a WRITE. Every answer but a sealed one or a replay (409) means this gateway
-/// did not run it, and the read origin then decides it itself.
+/// secret matched, as a WRITE. No nonce is taken and nothing is run on the request head alone:
+/// the nonce comes from the whole body, read before any store is asked (a forward that gives up
+/// before its body was sent relies on that). Every answer but a sealed one, a replay (409) or
+/// an unclear answer of the replay store (`DECLINE_UNCLEAR`, failed closed at the read origin)
+/// means this gateway did not run it, and the read origin then decides it itself.
 async fn write_forward_handler(
     State(forward): State<Arc<ForwardState>>,
+    transport: Option<axum::Extension<forward_tls::ForwardTransport>>,
     headers: axum::http::HeaderMap,
     body: Body,
 ) -> axum::response::Response {
@@ -2095,7 +2141,31 @@ async fn write_forward_handler(
             relay,
         );
     };
-    let Some(i) = write_forward::authenticated(&forward.secrets, &headers) else {
+    let matched = write_forward::authenticated(&forward.secrets, &headers);
+    // A listener that requires TLS (WRITE_FORWARD_TLS=required) runs only what it received over
+    // TLS with a verified client certificate (marked by the listener; no mark is not TLS).
+    // Anything else gets the same lasting decline whatever its forwarding secret (no answer
+    // tells a right secret from a wrong one without a certificate); nothing runs here, and the
+    // read origin decides the WRITE and pauses forwarding. The secret is still checked for
+    // the log and the metrics.
+    if !forward_tls::ForwardTransport::admits(forward.require_tls, transport.map(|t| t.0)) {
+        let relay = matched.map_or("-", |i| forward.secrets[i].name.as_str());
+        let transport = transport.map(|t| t.0);
+        if transport == Some(forward_tls::ForwardTransport::Cleartext) {
+            if matched.is_some() && health::warn_due(&network, "forward_cleartext_refused") {
+                warn!(network = %network, relay = %relay, "Forwarded WRITE in cleartext to a listener that requires TLS: declined (its forwarding secret was sent in clear: rotate it once every read origin uses TLS)");
+            } else if matched.is_none()
+                && health::warn_due(&network, "forward_cleartext_unauthorized")
+            {
+                warn!(network = %network, "Request in cleartext without a valid forwarding secret to a listener that requires TLS: declined");
+            }
+        } else if health::warn_due(&network, "forward_tls_unverified") {
+            warn!(network = %network, relay = %relay, secret_matched = matched.is_some(), transport = ?transport, "Forwarded WRITE without a verified client certificate to a listener that requires one: declined");
+        }
+        declined("tls_required", 403, relay);
+        return lasting((StatusCode::FORBIDDEN, "TLS required").into_response());
+    }
+    let Some(i) = matched else {
         if health::warn_due(&network, "forward_unauthorized") {
             warn!(network = %network, "Unauthorized forwarded WRITE (forwarding secret missing, duplicated or invalid)");
         }
@@ -2205,6 +2275,9 @@ enum Entry<'a> {
     Forwarded { name: &'a str },
 }
 
+/// One Encapsulated Request, from a relay or forwarded. The whole body is read before anything
+/// takes its nonce (the nonce is computed from those bytes): a request whose body never arrived
+/// takes nothing and runs nothing, which the forwarding client's `unsent` relies on.
 async fn handle_ohttp(
     state: Arc<AppState>,
     headers: axum::http::HeaderMap,
@@ -6151,9 +6224,69 @@ mod handler_tests {
                 write_forward::FORWARD_PATH,
                 axum::routing::post(write_forward_handler),
             )
-            .with_state(Arc::new(ForwardState { app: hub, secrets }));
-        tokio::spawn(server::serve_http2(listener, app.into_make_service()));
+            .with_state(Arc::new(ForwardState {
+                app: hub,
+                secrets,
+                require_tls: false,
+            }));
+        tokio::spawn(server::serve_http2(listener, app.into_make_service(), None));
         format!("http://{addr}")
+    }
+
+    /// `forward_listener` with its TLS listener (`WRITE_FORWARD_TLS`): its `https://` URL.
+    async fn forward_listener_tls(
+        hub: Arc<AppState>,
+        secret: &str,
+        tls: forward_tls::ServerTlsSettings,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secrets = config::parse_relay_secrets(&format!("origin-a={secret}")).unwrap();
+        let require_tls = tls.mode == forward_tls::ListenerMode::Required;
+        let tls = Arc::new(tls.load(&hub.config.network).unwrap());
+        let app = Router::new()
+            .route(
+                write_forward::FORWARD_PATH,
+                axum::routing::post(write_forward_handler),
+            )
+            .with_state(Arc::new(ForwardState {
+                app: hub,
+                secrets,
+                require_tls,
+            }));
+        tokio::spawn(server::serve_http2(
+            listener,
+            app.into_make_service(),
+            Some(tls),
+        ));
+        format!("https://{addr}")
+    }
+
+    /// `state` forwarding to the `https://` `url` with these TLS settings.
+    fn forwarding_tls(
+        state: Arc<AppState>,
+        url: &str,
+        secret: &str,
+        tls: write_forward::RawClientTls<'_>,
+    ) -> Arc<AppState> {
+        let config = write_forward::ForwardConfig::parse_with_tls(
+            Some(url),
+            Some(secret),
+            None,
+            Some("5"),
+            Some("60000"),
+            tls,
+        )
+        .unwrap()
+        .unwrap();
+        let network = state.config.network.clone();
+        let state = Arc::try_unwrap(state).ok().expect("not shared yet");
+        Arc::new(AppState {
+            write_forward: Some(Arc::new(
+                write_forward::Forwarder::new(config, network).unwrap(),
+            )),
+            ..state
+        })
     }
 
     /// `state` with `REPLAY_WRITE_FORWARD_URL=url` and the forwarding secret `secret`.
@@ -6180,7 +6313,9 @@ mod handler_tests {
         let network = state.config.network.clone();
         let state = Arc::try_unwrap(state).ok().expect("not shared yet");
         Arc::new(AppState {
-            write_forward: Some(Arc::new(write_forward::Forwarder::new(config, network))),
+            write_forward: Some(Arc::new(
+                write_forward::Forwarder::new(config, network).unwrap(),
+            )),
             ..state
         })
     }
@@ -6941,6 +7076,235 @@ mod handler_tests {
                 && health::label_value(m, "rpc").as_deref() == Some("")));
     }
 
+    /// A listener that requires TLS runs only requests its TLS path marked as carrying a
+    /// verified client certificate: one without the mark (a serving path that forgot it), marked
+    /// cleartext, or TLS without a verified certificate gets the lasting decline, whatever its
+    /// forwarding secret; a verified TLS request with a wrong secret is refused as unauthorized.
+    #[tokio::test]
+    async fn a_required_tls_listener_runs_only_requests_marked_tls() {
+        // No store needed: the gate comes before any.
+        let net = "testnet-forward-tls-gate";
+        let config = config(
+            net,
+            "redis://127.0.0.1:1/7",
+            "127.0.0.1:1",
+            "http://127.0.0.1:1",
+        );
+        let origin = origin::OriginSettings::parse_env(origin::RawOriginEnv::default()).unwrap();
+        let forward = Arc::new(ForwardState {
+            app: app_state_with(config, origin, None),
+            secrets: config::parse_relay_secrets("origin-a=forward-secret").unwrap(),
+            require_tls: true,
+        });
+        let call = |secret: &'static str, transport: Option<forward_tls::ForwardTransport>| {
+            let forward = forward.clone();
+            async move {
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(write_forward::SECRET_HEADER, secret.parse().unwrap());
+                write_forward_handler(
+                    State(forward),
+                    transport.map(axum::Extension),
+                    headers,
+                    Body::from(vec![0u8; 64]),
+                )
+                .await
+            }
+        };
+        use forward_tls::ForwardTransport;
+        // The same answer with the right or a wrong secret: no oracle without a certificate.
+        for secret in ["forward-secret", "wrong-secret"] {
+            for transport in [
+                None,
+                Some(ForwardTransport::Cleartext),
+                Some(ForwardTransport::Tls {
+                    client_verified: false,
+                }),
+            ] {
+                let response = call(secret, transport).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "{secret} {transport:?}"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(write_forward::DECLINE_HEADER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some(write_forward::DECLINE_LASTING),
+                    "{secret} {transport:?}"
+                );
+            }
+        }
+        // A verified TLS request with a wrong secret: refused as unauthorized.
+        let response = call(
+            "wrong-secret",
+            Some(ForwardTransport::Tls {
+                client_verified: true,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // Marked TLS with a verified certificate: past both gates, to the request itself (not an
+        // Encapsulated Request, no content type: 426).
+        let response = call(
+            "forward-secret",
+            Some(ForwardTransport::Tls {
+                client_verified: true,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+    }
+
+    /// An `https://` REPLAY_WRITE_FORWARD_URL with a client certificate, to a listener with
+    /// WRITE_FORWARD_TLS=required: the read origin's WRITEs are run by the gateway at the hub
+    /// store over TLS (the forwarding secret still checked). A read origin whose client
+    /// certificate that listener refuses decides its WRITEs itself, as with no connection, and
+    /// never fails them closed; one still on cleartext gets a lasting decline and does the same.
+    #[tokio::test]
+    async fn writes_forwarded_over_tls_and_a_refused_certificate_is_decided_locally() {
+        if !store_up("redis://127.0.0.1:6379", "the test Redis").await {
+            return;
+        }
+        health::init_metrics();
+        let net = "testnet-forward-tls";
+        let pki = forward_tls::tests::pki();
+        let (hub_tp_url, hub_tp) = upstream(true).await;
+        let (hub_lwd_url, _) = upstream(false).await;
+        let hub_config = config(net, "redis://127.0.0.1:6379/7", &hub_lwd_url, &hub_tp_url);
+        let hub_cache = own_store_cache(&hub_config).await;
+        let hub = app_state(hub_config, read_routes_origin(), hub_cache);
+        let url = forward_listener_tls(
+            hub.clone(),
+            "forward-secret",
+            forward_tls::ServerTlsSettings {
+                mode: forward_tls::ListenerMode::Required,
+                cert_file: pki.server.cert_file.clone(),
+                key: Some(forward_tls::KeySecret::new(
+                    write_forward::RECEIVER_KEY_SETTING,
+                    &pki.server.key_b64,
+                )),
+                client_ca_file: pki.ca_file.clone(),
+            },
+        )
+        .await;
+        fn origin<'a>(
+            pki: &'a forward_tls::tests::Pki,
+            cert: Option<&'a forward_tls::tests::Leaf>,
+        ) -> write_forward::RawClientTls<'a> {
+            write_forward::RawClientTls {
+                ca_file: Some(pki.ca_file.as_str()),
+                server_name: Some("hub.test"),
+                cert_file: cert.map(|c| c.cert_file.as_str()),
+                key: cert.map(|c| c.key_b64.as_str()),
+            }
+        }
+        /// A read origin of its own (upstreams, store db 8) forwarding to `url`: over TLS with
+        /// `tls`, or in cleartext (`None`).
+        async fn read_origin(
+            net: &str,
+            url: &str,
+            tls: Option<write_forward::RawClientTls<'_>>,
+        ) -> (Arc<AppState>, Arc<AtomicUsize>) {
+            let (tp_url, tp) = upstream(true).await;
+            let (lwd_url, _) = upstream(false).await;
+            let read_config = config(net, "redis://127.0.0.1:6379/8", &lwd_url, &tp_url);
+            let read_cache = own_store_cache(&read_config).await;
+            let state = app_state(read_config, read_routes_origin(), read_cache);
+            let state = match tls {
+                Some(tls) => forwarding_tls(state, url, "forward-secret", tls),
+                None => forwarding(state, &url.replace("https://", "http://"), "forward-secret"),
+            };
+            (state, tp)
+        }
+
+        // A verified client certificate: run at the hub, answered through the read origin.
+        let (read, tp) = read_origin(net, &url, Some(origin(&pki, Some(&pki.client)))).await;
+        let n = Uuid::new_v4().to_string();
+        let (status, _, body) = post(&read, third_party_write(&n)).await;
+        assert_eq!((status, body.as_slice()), (200, &b"ok"[..]));
+        assert_eq!(hub_tp.load(Ordering::SeqCst), 1, "run at the hub");
+        assert_eq!(tp.load(Ordering::SeqCst), 0);
+        assert_eq!(health::write_forwards(net, "answered"), 1);
+        let started = std::time::Instant::now();
+        while health::write_forward_connections(net, "verified", "accepted") < 1 {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            health::write_forward_connections(net, "verified", "accepted"),
+            1
+        );
+
+        // No client certificate, and one of another authority: refused in the handshake, so
+        // no connection; each read origin runs its WRITE itself.
+        for (cert, label) in [(None, "missing"), (Some(&pki.client_other_ca), "invalid")] {
+            let (read, tp) = read_origin(net, &url, Some(origin(&pki, cert))).await;
+            let n = Uuid::new_v4().to_string();
+            let (status, _, body) = post(&read, third_party_write(&n)).await;
+            assert_eq!((status, body.as_slice()), (200, &b"ok"[..]), "{label}");
+            assert_eq!(
+                tp.load(Ordering::SeqCst),
+                1,
+                "{label}: run at the read origin"
+            );
+            // Counted by the listener's own task: waited for.
+            let started = std::time::Instant::now();
+            while health::write_forward_connections(net, label, "refused") < 1 {
+                assert!(started.elapsed() < Duration::from_secs(5), "{label}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                health::write_forward_connections(net, label, "refused"),
+                1,
+                "{label}"
+            );
+        }
+        assert_eq!(health::write_forwards(net, "connect"), 2);
+
+        // Still on cleartext: a lasting decline, decided at the read origin.
+        let (read, tp) = read_origin(net, &url, None).await;
+        let n = Uuid::new_v4().to_string();
+        let (status, _, _) = post(&read, third_party_write(&n)).await;
+        assert_eq!(status, 200);
+        assert_eq!(tp.load(Ordering::SeqCst), 1, "run at the read origin");
+        assert_eq!(health::write_forwards(net, "declined"), 1);
+        assert_eq!(
+            hub_tp.load(Ordering::SeqCst),
+            1,
+            "nothing more ran at the hub"
+        );
+        // The same decline with another secret on that connection: nothing tells a right secret
+        // from a wrong one without a certificate (both are counted as tls_required).
+        let hub_status = |status: &str| {
+            counter(
+                "ohttp_requests_total",
+                &[("network", net), ("mode", "forwarded"), ("status", status)],
+            )
+        };
+        assert_eq!(hub_status("tls_required"), 1.0);
+        let (tp_url, tp) = upstream(true).await;
+        let (lwd_url, _) = upstream(false).await;
+        let read_config = config(net, "redis://127.0.0.1:6379/8", &lwd_url, &tp_url);
+        let read_cache = own_store_cache(&read_config).await;
+        let read = forwarding(
+            app_state(read_config, read_routes_origin(), read_cache),
+            &url.replace("https://", "http://"),
+            "wrong-secret",
+        );
+        let n = Uuid::new_v4().to_string();
+        let (status, _, _) = post(&read, third_party_write(&n)).await;
+        assert_eq!(status, 200);
+        assert_eq!(tp.load(Ordering::SeqCst), 1, "run at the read origin");
+        assert_eq!(hub_status("unauthorized"), 0.0);
+        assert_eq!(hub_status("tls_required"), 2.0);
+        // Nothing failed closed.
+        for result in ["timeout", "transport", "unclear"] {
+            assert_eq!(health::write_forwards(net, result), 0, "{result}");
+        }
+    }
+
     /// Where the gateway at the hub store did not run the WRITE (no connection, a refused
     /// forwarding secret, a request it cannot open), the read origin decides it itself, as
     /// without forwarding; for the backoff afterwards without trying. A WRITE sent there that
@@ -7151,7 +7515,9 @@ mod handler_tests {
             State(Arc::new(ForwardState {
                 app: lone,
                 secrets: config::parse_relay_secrets("origin-a=forward-secret").unwrap(),
+                require_tls: false,
             })),
+            None,
             headers,
             Body::from(vec![0u8; 64]),
         )
@@ -7224,7 +7590,9 @@ mod handler_tests {
             State(Arc::new(ForwardState {
                 app: unready,
                 secrets: config::parse_relay_secrets("origin-a=forward-secret").unwrap(),
+                require_tls: false,
             })),
+            None,
             headers,
             Body::from(vec![0u8; 64]),
         )
@@ -7263,7 +7631,7 @@ mod handler_tests {
                 }
             }),
         );
-        tokio::spawn(server::serve_http2(listener, app.into_make_service()));
+        tokio::spawn(server::serve_http2(listener, app.into_make_service(), None));
         (format!("http://{addr}"), seen)
     }
 
@@ -7362,6 +7730,7 @@ mod handler_tests {
         let forward = Arc::new(ForwardState {
             app: hub,
             secrets: config::parse_relay_secrets("origin-a=forward-secret").unwrap(),
+            require_tls: false,
         });
         let ask = |requires: &'static str| {
             let forward = forward.clone();
@@ -7377,7 +7746,8 @@ mod handler_tests {
                 );
                 headers.insert(write_forward::REQUIRES_HEADER, requires.parse().unwrap());
                 let r =
-                    write_forward_handler(State(forward), headers, Body::from(vec![0u8; 64])).await;
+                    write_forward_handler(State(forward), None, headers, Body::from(vec![0u8; 64]))
+                        .await;
                 let marker = r
                     .headers()
                     .get(write_forward::DECLINE_HEADER)
@@ -7432,8 +7802,12 @@ mod handler_tests {
                 write_forward::FORWARD_PATH,
                 axum::routing::post(write_forward_handler),
             )
-            .with_state(Arc::new(ForwardState { app: hub, secrets }));
-        tokio::spawn(server::serve_http2(listener, app.into_make_service()));
+            .with_state(Arc::new(ForwardState {
+                app: hub,
+                secrets,
+                require_tls: false,
+            }));
+        tokio::spawn(server::serve_http2(listener, app.into_make_service(), None));
         let (tp_url, _) = upstream(true).await;
         let (lwd_url, _) = upstream(false).await;
         let read_config = config(net, "redis://127.0.0.1:6379/8", &lwd_url, &tp_url);

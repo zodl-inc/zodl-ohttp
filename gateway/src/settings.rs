@@ -303,6 +303,15 @@ pub const SETTINGS: &[Setting] = &[
     deployment("WRITE_FORWARD_BIND_ADDR", Str),
     secret("REPLAY_WRITE_FORWARD_SECRET", Place::Host),
     secret("WRITE_FORWARD_SECRETS", Place::Host),
+    // TLS on the WRITE forwarding link (forward_tls.rs): file paths, and the keys as secrets.
+    deployment("REPLAY_WRITE_FORWARD_TLS_CA_FILE", Str),
+    deployment("REPLAY_WRITE_FORWARD_TLS_SERVER_NAME", Str),
+    deployment("REPLAY_WRITE_FORWARD_TLS_CERT_FILE", Str),
+    secret("REPLAY_WRITE_FORWARD_TLS_KEY", Place::Host),
+    deployment("WRITE_FORWARD_TLS", Str),
+    deployment("WRITE_FORWARD_TLS_CERT_FILE", Str),
+    deployment("WRITE_FORWARD_TLS_CLIENT_CA_FILE", Str),
+    secret("WRITE_FORWARD_TLS_KEY", Place::Host),
 ];
 
 /// The variables of the transition the environment may still hold: the two file paths (read when
@@ -1250,6 +1259,33 @@ pub fn check_round_trip(env: &BTreeMap<String, String>) -> std::result::Result<b
 pub fn startup_checks(config: &crate::config::Config, omitted: &[&str], keys: bool) -> Result<()> {
     let known = |envs: &[&str]| envs.iter().all(|e| !omitted.contains(e));
     let ohttp = config.mode == "ohttp";
+    // The WRITE forwarding link's TLS keys (forward_tls.rs): present where the settings need
+    // them, and decodable. The certificate and trust anchor files are read by the serving
+    // process only.
+    if keys
+        && known(&[
+            crate::write_forward::CLIENT_KEY_SETTING,
+            "REPLAY_WRITE_FORWARD_SECRET",
+        ])
+    {
+        if let Some(c) = crate::write_forward::ForwardConfig::from_env()? {
+            if let Some(tls) = &c.tls {
+                tls.check(c.url.host().unwrap_or_default())?;
+            }
+        }
+    }
+    if keys
+        && known(&[
+            crate::write_forward::RECEIVER_KEY_SETTING,
+            "WRITE_FORWARD_SECRETS",
+        ])
+    {
+        if let Some(r) = crate::write_forward::ReceiverConfig::from_env()? {
+            if let Some(tls) = &r.tls {
+                tls.check()?;
+            }
+        }
+    }
     if known(&["RELAY_SECRET", "RELAY_SECRETS"]) {
         // Fail-closed: require relay auth unless explicitly disabled
         if ohttp && config.relay_secrets.is_empty() && !config.allow_unauthenticated_relay {

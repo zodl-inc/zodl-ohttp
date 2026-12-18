@@ -60,11 +60,102 @@ lazy_static::lazy_static! {
     static ref OHTTP_WRITE_FORWARD_TOTAL: IntCounterVec = IntCounterVec::new(
         Opts::new(
             "ohttp_write_forward_total",
-            "WRITEs a read origin forwarded to the gateway at the hub store (REPLAY_WRITE_FORWARD_URL), by result: answered (streamed back), replay (the hub store held the nonce), connect / declined / declined_once / skipped (not run there: decided here as without forwarding; skipped = within the backoff after a lasting reason, an unclear answer or three one-off declines in a row), timeout / transport / unclear (failed closed: sent without an answer, or its store gave no verdict after the nonce may have been stored)"
+            "WRITEs a read origin forwarded to the gateway at the hub store (REPLAY_WRITE_FORWARD_URL), by result: answered (streamed back), replay (the hub store held the nonce), connect / unsent / declined / declined_once / skipped (not run there: decided here as without forwarding; unsent = given up before the HTTP client asked for its body (waiting for its connection), so none of it was sent; skipped = within the backoff after a lasting reason, an unclear answer or three one-off declines in a row), timeout / transport / unclear (failed closed: sent without an answer, or its store gave no verdict after the nonce may have been stored)"
         ),
         &["network", "result"]
     )
     .unwrap();
+}
+
+// A block of its own, like the ones above.
+lazy_static::lazy_static! {
+    /// `ohttp_write_forward_connections_total`: see `record_write_forward_connection`.
+    static ref OHTTP_WRITE_FORWARD_CONNECTIONS_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "ohttp_write_forward_connections_total",
+            "Connections to the forwarded-WRITE listener with WRITE_FORWARD_TLS optional or required, by mode, client_cert (verified, missing, invalid: a TLS connection's client certificate; plaintext: cleartext HTTP/2; failed: a TLS handshake that failed otherwise or did not complete in time; none: not a byte before the close or the deadline, a port probe), group (the TLS key exchange group, - without one) and result (accepted, refused: closed, declined: served with a lasting decline on every request)"
+        ),
+        &["network", "mode", "client_cert", "group", "result"]
+    )
+    .unwrap();
+
+    /// `ohttp_write_forward_client_connections_total`: see
+    /// `record_write_forward_client_connection`.
+    static ref OHTTP_WRITE_FORWARD_CLIENT_CONNECTIONS_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "ohttp_write_forward_client_connections_total",
+            "Connections a read origin's forwarding client opened or tried to open, by transport (plain, tls), result (ok; tcp_failed; handshake_failed: the TLS handshake failed here, e.g. the receiving gateway's certificate; refused: the receiving gateway did not accept the TLS connection, e.g. this origin's certificate; timeout: no TLS handshake or server preface within the connect timeout, a TCP connect that does not finish in it is tcp_failed) and group (the TLS key exchange group, - without one). Every result but ok is a connect failure: the WRITE is decided at the read origin"
+        ),
+        &["network", "transport", "result", "group"]
+    )
+    .unwrap();
+}
+
+/// One connection to the forwarded-WRITE listener in TLS mode (`forward_tls::ForwardTlsServer`).
+/// Every label comes from a fixed set.
+pub fn record_write_forward_connection(
+    network: &str,
+    mode: &str,
+    client_cert: &str,
+    group: &str,
+    result: &str,
+) {
+    OHTTP_WRITE_FORWARD_CONNECTIONS_TOTAL
+        .with_label_values(&[network, mode, client_cert, group, result])
+        .inc();
+}
+
+/// Connections to the forwarded-WRITE listener with these labels so far (tests).
+#[cfg(test)]
+pub fn write_forward_connections(network: &str, client_cert: &str, result: &str) -> u64 {
+    use prometheus::core::Collector;
+    OHTTP_WRITE_FORWARD_CONNECTIONS_TOTAL
+        .collect()
+        .iter()
+        .flat_map(|f| f.get_metric().iter())
+        .filter(|m| {
+            let has = |n: &str, v: &str| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.get_name() == n && l.get_value() == v)
+            };
+            has("network", network) && has("client_cert", client_cert) && has("result", result)
+        })
+        .map(|m| m.get_counter().get_value() as u64)
+        .sum()
+}
+
+/// One connection attempt of a read origin's forwarding client (`forward_tls::ForwardConnector`).
+/// Every label comes from a fixed set.
+pub fn record_write_forward_client_connection(
+    network: &str,
+    transport: &str,
+    result: &str,
+    group: &str,
+) {
+    OHTTP_WRITE_FORWARD_CLIENT_CONNECTIONS_TOTAL
+        .with_label_values(&[network, transport, result, group])
+        .inc();
+}
+
+/// Connection attempts of a forwarding client with these labels so far (tests).
+#[cfg(test)]
+pub fn write_forward_client_connections(network: &str, transport: &str, result: &str) -> u64 {
+    use prometheus::core::Collector;
+    OHTTP_WRITE_FORWARD_CLIENT_CONNECTIONS_TOTAL
+        .collect()
+        .iter()
+        .flat_map(|f| f.get_metric().iter())
+        .filter(|m| {
+            let has = |n: &str, v: &str| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.get_name() == n && l.get_value() == v)
+            };
+            has("network", network) && has("transport", transport) && has("result", result)
+        })
+        .map(|m| m.get_counter().get_value() as u64)
+        .sum()
 }
 
 /// One forwarded WRITE's `result` (`write_forward::Forwarded::label`).
@@ -1038,6 +1129,14 @@ pub fn init_metrics() {
         .ok();
     REGISTRY
         .register(Box::new(OHTTP_WRITE_FORWARD_TOTAL.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_WRITE_FORWARD_CONNECTIONS_TOTAL.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(
+            OHTTP_WRITE_FORWARD_CLIENT_CONNECTIONS_TOTAL.clone(),
+        ))
         .ok();
     REGISTRY
         .register(Box::new(OHTTP_RELAY_WEIGHTS_REFRESH_FAILURES.clone()))
