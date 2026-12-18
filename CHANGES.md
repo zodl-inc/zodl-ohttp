@@ -21,6 +21,14 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- `ohttp_decapsulate_duration_seconds` has one more label, `relay`: the `relay` label of
+  `ohttp_requests_total` for the same request (the `RELAY_SECRETS` entry that authenticated it,
+  for a forwarded WRITE the `WRITE_FORWARD_SECRETS` entry, `-` when relay authentication is off).
+  Only configured names appear, so the label stays bounded. The decapsulations of each suite can
+  then be read per relay (`sum by (relay, kem)`). Queries that aggregate it away (`sum by (le)`,
+  `sum by (le, kem)`) give the same results as before, except for the first sample of each new
+  series; a query that matches an exact label set, or counts series, now sees one series per
+  relay.
 - `ohttp_write_stage_duration_seconds` has two more labels, `backend` and `rpc`, on the forward
   stage. For `stage="forward"` they name what the forwarded WRITE was, computed by the same
   functions as the labels of `ohttp_request_duration_seconds`: `backend` is `lwd`, a configured
@@ -370,6 +378,36 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   refreshes of the relay weights block file that kept the previous state; the first of a run of
   failures is logged (and its end), and the `not_after` gauge is 0 when the file could never be
   read.
+
+### e2e client
+
+- `OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2` reads the version 2 envelope (`/ohttp-configs/signed/v2`)
+  at `<config_url>`, verifies both of its signatures against `OHTTP_E2E_ENVELOPE_V2_KEYS_<NET>` (the
+  network's public key list: `ed25519:<generation>:<hex>` and `slh-dsa-sha2-256s:<generation>:<hex>`
+  for one signing generation or two, separated by blanks, commas or new lines) and the anti-rollback
+  state, and seals to the strongest suite it offers: the hybrid suite when it lists one, padded as a
+  wallet pads it. It is the only source with the hybrid suite; the others seal as before.
+- `OHTTP_E2E_PQ_FLOOR=pq1` (with that source only) refuses an envelope without a configuration of
+  the hybrid suite before the relay is posted to. An empty value counts as unset, so a scripted
+  check of the hybrid path also asserts that the first `key selected` line names `kem=0x0051`.
+- `OHTTP_E2E_ROLLBACK_STATE=<file>` (with that source only) keeps the anti-rollback state in that
+  file across runs: one file per periodic check, never shared between networks. An accepted envelope
+  advances it; a refused one, a floor refusal included, leaves it as it was. Without it every run
+  starts as a first use. The state keeps the floor an accepted envelope signed (never the one of
+  `OHTTP_E2E_PQ_FLOOR`): once it has accepted a `pq1` envelope, a later run on it refuses an
+  envelope without a hybrid configuration, with or without `OHTTP_E2E_PQ_FLOOR`.
+- With that source the `envelope-v2: OK` line names the effective floor and the kind of state
+  (`state=file` or `state=memory`, never the file's path), and the `key selected` line names the
+  suite as well (`kem=0x0051 kdf=0x0002 aead=0x0002 suite=mlkem1024p384`, or `... suite=x25519`),
+  still never the key id.
+- Visible to the other sources and modes: `signed` and `plain` runs print the same lines as before,
+  but fail before anything is sent on a set `OHTTP_E2E_PQ_FLOOR` or `OHTTP_E2E_ROLLBACK_STATE` and
+  on a non-Unicode `OHTTP_E2E_ENVELOPE_V2_KEYS_<NET>`, `OHTTP_E2E_PQ_FLOOR` or
+  `OHTTP_E2E_ROLLBACK_STATE`; an invalid `OHTTP_E2E_KEY_CONFIG_SOURCE` is reported as `must be
+  signed, signed-v2 or plain`. A set (non-empty) `OHTTP_E2E_PQ_FLOOR` or `OHTTP_E2E_ROLLBACK_STATE`,
+  Unicode or not, and `OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2` are refused by `--key-config-source
+  dns` and `--split`, which never read the version 2 envelope. A guessed run whose config URL is a
+  version 2 envelope URL also names `OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2` on standard error.
 
 ## 2.0.0
 

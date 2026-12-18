@@ -98,7 +98,7 @@ jobs:
         run: |
           bash scripts/check-pq-pins.sh client/Cargo.lock gateway/Cargo.lock fuzz/Cargo.lock e2e-client/Cargo.lock
           # The version 2 envelope's crates: the gateway, and the builds with the client feature.
-          bash scripts/check-pq-pins.sh --envelope-v2 client/Cargo.lock gateway/Cargo.lock fuzz/Cargo.lock
+          bash scripts/check-pq-pins.sh --envelope-v2 client/Cargo.lock gateway/Cargo.lock fuzz/Cargo.lock e2e-client/Cargo.lock
           # The crate the gateway signs the version 2 envelope with.
           bash scripts/check-pq-pins.sh --signer gateway/Cargo.lock fuzz/Cargo.lock
           # The crate the client verifies version 2 relay weights objects with.

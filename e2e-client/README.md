@@ -40,8 +40,10 @@ are checked as `zodl_ohttp_client::OhttpConfig::new` checks them, and mainnet an
 not share one. Errors name the variable or field, never the value. Signed key configurations
 (`OHTTP_E2E_KEY_CONFIG_SOURCE=signed`, below) are verified against the configured signing key
 of `NETWORK`, and `--key-config-source dns <network>` reads the configured keys DNS name;
-without a configuration for that network both fail. Unsigned key configurations need none. The
-URLs and the authority of an exchange are always the command-line arguments.
+without a configuration for that network both fail. Unsigned key configurations need none, and
+neither does the version 2 envelope (`signed-v2`), which is verified against its own keys only
+([below](#version-2-envelope-and-the-hybrid-suite)). The URLs and the authority of an exchange are
+always the command-line arguments.
 
 ```
 OHTTP_E2E_GATEWAY_HOST_TESTNET=ohttp-gateway-testnet.example \
@@ -109,6 +111,9 @@ depends on the variable; an error names the variable, never the value:
 | Variable | Checked before anything is sent |
 |---|---|
 | `OHTTP_E2E_KEY_CONFIG_SOURCE`, `NETWORK` | one of their values; empty counts as unset |
+| `OHTTP_E2E_PQ_FLOOR` | empty counts as unset; with `signed-v2`, `none` or `pq1`; without it, any set value (`none` included) is refused |
+| `OHTTP_E2E_ENVELOPE_V2_KEYS_<NET>` | with `signed-v2`, the network's: present and valid ([version 2 envelope](#version-2-envelope-and-the-hybrid-suite)); Unicode only otherwise |
+| `OHTTP_E2E_ROLLBACK_STATE` | empty counts as unset; set without `signed-v2`, refused; with it, Unicode, naming a regular file (not a directory, no trailing separator) in a directory that exists |
 | `OHTTP_E2E_PLAIN_HTTP_RELAY`, `OHTTP_E2E_DUMP_HEADERS`, `OHTTP_E2E_REPLAY`, `OHTTP_E2E_EXPECT_OK` | `1` only; empty counts as unset (off); any other value, `0` included, fails the run |
 | `OHTTP_E2E_REPLAY_URLS` | every URL, as the relay URL; empty counts as unset |
 | `OHTTP_E2E_REPLAY_GAP_MS` | decimal digits (milliseconds); empty counts as unset (0) |
@@ -142,6 +147,55 @@ trace suffix `-r<i>`, numbers the sends in the order sent, so in `a,,b` an error
 entry 2 and the output calls it 1; a value that names no URL, such as `,`, fails the run),
 `OHTTP_E2E_EXPECT_OK=1` (exit non-zero unless the inner status is 200 and, for gRPC,
 `grpc-status` is 0; for scripted periodic checks).
+
+## Version 2 envelope and the hybrid suite
+
+`OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2` reads `<config_url>` as the version 2 envelope
+(`/ohttp-configs/signed/v2`, `../client/src/envelope_v2.rs`): both of its signatures (Ed25519 and
+SLH-DSA-SHA2-256s) are verified against the network's version 2 keys, its generations and floor
+are checked by the anti-rollback state, and the run seals to the strongest suite it offers, the
+hybrid one (MLKEM1024-P384, HKDF-SHA384, AES-256-GCM) when it lists one, padded for that suite as a
+wallet pads it. It is the only source that offers the hybrid suite; the other sources seal under
+the classic suite as before. A version 2 URL is never guessed: without the setting it is read as a
+version 1 envelope (and refused).
+
+| Variable | Value |
+|---|---|
+| `OHTTP_E2E_ENVELOPE_V2_KEYS_<NET>` | needed with `signed-v2`: the network's version 2 public keys, `ed25519:<generation>:<64 hex>` and `slh-dsa-sha2-256s:<generation>:<128 hex>`, both for each signing generation (one, or two: current and successor), separated by blanks, commas or new lines |
+| `OHTTP_E2E_PQ_FLOOR` | `none` (default) or `pq1`: with `pq1` an envelope without a hybrid configuration is refused before the relay is posted to |
+| `OHTTP_E2E_ROLLBACK_STATE` | a file that keeps the anti-rollback state across runs (in a directory that exists; one file per periodic check, never shared between networks); unset, every run starts as a first use; delete the file to start again as a first use (a damaged state, or a test network whose keys were reset) |
+
+`OHTTP_E2E_PQ_FLOOR` and `OHTTP_E2E_ROLLBACK_STATE` are read only with `signed-v2`: set for another
+source, or for `--key-config-source dns` or `--split`, they fail the run before anything is sent, as
+a refused value does; so does `OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2` for those two modes. The state
+keeps the floor an accepted envelope signed: a state file that has accepted a `pq1` envelope refuses
+an envelope without a hybrid configuration on later runs, with `OHTTP_E2E_PQ_FLOOR` unset too. With
+`signed-v2` the line `key selected` names the suite's ids and name (`kem=0x0051 kdf=0x0002
+aead=0x0002 suite=mlkem1024p384`), never the key id; the other sources print the line they always
+printed.
+
+A scripted check of the hybrid path runs with `OHTTP_E2E_PQ_FLOOR=pq1` and `OHTTP_E2E_EXPECT_OK=1`,
+and also checks that the first `envelope-v2: OK` line ends with `state=file` (`memory` when the
+variable is unset or empty: no state across runs) and that the first `key selected` line names
+`kem=0x0051` (an empty `OHTTP_E2E_PQ_FLOOR` counts as unset, so the floor alone does not prove the
+suite). Only the first of each of these lines, which come before anything the relay or the gateway
+answers, are the tool's.
+
+The state file is updated as a wallet's is: an accepted envelope advances it; a refused one (a bad
+signature, an older key set, another network, an envelope below `OHTTP_E2E_PQ_FLOOR`, an envelope
+outside its validity) leaves it as it was. Give each periodic check its own file: checks of one
+network through different relays may meet a relay that still serves an older envelope, which a
+shared state would refuse as a rollback. Runs that share a file are serialized by a lock next to it;
+one that keeps losing the race to other writers fails rather than waits.
+
+```
+NETWORK=testnet OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2 OHTTP_E2E_PQ_FLOOR=pq1 OHTTP_E2E_EXPECT_OK=1 \
+OHTTP_E2E_ENVELOPE_V2_KEYS_TESTNET="ed25519:1:<64 hex> slh-dsa-sha2-256s:1:<128 hex>" \
+OHTTP_E2E_ROLLBACK_STATE=/var/lib/ohttp-e2e/testnet.state \
+  ohttp-e2e https://relay-testnet.example/ohttp-configs/signed/v2 \
+  https://relay-testnet.example/relay \
+  ohttp-gateway-testnet.example POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock
+```
 
 ## Relay split
 

@@ -6,8 +6,9 @@ edition = "2021"
 publish = false
 
 [dependencies]
-# The encapsulation only: this binary sends the outer request itself.
-zodl-ohttp-client = { path = "../client", default-features = false }
+# The encapsulation only: this binary sends the outer request itself. With the version 2
+# envelope (`OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2`), its verifier and anti-rollback state.
+zodl-ohttp-client = { path = "../client", default-features = false, features = ["unstable-anti-rollback"] }
 hex = "0.4"
 anyhow = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
@@ -18,3 +19,18 @@ url = "2.5"
 ed25519-dalek = "2"
 sha2 = "0.10"
 base64 = "0.22"
+# The version 2 envelopes of those tests: their SLH-DSA-SHA2-256s signature, and the hybrid
+# key pair (the versions the client resolves, docs/pq-pins.md).
+slh-dsa = { version = "=0.2.0", default-features = false }
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "aes", "nistp", "mlkem", "hkdfsha2"] }
+# The tests' stand-in gateway, which opens a hybrid request and seals its answer
+# (draft-ietf-ohai-chunked-ohttp-08 §6.2): the versions the client resolves.
+hkdf = "=0.12.4"
+aes-gcm = "=0.10.3"
+
+# SLH-DSA-SHA2-256s signs and verifies with many thousands of hashes: their compression
+# functions (sha2) run optimized in the tests. The generic SLH-DSA code is instantiated by its
+# callers, so an override for slh-dsa itself would change nothing; with this one the e2e suite
+# runs in about 75 s.
+[profile.dev.package.sha2]
+opt-level = 3
