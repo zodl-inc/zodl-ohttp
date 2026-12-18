@@ -81,6 +81,276 @@ fn envelope(tampered: bool) -> Vec<u8> {
     .into_bytes()
 }
 
+/// The hybrid suite's key id in [`v2_document`].
+const HYBRID_KEY_ID: u8 = 130;
+
+/// The seed of the hybrid key pair of [`v2_document`].
+const HYBRID_SEED: [u8; 32] = [0x55; 32];
+
+/// A QUIC variable-length integer (RFC 9000 §16), as Binary HTTP and chunked OHTTP write them.
+#[cfg(unix)]
+fn varint(out: &mut Vec<u8>, value: u64) {
+    match value {
+        0..=0x3f => out.push(value as u8),
+        0x40..=0x3fff => out.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes()),
+        _ => out.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes()),
+    }
+}
+
+/// A known-length Binary HTTP response (RFC 9292): status 200, `content-type:
+/// application/grpc`, an empty gRPC message, and the trailer `grpc-status: <grpc_status>`.
+#[cfg(unix)]
+fn grpc_answer(grpc_status: &str) -> Vec<u8> {
+    let section = |fields: &[(&str, &str)]| {
+        let mut section = Vec::new();
+        for (name, value) in fields {
+            varint(&mut section, name.len() as u64);
+            section.extend_from_slice(name.as_bytes());
+            varint(&mut section, value.len() as u64);
+            section.extend_from_slice(value.as_bytes());
+        }
+        let mut out = Vec::new();
+        varint(&mut out, section.len() as u64);
+        out.extend_from_slice(&section);
+        out
+    };
+    let mut answer = vec![1];
+    varint(&mut answer, 200);
+    answer.extend_from_slice(&section(&[("content-type", "application/grpc")]));
+    varint(&mut answer, 5);
+    answer.extend_from_slice(&[0; 5]);
+    answer.extend_from_slice(&section(&[("grpc-status", grpc_status)]));
+    answer
+}
+
+/// A stand-in gateway for the hybrid key of [`v2_document`]: it opens a chunked request
+/// sealed to it (draft-ietf-ohai-chunked-ohttp-08 §6.1, MLKEM1024-P384, HKDF-SHA384,
+/// AES-256-GCM) and seals [`grpc_answer`] as a chunked response (§6.2: the exported secret,
+/// `enc || response_nonce` as the salt, one final chunk). `None` for a request it cannot open.
+#[cfg(unix)]
+fn hybrid_gateway(grpc_status: &'static str) -> Gateway {
+    use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
+    use hpke::{Deserializable as _, Kem as _};
+    type Kem = hpke::kem::MlKem1024P384;
+    Arc::new(move |body: &[u8]| {
+        let (sk, _) = Kem::derive_keypair(&HYBRID_SEED);
+        const ENC: usize = 1665;
+        let hdr = body.get(..7)?;
+        if hdr != [HYBRID_KEY_ID, 0x00, 0x51, 0x00, 0x02, 0x00, 0x02] {
+            return None;
+        }
+        let enc = body.get(7..7 + ENC)?;
+        let mut rest = body.get(7 + ENC..)?;
+        let encapped = <Kem as hpke::Kem>::EncappedKey::from_bytes(enc).ok()?;
+        let mut info = b"message/bhttp chunked request".to_vec();
+        info.push(0);
+        info.extend_from_slice(hdr);
+        let mut ctx = hpke::setup_receiver::<hpke::aead::AesGcm256, hpke::kdf::HkdfSha384, Kem>(
+            &hpke::OpModeR::Base,
+            &sk,
+            &encapped,
+            &info,
+        )
+        .ok()?;
+        // Every chunk opens, the final one (length 0, then the rest) with the AAD "final".
+        loop {
+            let first = *rest.first()?;
+            let (len, skip) = match first >> 6 {
+                0 => (u64::from(first & 0x3f), 1),
+                1 => (
+                    u64::from(u16::from_be_bytes([first & 0x3f, *rest.get(1)?])),
+                    2,
+                ),
+                _ => return None,
+            };
+            rest = &rest[skip..];
+            if len == 0 {
+                ctx.open(rest, b"final").ok()?;
+                break;
+            }
+            let (chunk, after) = rest.split_at_checked(len as usize)?;
+            ctx.open(chunk, b"").ok()?;
+            rest = after;
+        }
+        let mut secret = [0u8; 32];
+        ctx.export(b"message/bhttp chunked response", &mut secret)
+            .ok()?;
+        let response_nonce = [0x66u8; 32];
+        let mut salt = enc.to_vec();
+        salt.extend_from_slice(&response_nonce);
+        let prk = hkdf::Hkdf::<sha2::Sha384>::new(Some(&salt), &secret);
+        let (mut key, mut nonce) = ([0u8; 32], [0u8; 12]);
+        prk.expand(b"key", &mut key).ok()?;
+        prk.expand(b"nonce", &mut nonce).ok()?;
+        // The first (and final) chunk: counter 0, so the nonce as derived.
+        let sealed = aes_gcm::Aes256Gcm::new_from_slice(&key)
+            .ok()?
+            .encrypt(
+                aes_gcm::Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &grpc_answer(grpc_status),
+                    aad: b"final",
+                },
+            )
+            .ok()?;
+        let mut answer = response_nonce.to_vec();
+        answer.push(0);
+        answer.extend_from_slice(&sealed);
+        Some(answer)
+    })
+}
+
+/// The SLH-DSA-SHA2-256s key of signing generation `generation` (1 or 2) of the tests' version 2
+/// envelopes (derived from fixed seeds).
+fn slh_dsa_key(generation: u64) -> &'static slh_dsa::SigningKey<slh_dsa::Sha2_256s> {
+    type Key = slh_dsa::SigningKey<slh_dsa::Sha2_256s>;
+    static KEYS: [std::sync::OnceLock<Key>; 2] =
+        [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    let g = generation as u8;
+    KEYS[usize::from(g - 1)]
+        .get_or_init(|| Key::slh_keygen_internal(&[0x11 + g; 32], &[0x22 + g; 32], &[0x33 + g; 32]))
+}
+
+/// The Ed25519 key of signing generation `generation` (1 or 2) of the tests' envelopes.
+fn v2_ed25519_key(generation: u64) -> SigningKey {
+    SigningKey::from_bytes(&[0x44 + generation as u8; 32])
+}
+
+/// `OHTTP_E2E_ENVELOPE_V2_KEYS_<NET>` for the keys of [`v2_envelope`], signing generation
+/// `generation`, written as the gateway's public key list (one entry per line).
+fn v2_keys(generation: u64) -> String {
+    let slh = slh_dsa_key(generation).as_ref().to_bytes();
+    format!(
+        "ed25519:{generation}:{}\nslh-dsa-sha2-256s:{generation}:{}",
+        hex::encode(v2_ed25519_key(generation).verifying_key().as_bytes()),
+        hex::encode(slh.as_slice())
+    )
+}
+
+/// An `application/ohttp-keys` document of the classic configuration of [`plain_document`]
+/// and, with `hybrid`, a configuration of the hybrid suite (MLKEM1024-P384, HKDF-SHA384,
+/// AES-256-GCM, key id [`HYBRID_KEY_ID`]) after it, as a gateway lists them.
+fn v2_document(hybrid: bool) -> Vec<u8> {
+    use hpke::{Kem as _, Serializable as _};
+    let mut document = plain_document();
+    if hybrid {
+        let (_, public_key) = hpke::kem::MlKem1024P384::derive_keypair(&HYBRID_SEED);
+        let public_key = public_key.to_bytes();
+        let mut config = vec![HYBRID_KEY_ID];
+        config.extend_from_slice(&0x0051u16.to_be_bytes());
+        config.extend_from_slice(public_key.as_slice());
+        config.extend_from_slice(&4u16.to_be_bytes());
+        config.extend_from_slice(&0x0002u16.to_be_bytes());
+        config.extend_from_slice(&0x0002u16.to_be_bytes());
+        document.extend_from_slice(&(config.len() as u16).to_be_bytes());
+        document.extend_from_slice(&config);
+    }
+    document
+}
+
+/// What [`V2::build`] damages after signing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+enum Corrupt {
+    Nothing,
+    /// A byte of the configurations: both signatures fail.
+    Document,
+    /// A byte of the Ed25519 signature only.
+    Ed25519,
+    /// A byte of the SLH-DSA signature only.
+    SlhDsa,
+}
+
+/// A version 2 envelope, signed with the [`v2_ed25519_key`] and [`slh_dsa_key`] of its signing
+/// generation, valid now.
+struct V2<'a> {
+    network: &'a str,
+    document: &'a [u8],
+    generation: u64,
+    keyset: u64,
+    /// 0 none, 1 `pq1`.
+    pq_floor: u8,
+    /// The relay weights object: empty under policy version 1, any bytes under policy
+    /// version 2 (the envelope's signatures cover them; the object is checked on its own).
+    weights: &'a [u8],
+    corrupt: Corrupt,
+    /// How long ago its validity started, in seconds (a later issuance of the same envelope
+    /// starts later).
+    started_ago: u64,
+}
+
+impl<'a> V2<'a> {
+    /// A mainnet envelope of `document`, signing generation 1, key set 1, floor `pq1` when the
+    /// document lists a hybrid configuration, policy version 1, undamaged.
+    fn of(document: &'a [u8]) -> Self {
+        V2 {
+            network: "mainnet",
+            document,
+            generation: 1,
+            keyset: 1,
+            pq_floor: u8::from(document.len() > plain_document().len()),
+            weights: &[],
+            corrupt: Corrupt::Nothing,
+            started_ago: 60,
+        }
+    }
+
+    fn build(&self) -> Vec<u8> {
+        const CONTEXT: &[u8] = b"zodl-ohttp-envelope-v2";
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut t = b"ZOHTTPE2".to_vec();
+        t.push(2);
+        t.push(self.network.len() as u8);
+        t.extend_from_slice(self.network.as_bytes());
+        t.extend_from_slice(&self.generation.to_be_bytes());
+        t.extend_from_slice(&self.generation.to_be_bytes());
+        t.extend_from_slice(&self.keyset.to_be_bytes());
+        let policy: u16 = if self.weights.is_empty() { 1 } else { 2 };
+        t.extend_from_slice(&policy.to_be_bytes());
+        t.push(self.pq_floor);
+        t.extend_from_slice(&(now - self.started_ago).to_be_bytes());
+        t.extend_from_slice(&(now - self.started_ago + 3600).to_be_bytes());
+        t.extend_from_slice(&(self.document.len() as u32).to_be_bytes());
+        let document_at = t.len();
+        t.extend_from_slice(self.document);
+        t.extend_from_slice(&(self.weights.len() as u32).to_be_bytes());
+        t.extend_from_slice(self.weights);
+        let mut ed_message = CONTEXT.to_vec();
+        ed_message.push(0);
+        ed_message.extend_from_slice(&t);
+        let ed = v2_ed25519_key(self.generation);
+        let mut ed_sig = ed.sign(&ed_message).to_bytes();
+        let slh = slh_dsa_key(self.generation);
+        let mut slh_sig = slh
+            .try_sign_with_context(&t, CONTEXT, None)
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        let mut envelope = t;
+        match self.corrupt {
+            Corrupt::Nothing => {}
+            Corrupt::Document => envelope[document_at + 10] ^= 1,
+            Corrupt::Ed25519 => ed_sig[5] ^= 1,
+            Corrupt::SlhDsa => slh_sig[100] ^= 1,
+        }
+        envelope.push(0x01);
+        envelope.extend_from_slice(&Sha256::digest(ed.verifying_key().as_bytes()));
+        envelope.extend_from_slice(&ed_sig);
+        envelope.push(0x02);
+        envelope.extend_from_slice(&Sha256::digest(slh.as_ref().to_bytes().as_slice()));
+        envelope.extend_from_slice(&slh_sig);
+        envelope
+    }
+
+    /// A local server that serves this envelope as the key configuration.
+    fn serve(&self) -> Server {
+        Server::start(self.build(), "application/octet-stream")
+    }
+}
+
 /// The log entry of a connection closed (or timed out) before it sent a byte.
 const NO_REQUEST: &str = "<connection without a request>";
 
@@ -90,14 +360,26 @@ const NO_REQUEST: &str = "<connection without a request>";
 struct Server {
     base: String,
     log: Arc<Mutex<Vec<String>>>,
+    bodies: Arc<Mutex<Vec<Vec<u8>>>>,
 }
+
+/// What a [`Server`] answers to `POST /relay`: the sealed answer to the request body, or `None`
+/// for the 500 of every other request.
+type Gateway = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
 
 impl Server {
     fn start(keys: Vec<u8>, content_type: &'static str) -> Server {
+        Self::start_with(keys, content_type, None)
+    }
+
+    /// [`Server::start`] whose `POST /relay` is answered by `gateway` (`message/ohttp-chunked-res`).
+    fn start_with(keys: Vec<u8>, content_type: &'static str, gateway: Option<Gateway>) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let log = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&log);
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let posted = Arc::clone(&bodies);
         // Serves until the test process ends.
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -126,8 +408,17 @@ impl Server {
                 seen.lock().unwrap().push(request.clone());
                 let mut body = vec![0u8; length];
                 let _ = stream.read_exact(&mut body);
+                if request.starts_with("POST ") {
+                    posted.lock().unwrap().push(body.clone());
+                }
+                let answered = match &gateway {
+                    Some(gateway) if request == "POST /relay" => gateway(&body),
+                    _ => None,
+                };
                 let (status, content_type, body) = if request == "GET /keys" {
                     ("200 OK", content_type, keys.as_slice())
+                } else if let Some(answer) = &answered {
+                    ("200 OK", "message/ohttp-chunked-res", answer.as_slice())
                 } else {
                     ("500 Internal Server Error", "text/plain", &b"no"[..])
                 };
@@ -139,11 +430,16 @@ impl Server {
                 let _ = stream.write_all(body);
             }
         });
-        Server { base, log }
+        Server { base, log, bodies }
     }
 
     fn requests(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
+    }
+
+    /// The bodies of the POST requests, in the order received.
+    fn posted(&self) -> Vec<Vec<u8>> {
+        self.bodies.lock().unwrap().clone()
     }
 }
 
@@ -360,6 +656,7 @@ fn run_failing(server: &Server, env: &[(&str, &str)]) -> (String, String) {
 
 const SIGNED: (&str, &str) = ("OHTTP_E2E_KEY_CONFIG_SOURCE", "signed");
 const PLAIN: (&str, &str) = ("OHTTP_E2E_KEY_CONFIG_SOURCE", "plain");
+const SIGNED_V2: (&str, &str) = ("OHTTP_E2E_KEY_CONFIG_SOURCE", "signed-v2");
 
 #[test]
 fn an_explicit_signed_source_refuses_an_unsigned_answer() {
@@ -418,6 +715,744 @@ fn an_explicit_plain_source_wins_over_the_answers_content_type() {
     assert_eq!(guessed.requests(), ["GET /keys"]);
 }
 
+/// The `key selected` line of a run's output.
+fn key_selected(stdout: &str) -> &str {
+    stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("key selected:"))
+        .unwrap_or_else(|| panic!("no key selected line: {stdout}"))
+}
+
+/// The version 2 source with `OHTTP_E2E_ENVELOPE_V2_KEYS_MAINNET` = `keys`, as `run_failing` takes
+/// them.
+fn v2_env(keys: &str) -> [(&str, &str); 2] {
+    [SIGNED_V2, ("OHTTP_E2E_ENVELOPE_V2_KEYS_MAINNET", keys)]
+}
+
+/// The version 2 source seals under the hybrid suite of a verified envelope: the run names the
+/// suite (never the key id), and the request the relay gets is a chunked request to the hybrid
+/// key (key id, KEM, KDF and AEAD in its header, then the 1665-byte encapsulated key), padded
+/// to the length of the classic request of the same size class. A version 1 source keeps its
+/// line as it always was.
+#[test]
+fn the_v2_source_seals_under_the_hybrid_suite() {
+    let hybrid = v2_document(true);
+    let server = V2::of(&hybrid).serve();
+    let keys = v2_keys(1);
+    let (stdout, stderr) = run_failing(&server, &v2_env(&keys));
+    assert!(stdout.contains("[1] v2 envelope"), "{stdout}");
+    assert!(stdout.contains("envelope-v2: OK not_after="), "{stdout}");
+    assert!(
+        stdout.contains("effective_floor=pq1 state=memory"),
+        "{stdout}"
+    );
+    assert_eq!(
+        key_selected(&stdout),
+        "    key selected: kem=0x0051 kdf=0x0002 aead=0x0002 suite=mlkem1024p384"
+    );
+    assert!(stderr.contains("relay returned 500"), "{stderr}");
+    assert_eq!(server.requests(), ["GET /keys", "POST /relay"]);
+    let posted = server.posted();
+    assert_eq!(
+        posted[0][..7],
+        [HYBRID_KEY_ID, 0x00, 0x51, 0x00, 0x02, 0x00, 0x02]
+    );
+    assert!(posted[0].len() > 7 + 1665, "{}", posted[0].len());
+
+    // The same envelope with the classic suite only (and no floor): the classic suite.
+    let classic_document = v2_document(false);
+    let classic = V2::of(&classic_document).serve();
+    let (stdout, _) = run_failing(&classic, &v2_env(&keys));
+    assert_eq!(
+        key_selected(&stdout),
+        "    key selected: kem=0x0020 kdf=0x0001 aead=0x0001 suite=x25519"
+    );
+    let classic_posted = classic.posted();
+    assert_eq!(
+        classic_posted[0][1..7],
+        [0x00, 0x20, 0x00, 0x01, 0x00, 0x01]
+    );
+    // The padding: the hybrid request is as long as the classic one of the same request.
+    assert_eq!(posted[0].len(), classic_posted[0].len());
+
+    // Both suites offered and no floor at all (neither signed nor set): still the hybrid one,
+    // the strongest.
+    let no_floor = V2 {
+        pq_floor: 0,
+        ..V2::of(&hybrid)
+    }
+    .serve();
+    let (stdout, _) = run_failing(&no_floor, &v2_env(&keys));
+    assert!(
+        stdout.contains("effective_floor=none state=memory"),
+        "{stdout}"
+    );
+    assert_eq!(
+        key_selected(&stdout),
+        "    key selected: kem=0x0051 kdf=0x0002 aead=0x0002 suite=mlkem1024p384"
+    );
+    assert_eq!(
+        no_floor.posted()[0][..7],
+        [HYBRID_KEY_ID, 0x00, 0x51, 0x00, 0x02, 0x00, 0x02]
+    );
+
+    // A version 1 source: the line it always printed.
+    let v1 = Server::start(plain_document(), "application/ohttp-keys");
+    let (stdout, _) = run_failing(&v1, &[PLAIN]);
+    assert_eq!(
+        key_selected(&stdout),
+        "    key selected: kem=0x0020 kdf=0x0001 aead=0x0001"
+    );
+}
+
+/// The whole exchange under the hybrid suite, as a periodic check runs it (`pq1`, a state file,
+/// `OHTTP_E2E_EXPECT_OK=1`): a stand-in gateway opens the request with the hybrid key and seals
+/// its answer, which the tool opens: inner 200 and `grpc-status: 0` succeed, `grpc-status: 14`
+/// fails the run.
+#[cfg(unix)]
+#[test]
+fn a_hybrid_exchange_succeeds_end_to_end() {
+    let dir = TempDir::new("v2-exchange");
+    let state = dir.path().join("check.state");
+    let state = state.to_str().unwrap();
+    let keys = v2_keys(1);
+    let [source, keys_var] = v2_env(&keys);
+    let hybrid = v2_document(true);
+    let env = [
+        source,
+        keys_var,
+        ("OHTTP_E2E_PQ_FLOOR", "pq1"),
+        ("OHTTP_E2E_ROLLBACK_STATE", state),
+        ("OHTTP_E2E_EXPECT_OK", "1"),
+    ];
+    let run_against = |server: &Server| {
+        run(
+            &format!("{}/keys", server.base),
+            &format!("{}/relay", server.base),
+            &env,
+        )
+    };
+    let ok = Server::start_with(
+        V2::of(&hybrid).build(),
+        "application/octet-stream",
+        Some(hybrid_gateway("0")),
+    );
+    for _ in 0..2 {
+        let output = run_against(&ok);
+        let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(key_selected(&stdout).contains("kem=0x0051"), "{stdout}");
+        assert!(
+            stdout.contains("effective_floor=pq1 state=file"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("inner response status=200"), "{stdout}");
+        assert!(stdout.contains("(trailer) grpc-status: 0"), "{stdout}");
+    }
+    let unavailable = Server::start_with(
+        V2::of(&hybrid).build(),
+        "application/octet-stream",
+        Some(hybrid_gateway("14")),
+    );
+    let output = run_against(&unavailable);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("grpc-status 14"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+/// An empty `OHTTP_E2E_PQ_FLOOR` or `OHTTP_E2E_ROLLBACK_STATE` counts as unset with the version 2
+/// source too: no floor (a classic-only envelope is taken) and a state in memory.
+#[test]
+fn empty_v2_settings_count_as_unset() {
+    let keys = v2_keys(1);
+    let [source, keys_var] = v2_env(&keys);
+    let classic_document = v2_document(false);
+    let classic = V2::of(&classic_document).serve();
+    let (stdout, _) = run_failing(
+        &classic,
+        &[
+            source,
+            keys_var,
+            ("OHTTP_E2E_PQ_FLOOR", ""),
+            ("OHTTP_E2E_ROLLBACK_STATE", ""),
+        ],
+    );
+    assert!(
+        stdout.contains("effective_floor=none state=memory"),
+        "{stdout}"
+    );
+    assert!(key_selected(&stdout).contains("kem=0x0020"), "{stdout}");
+    assert_eq!(classic.requests(), ["GET /keys", "POST /relay"]);
+}
+
+/// A `signed` or `plain` run fails before anything is sent on a non-Unicode value of a version
+/// 2 setting, naming it, never the value.
+#[cfg(unix)]
+#[test]
+fn a_v1_run_refuses_a_non_unicode_v2_setting() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let server = Server::start(plain_document(), "application/ohttp-keys");
+    let (keys, relay) = (
+        format!("{}/keys", server.base),
+        format!("{}/relay", server.base),
+    );
+    for name in [
+        "OHTTP_E2E_PQ_FLOOR",
+        "OHTTP_E2E_ROLLBACK_STATE",
+        "OHTTP_E2E_ENVELOPE_V2_KEYS_MAINNET",
+        "OHTTP_E2E_ENVELOPE_V2_KEYS_TESTNET",
+    ] {
+        for source in [PLAIN, SIGNED] {
+            let output = output_of(
+                command(&keys, &relay)
+                    .env(source.0, source.1)
+                    .env(name, std::ffi::OsStr::from_bytes(b"not-shown\xff")),
+            );
+            assert!(!output.status.success());
+            let stderr = text(&output.stderr);
+            assert!(
+                stderr.contains(&format!("{name} is not valid Unicode")),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("not-shown"), "{stderr}");
+            assert!(server.requests().is_empty(), "{name}");
+        }
+    }
+}
+
+/// A guessed run whose config URL is a version 2 envelope URL names the version 2 source on
+/// standard error, and is otherwise the guessed run it was.
+#[test]
+fn a_guessed_v2_url_names_the_v2_source() {
+    let server = Server::start(plain_document(), "application/ohttp-keys");
+    let output = run(
+        &format!("{}/ohttp-configs/signed/v2", server.base),
+        &format!("{}/relay", server.base),
+        &[],
+    );
+    assert!(!output.status.success());
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("read with OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2"),
+        "{stderr}"
+    );
+    assert!(text(&output.stdout).contains("(signed|plain)"));
+    // Not for a version 1 URL.
+    let output = run(
+        &format!("{}/ohttp-configs/signed", server.base),
+        &format!("{}/relay", server.base),
+        &[],
+    );
+    assert!(!text(&output.stderr).contains("signed-v2"));
+}
+
+/// A periodic check's settings: `OHTTP_E2E_PQ_FLOOR=pq1` seals under the hybrid suite of an envelope
+/// whose own floor is none, and refuses an envelope without a hybrid configuration for the
+/// floor before the relay is posted to.
+#[test]
+fn the_pq1_floor_takes_the_hybrid_suite_or_refuses_the_envelope() {
+    let keys = v2_keys(1);
+    let floor = ("OHTTP_E2E_PQ_FLOOR", "pq1");
+    let hybrid = v2_document(true);
+    let server = V2 {
+        pq_floor: 0,
+        ..V2::of(&hybrid)
+    }
+    .serve();
+    let [source, keys_var] = v2_env(&keys);
+    let (stdout, _) = run_failing(&server, &[source, keys_var, floor]);
+    assert!(stdout.contains("floor=pq1"), "{stdout}");
+    assert!(key_selected(&stdout).contains("kem=0x0051"), "{stdout}");
+    assert_eq!(server.requests(), ["GET /keys", "POST /relay"]);
+
+    let classic_document = v2_document(false);
+    let classic = V2::of(&classic_document).serve();
+    let (stdout, stderr) = run_failing(&classic, &[source, keys_var, floor]);
+    assert!(
+        stderr.contains("no configuration at or above the post-quantum floor pq1"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("key selected"), "{stdout}");
+    assert_eq!(classic.requests(), ["GET /keys"]);
+}
+
+/// A floor refusal is decided by the anti-rollback state before it writes: the state file is
+/// left as it was (here: not created).
+#[cfg(unix)]
+#[test]
+fn a_floor_refusal_leaves_the_state_file_as_it_was() {
+    let dir = TempDir::new("v2-floor");
+    let state = dir.path().join("check.state");
+    let state = state.to_str().unwrap();
+    let keys = v2_keys(1);
+    let [source, keys_var] = v2_env(&keys);
+    let classic_document = v2_document(false);
+    let classic = V2::of(&classic_document).serve();
+    let (_, stderr) = run_failing(
+        &classic,
+        &[
+            source,
+            keys_var,
+            ("OHTTP_E2E_PQ_FLOOR", "pq1"),
+            ("OHTTP_E2E_ROLLBACK_STATE", state),
+        ],
+    );
+    assert!(
+        stderr.contains("no configuration at or above the post-quantum floor pq1"),
+        "{stderr}"
+    );
+    assert_eq!(classic.requests(), ["GET /keys"]);
+    assert!(!Path::new(state).exists(), "the state was not written");
+}
+
+/// The state keeps the floor an envelope signed: after an envelope of floor `pq1` was accepted, a
+/// later run on the same file refuses an envelope without a hybrid configuration even without
+/// `OHTTP_E2E_PQ_FLOOR`, and leaves the state as it was.
+#[cfg(unix)]
+#[test]
+fn the_state_keeps_a_signed_floor() {
+    let dir = TempDir::new("v2-signed-floor");
+    let state = dir.path().join("check.state");
+    let state = state.to_str().unwrap();
+    let keys = v2_keys(1);
+    let [source, keys_var] = v2_env(&keys);
+    let env = [source, keys_var, ("OHTTP_E2E_ROLLBACK_STATE", state)];
+    let hybrid = v2_document(true);
+    let signed_floor = V2::of(&hybrid).serve();
+    let (stdout, _) = run_failing(&signed_floor, &env);
+    assert!(stdout.contains("effective_floor=pq1"), "{stdout}");
+    let stored = std::fs::read(state).unwrap();
+
+    let classic_document = v2_document(false);
+    let classic = V2 {
+        keyset: 2,
+        ..V2::of(&classic_document)
+    }
+    .serve();
+    let (stdout, stderr) = run_failing(&classic, &env);
+    assert!(stderr.contains("post-quantum floor pq1"), "{stderr}");
+    assert!(!stdout.contains("key selected"), "{stdout}");
+    assert_eq!(classic.requests(), ["GET /keys"]);
+    assert_eq!(std::fs::read(state).unwrap(), stored);
+}
+
+/// A refusal by `OHTTP_E2E_PQ_FLOOR` on an existing state file leaves it as it was, and the floor
+/// of the variable is not kept: a later run without it takes the classic-only envelope.
+#[cfg(unix)]
+#[test]
+fn the_floor_variable_refuses_on_an_existing_state_and_is_not_kept() {
+    let dir = TempDir::new("v2-env-floor");
+    let state = dir.path().join("check.state");
+    let state = state.to_str().unwrap();
+    let keys = v2_keys(1);
+    let [source, keys_var] = v2_env(&keys);
+    let state_var = ("OHTTP_E2E_ROLLBACK_STATE", state);
+    let hybrid = v2_document(true);
+    let first = V2 {
+        pq_floor: 0,
+        ..V2::of(&hybrid)
+    }
+    .serve();
+    let (stdout, _) = run_failing(&first, &[source, keys_var, state_var]);
+    assert!(stdout.contains("effective_floor=none"), "{stdout}");
+    let stored = std::fs::read(state).unwrap();
+
+    // A later key set (the same one with other configurations would be an equivocation).
+    let classic_document = v2_document(false);
+    let classic = V2 {
+        keyset: 2,
+        ..V2::of(&classic_document)
+    }
+    .serve();
+    let (_, stderr) = run_failing(
+        &classic,
+        &[source, keys_var, state_var, ("OHTTP_E2E_PQ_FLOOR", "pq1")],
+    );
+    assert!(stderr.contains("post-quantum floor pq1"), "{stderr}");
+    assert_eq!(classic.requests(), ["GET /keys"]);
+    assert_eq!(std::fs::read(state).unwrap(), stored);
+    let (stdout, _) = run_failing(&classic, &[source, keys_var, state_var]);
+    assert!(key_selected(&stdout).contains("kem=0x0020"), "{stdout}");
+}
+
+/// Nor is it written on an accept: a run with `OHTTP_E2E_PQ_FLOOR=pq1` that takes a hybrid
+/// envelope of floor none leaves a state on which a later run without the variable takes a
+/// classic-only envelope.
+#[cfg(unix)]
+#[test]
+fn the_floor_variable_is_not_kept_after_an_accept() {
+    let dir = TempDir::new("v2-env-floor-accept");
+    let state = dir.path().join("check.state");
+    let state = state.to_str().unwrap();
+    let keys = v2_keys(1);
+    let [source, keys_var] = v2_env(&keys);
+    let state_var = ("OHTTP_E2E_ROLLBACK_STATE", state);
+    let hybrid = v2_document(true);
+    let first = V2 {
+        pq_floor: 0,
+        ..V2::of(&hybrid)
+    }
+    .serve();
+    let (stdout, _) = run_failing(
+        &first,
+        &[source, keys_var, state_var, ("OHTTP_E2E_PQ_FLOOR", "pq1")],
+    );
+    assert!(key_selected(&stdout).contains("kem=0x0051"), "{stdout}");
+    let classic_document = v2_document(false);
+    let classic = V2 {
+        keyset: 2,
+        ..V2::of(&classic_document)
+    }
+    .serve();
+    let (stdout, _) = run_failing(&classic, &[source, keys_var, state_var]);
+    assert!(key_selected(&stdout).contains("kem=0x0020"), "{stdout}");
+}
+
+/// A failure of the state file itself (a damaged state, a lock that cannot be taken, a path
+/// that names a directory) names the variable, never the path, and nothing is posted.
+#[cfg(unix)]
+#[test]
+fn a_state_file_failure_names_the_variable_not_the_path() {
+    let dir = TempDir::new("v2-state-fail-not-shown");
+    let keys = v2_keys(1);
+    let [source, keys_var] = v2_env(&keys);
+    let hybrid = v2_document(true);
+    let garbage = dir.path().join("garbage.state");
+    std::fs::write(&garbage, b"not a state").unwrap();
+    let locked = dir.path().join("locked.state");
+    std::fs::create_dir(dir.path().join("locked.state.lock")).unwrap();
+    let directory = dir.path().join("a-directory");
+    std::fs::create_dir(&directory).unwrap();
+    let trailing =
+        std::path::PathBuf::from(format!("{}/", dir.path().join("trailing.state").display()));
+    // A special file a read could block on or fail (a socket here; a FIFO alike).
+    let socket = dir.path().join("socket.state");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    // A last component `.` of a directory that does not exist; a path through a regular file.
+    let dot = std::path::PathBuf::from(format!("{}/.", dir.path().join("missing").display()));
+    let through_file = garbage.join("x.state");
+    for (path, error, sent) in [
+        (&garbage, "holds no readable state", 1),
+        (
+            &locked,
+            "OHTTP_E2E_ROLLBACK_STATE: anti-rollback: anti-rollback storage: lock file",
+            1,
+        ),
+        (&directory, "must name a regular file, not a directory", 0),
+        (&trailing, "must name a regular file, not a directory", 0),
+        (&socket, "must name a regular file, not a directory", 0),
+        (&dot, "must name a regular file, not a directory", 0),
+        (&through_file, "OHTTP_E2E_ROLLBACK_STATE: ", 0),
+    ] {
+        let server = V2::of(&hybrid).serve();
+        let path = path.to_str().unwrap();
+        let (_, stderr) = run_failing(
+            &server,
+            &[source, keys_var, ("OHTTP_E2E_ROLLBACK_STATE", path)],
+        );
+        assert!(stderr.contains("OHTTP_E2E_ROLLBACK_STATE: "), "{stderr}");
+        assert!(stderr.contains(error), "{error}: {stderr}");
+        assert!(!stderr.contains("not-shown"), "{stderr}");
+        assert_eq!(server.requests().len(), sent, "{error}");
+        assert!(!server.requests().contains(&"POST /relay".to_string()));
+    }
+    assert_eq!(std::fs::read(&garbage).unwrap(), b"not a state");
+}
+
+/// A state file in a directory that does not exist fails the run before anything is sent,
+/// naming the variable, never the path.
+#[test]
+fn a_state_file_without_its_directory_is_refused_before_anything_is_sent() {
+    let keys = v2_keys(1);
+    let [source, keys_var] = v2_env(&keys);
+    let hybrid = v2_document(true);
+    let server = V2::of(&hybrid).serve();
+    let (_, stderr) = run_failing(
+        &server,
+        &[
+            source,
+            keys_var,
+            (
+                "OHTTP_E2E_ROLLBACK_STATE",
+                "/nonexistent-not-shown/dir/check.state",
+            ),
+        ],
+    );
+    assert!(
+        stderr.contains("OHTTP_E2E_ROLLBACK_STATE: the directory of the state file does not exist"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("not-shown"), "{stderr}");
+    assert!(server.requests().is_empty());
+}
+
+/// Both signatures are required: a damaged configuration, a damaged Ed25519 signature alone, a
+/// damaged SLH-DSA signature alone, keys of another signing generation and an envelope of the
+/// other network are each refused before the relay is posted to, and leave the state file as
+/// it was.
+#[cfg(unix)]
+#[test]
+fn the_v2_source_refuses_any_bad_envelope_before_the_relay() {
+    let dir = TempDir::new("v2-refused");
+    let state = dir.path().join("mainnet.state");
+    let state = state.to_str().unwrap();
+    let keys = v2_keys(1);
+    let hybrid = v2_document(true);
+    let [source, keys_var] = v2_env(&keys);
+    let with_state = [source, keys_var, ("OHTTP_E2E_ROLLBACK_STATE", state)];
+    for (envelope, error) in [
+        (
+            V2 {
+                corrupt: Corrupt::Document,
+                ..V2::of(&hybrid)
+            },
+            "bad signature",
+        ),
+        (
+            V2 {
+                corrupt: Corrupt::Ed25519,
+                ..V2::of(&hybrid)
+            },
+            "bad signature",
+        ),
+        (
+            V2 {
+                corrupt: Corrupt::SlhDsa,
+                ..V2::of(&hybrid)
+            },
+            "bad signature",
+        ),
+        (
+            V2 {
+                generation: 2,
+                ..V2::of(&hybrid)
+            },
+            "signing generation",
+        ),
+        (
+            V2 {
+                network: "testnet",
+                ..V2::of(&hybrid)
+            },
+            "for another network",
+        ),
+        // Its validity ended an hour ago.
+        (
+            V2 {
+                started_ago: 7200,
+                ..V2::of(&hybrid)
+            },
+            "not valid now",
+        ),
+    ] {
+        let server = envelope.serve();
+        let (stdout, stderr) = run_failing(&server, &with_state);
+        assert!(stderr.contains(error), "{error}: {stderr}");
+        assert!(!stdout.contains("envelope-v2: OK"), "{stdout}");
+        assert_eq!(server.requests(), ["GET /keys"]);
+        assert!(
+            !Path::new(state).exists(),
+            "{error}: the state was not written"
+        );
+    }
+    // The control: the undamaged envelope is accepted and written to the state.
+    let server = V2::of(&hybrid).serve();
+    let (stdout, _) = run_failing(&server, &with_state);
+    assert!(stdout.contains("envelope-v2: OK"), "{stdout}");
+    assert!(Path::new(state).exists());
+    // A mainnet state is not taken for testnet, and is left as it was.
+    let before = std::fs::read(state).unwrap();
+    let testnet = V2 {
+        network: "testnet",
+        ..V2::of(&hybrid)
+    }
+    .serve();
+    let (_, stderr) = run_failing(
+        &testnet,
+        &[
+            source,
+            ("NETWORK", "testnet"),
+            ("OHTTP_E2E_ENVELOPE_V2_KEYS_TESTNET", keys.as_str()),
+            ("OHTTP_E2E_ROLLBACK_STATE", state),
+        ],
+    );
+    assert!(
+        stderr.contains(
+            "OHTTP_E2E_ROLLBACK_STATE: anti-rollback: the anti-rollback storage holds the state of another network"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(testnet.requests(), ["GET /keys"]);
+    assert_eq!(std::fs::read(state).unwrap(), before);
+}
+
+/// With the key pairs of two signing generations (current and successor), an envelope of
+/// either is taken.
+#[test]
+fn an_envelope_of_either_configured_generation_is_taken() {
+    let both = format!("{}\n{}", v2_keys(1), v2_keys(2));
+    let hybrid = v2_document(true);
+    for generation in [1, 2] {
+        let server = V2 {
+            generation,
+            ..V2::of(&hybrid)
+        }
+        .serve();
+        let (stdout, _) = run_failing(&server, &v2_env(&both));
+        assert!(stdout.contains("envelope-v2: OK"), "{generation}: {stdout}");
+        assert_eq!(server.requests(), ["GET /keys", "POST /relay"]);
+    }
+}
+
+/// An envelope of policy version 2 carries a relay weights object, which this tool does not
+/// read (it configures no relay weights key): the envelope and its configurations are taken.
+#[test]
+fn a_v2_envelope_with_a_relay_weights_object_is_taken() {
+    let keys = v2_keys(1);
+    let hybrid = v2_document(true);
+    let server = V2 {
+        weights: b"an object the tool does not read",
+        ..V2::of(&hybrid)
+    }
+    .serve();
+    let (stdout, _) = run_failing(&server, &v2_env(&keys));
+    assert!(stdout.contains("envelope-v2: OK"), "{stdout}");
+    assert!(key_selected(&stdout).contains("kem=0x0051"), "{stdout}");
+    assert_eq!(server.requests(), ["GET /keys", "POST /relay"]);
+}
+
+/// With `OHTTP_E2E_ROLLBACK_STATE` the anti-rollback state survives the run: after an envelope
+/// of key set 2 was accepted, one of key set 1 is refused before the relay is posted to, while
+/// a run without the file (a first use) accepts it.
+#[cfg(unix)]
+#[test]
+fn the_v2_state_file_refuses_an_older_key_set() {
+    let dir = TempDir::new("v2-state");
+    let state = dir.path().join("mainnet.state");
+    let state = state.to_str().unwrap();
+    let keys = v2_keys(1);
+    let [source, keys_var] = v2_env(&keys);
+    let env = [source, keys_var, ("OHTTP_E2E_ROLLBACK_STATE", state)];
+    let hybrid = v2_document(true);
+    let newer = V2 {
+        keyset: 2,
+        ..V2::of(&hybrid)
+    }
+    .serve();
+    let (stdout, _) = run_failing(&newer, &env);
+    assert!(stdout.contains("envelope-v2: OK"), "{stdout}");
+    assert_eq!(newer.requests(), ["GET /keys", "POST /relay"]);
+
+    // A periodic check: the same envelope again, then a later issuance of it (same signing
+    // generation and key set, a later validity), each accepted on the stored state.
+    let (stdout, _) = run_failing(&newer, &env);
+    assert!(stdout.contains("envelope-v2: OK"), "{stdout}");
+    let reissued = V2 {
+        keyset: 2,
+        started_ago: 30,
+        ..V2::of(&hybrid)
+    }
+    .serve();
+    let (stdout, _) = run_failing(&reissued, &env);
+    assert!(stdout.contains("envelope-v2: OK"), "{stdout}");
+    assert_eq!(reissued.requests(), ["GET /keys", "POST /relay"]);
+
+    let stored = std::fs::read(state).unwrap();
+    let older = V2::of(&hybrid).serve();
+    let (stdout, stderr) = run_failing(&older, &env);
+    assert!(!stdout.contains("envelope-v2: OK"), "{stdout}");
+    assert!(
+        stderr.contains("anti-rollback: an older key set than the one accepted"),
+        "{stderr}"
+    );
+    assert_eq!(older.requests(), ["GET /keys"]);
+    // The refusal changed nothing: the state is the same, and the newer envelope still goes.
+    assert_eq!(std::fs::read(state).unwrap(), stored);
+    let (stdout, _) = run_failing(&newer, &env);
+    assert!(stdout.contains("envelope-v2: OK"), "{stdout}");
+
+    // Without the file every run is a first use.
+    let (stdout, _) = run_failing(&older, &env[..2]);
+    assert!(stdout.contains("envelope-v2: OK"), "{stdout}");
+}
+
+/// The floor, the state file and the version 2 source are refused by the DNS and split modes,
+/// which never read the version 2 envelope: nothing is sent.
+#[test]
+fn the_v2_settings_are_refused_outside_an_exchange_run() {
+    for mode in [
+        vec!["--key-config-source", "dns", "mainnet"],
+        vec!["--split", "mainnet", "1", "lightwalletd.example", "/"],
+    ] {
+        for name in ["OHTTP_E2E_PQ_FLOOR", "OHTTP_E2E_ROLLBACK_STATE"] {
+            let output = output_of(tool().args(&mode).env(name, "pq1"));
+            assert!(!output.status.success());
+            let stderr = text(&output.stderr);
+            assert!(
+                stderr.contains(&format!(
+                    "{name} is read only with OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2"
+                )),
+                "{mode:?}: {stderr}"
+            );
+        }
+        // Values these modes do not refuse leave them as they were: they go on to their own
+        // check (no OHTTP configuration here) whatever the other sources' values are.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut unchanged: Vec<(&str, std::ffi::OsString)> = vec![
+            ("OHTTP_E2E_PQ_FLOOR", "".into()),
+            ("OHTTP_E2E_ROLLBACK_STATE", "".into()),
+            ("OHTTP_E2E_KEY_CONFIG_SOURCE", "signed".into()),
+            ("OHTTP_E2E_KEY_CONFIG_SOURCE", "plain".into()),
+            ("OHTTP_E2E_KEY_CONFIG_SOURCE", "garbage".into()),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            // Not Unicode: never read as a source here (a set floor or state file, Unicode or
+            // not, is refused above).
+            unchanged.push((
+                "OHTTP_E2E_KEY_CONFIG_SOURCE",
+                std::ffi::OsString::from_vec(b"x\xff".to_vec()),
+            ));
+        }
+        for (name, value) in unchanged {
+            let output = output_of(tool().args(&mode).env(name, &value));
+            assert!(!output.status.success());
+            let stderr = text(&output.stderr);
+            assert!(
+                stderr.contains("no OHTTP configuration for mainnet"),
+                "{mode:?} {name}={value:?}: {stderr}"
+            );
+            assert!(!stderr.contains("signed-v2"), "{stderr}");
+            assert!(!stderr.contains("not valid Unicode"), "{stderr}");
+        }
+        // A set floor or state file is refused whether or not it is Unicode.
+        #[cfg(unix)]
+        for name in ["OHTTP_E2E_PQ_FLOOR", "OHTTP_E2E_ROLLBACK_STATE"] {
+            use std::os::unix::ffi::OsStringExt as _;
+            let value = std::ffi::OsString::from_vec(b"x\xff".to_vec());
+            let output = output_of(tool().args(&mode).env(name, value));
+            assert!(!output.status.success());
+            let stderr = text(&output.stderr);
+            assert!(
+                stderr.contains(&format!("{name} is read only with")),
+                "{mode:?}: {stderr}"
+            );
+        }
+        let output = output_of(tool().args(&mode).env(SIGNED_V2.0, SIGNED_V2.1));
+        assert!(!output.status.success());
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr
+                .contains("OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2 is read only by an exchange run"),
+            "{mode:?}: {stderr}"
+        );
+    }
+}
+
 /// A refused setting fails the run before any request: not even the key configuration is
 /// fetched. The error names the setting, never the value.
 #[test]
@@ -462,7 +1497,38 @@ fn nothing_is_sent_when_a_setting_is_refused() {
         ),
         (
             vec![("OHTTP_E2E_KEY_CONFIG_SOURCE", "dns")],
-            "OHTTP_E2E_KEY_CONFIG_SOURCE must be signed or plain",
+            "OHTTP_E2E_KEY_CONFIG_SOURCE must be signed, signed-v2 or plain",
+        ),
+        // The version 2 settings: a floor or a state file without the version 2 source, a
+        // floor of no known name, and the version 2 source without its keys.
+        (
+            vec![PLAIN, ("OHTTP_E2E_PQ_FLOOR", "pq1")],
+            "OHTTP_E2E_PQ_FLOOR is read only with OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2",
+        ),
+        (
+            vec![SIGNED, ("OHTTP_E2E_ROLLBACK_STATE", "soon")],
+            "OHTTP_E2E_ROLLBACK_STATE is read only with OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2",
+        ),
+        // Refused as a setting of another source, whatever its value or path.
+        (
+            vec![PLAIN, ("OHTTP_E2E_PQ_FLOOR", "soon")],
+            "OHTTP_E2E_PQ_FLOOR is read only with OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2",
+        ),
+        (
+            vec![SIGNED, ("OHTTP_E2E_ROLLBACK_STATE", "/nonexistent-soon/x.state")],
+            "OHTTP_E2E_ROLLBACK_STATE is read only with OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2",
+        ),
+        (
+            vec![SIGNED_V2, ("OHTTP_E2E_PQ_FLOOR", "soon")],
+            "OHTTP_E2E_PQ_FLOOR must be none or pq1",
+        ),
+        (
+            vec![SIGNED_V2],
+            "OHTTP_E2E_ENVELOPE_V2_KEYS_MAINNET is needed with OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2",
+        ),
+        (
+            vec![SIGNED_V2, ("OHTTP_E2E_ENVELOPE_V2_KEYS_MAINNET", "ed25519:1:soon")],
+            "OHTTP_E2E_ENVELOPE_V2_KEYS_MAINNET: each signing generation needs both of its keys",
         ),
     ] {
         let (_, stderr) = run_failing(&server, &env);

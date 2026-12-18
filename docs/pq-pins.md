@@ -208,13 +208,14 @@ tests, and CI checks that no gateway build (normal, build or dev dependencies) i
 
 ## Crates of the version 2 envelope
 
-The crates of the version 2 envelope's SLH-DSA-SHA2-256s signature, in the gateway (which signs)
-and in the client builds with the feature `unstable-anti-rollback` (which verify); without the
-feature the client does not depend on them. `scripts/check-pq-pins.sh --envelope-v2` checks them
-in the lock files of those builds. SLH-DSA-SHA2-256s hashes with the `sha2` 0.11, `hmac` 0.13
-and `digest` 0.11 releases of the table above (SHA-256, SHA-512 and HMAC of FIPS 205 §11.2). Not
-listed: `zerocopy` (the byte views of the hash addresses), `pkcs8`, `const-oid`, `der`, `spki`
-(key encodings never used here).
+The crates of the version 2 envelope's SLH-DSA-SHA2-256s signature, in the gateway (which signs) and
+in the client builds with the feature `unstable-anti-rollback` (which verify: the fuzz targets and
+the e2e client; the e2e client's tests also sign their envelopes with `slh-dsa`, test-only and
+pinned by `=0.2.0` in its manifest, so outside `--signer`); without the feature the client does not
+depend on them. `scripts/check-pq-pins.sh --envelope-v2` checks them in the lock files of those
+builds. SLH-DSA-SHA2-256s hashes with the `sha2` 0.11, `hmac` 0.13 and `digest` 0.11 releases of the
+table above (SHA-256, SHA-512 and HMAC of FIPS 205 §11.2). Not listed: `zerocopy` (the byte views of
+the hash addresses), `pkcs8`, `const-oid`, `der`, `spki` (key encodings never used here).
 
 | Crate | Version | Checksum | What it computes |
 |---|---|---|---|

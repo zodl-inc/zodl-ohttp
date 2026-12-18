@@ -18,14 +18,18 @@
 // checks: key config -> BHTTP -> HPKE encapsulation -> relay -> decapsulate, printing every step. The encapsulation is `zodl-ohttp-client`'s; the outer
 // request is sent here, so the relay hardening knobs below can alter it.
 use anyhow::{bail, Result};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use zodl_ohttp_client::{
     canonical_relay_url, decode_bhttp_response, doh_query_url, encapsulate_chunked_request,
-    encode_request, envelope_from_doh_json, open_signed_config, relay_status_answered,
-    relay_status_fails_over, signed_config_url, verify_signed_config, ConfigError, DecodeOptions,
-    KeyConfig, Network, OhttpConfig, OhttpConfigParams, OhttpNetworks, OuterHeaders, RelaySelector,
-    RelayWeightsStatus, Request, SignedConfigPolicy, SignedConfigUrlRule, VerifyingKey,
-    CONTENT_TYPE_CHUNKED_RES, DOH_RESOLVERS,
+    encapsulate_chunked_request_for, encode_request, encode_request_for_suite,
+    envelope_from_doh_json, open_signed_config, relay_status_answered, relay_status_fails_over,
+    rollback_blob_version, signed_config_url, verify_signed_config, AntiRollback, CasOutcome,
+    CompiledFloors, ConfigError, DecodeOptions, EnvelopeV2Keys, EnvelopeV2Verifier, KeyConfig,
+    Network, OhttpConfig, OhttpConfigParams, OhttpNetworks, OuterHeaders, PqFloor, RelaySelector,
+    RelayWeightsStatus, Request, RollbackError, RollbackStorage, SignedConfigPolicy,
+    SignedConfigUrlRule, StorageError, SuiteKeyConfig, VerifyingKey, CONTENT_TYPE_CHUNKED_RES,
+    DOH_RESOLVERS,
 };
 
 /// The optional relay weights key of a network: `OHTTP_E2E_RELAY_WEIGHTS_PUBKEY_<NET>`.
@@ -95,6 +99,171 @@ fn networks_from(
     )?)
 }
 
+/// The public keys of a network's version 2 envelope: `OHTTP_E2E_ENVELOPE_V2_KEYS_<NET>`.
+const V2_KEYS_VAR: &str = "OHTTP_E2E_ENVELOPE_V2_KEYS";
+
+/// The name of the version 2 envelope keys variable of `network`.
+fn v2_keys_var(network: Network) -> String {
+    format!("{V2_KEYS_VAR}_{}", network.as_str().to_ascii_uppercase())
+}
+
+/// The key pairs of a version 2 envelope from `value`, the variable `name`: the entries
+/// `ed25519:<generation>:<hex>` and `slh-dsa-sha2-256s:<generation>:<hex>`, separated by
+/// blanks, commas or new lines (the form the gateway's public key list uses), both keys of each
+/// signing generation: one generation (the current pair) or two (current and successor),
+/// checked as [`EnvelopeV2Keys::new`] checks them. Errors name the variable and the rule, never
+/// a value.
+fn envelope_v2_keys(name: &str, value: &str) -> Result<EnvelopeV2Keys> {
+    // (generation, ed25519 entry, slh-dsa entry), in the order the generations first appear.
+    let mut pairs: Vec<(u64, Option<&str>, Option<&str>)> = Vec::new();
+    for entry in value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|e| !e.is_empty())
+    {
+        let mut parts = entry.splitn(3, ':');
+        let (Some(alg), Some(generation), Some(_)) = (parts.next(), parts.next(), parts.next())
+        else {
+            bail!("{name}: each entry must be <algorithm>:<generation>:<hex key>");
+        };
+        // Grouped by the generation's value: the form of each entry (decimal digits, no
+        // leading zero) is checked by `EnvelopeV2Keys::new` below.
+        let Some(generation) = generation
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| generation.parse::<u64>().ok())
+            .flatten()
+        else {
+            bail!("{name}: each entry must carry a decimal signing generation");
+        };
+        let at = match pairs.iter().position(|(g, _, _)| *g == generation) {
+            Some(at) => at,
+            None => {
+                pairs.push((generation, None, None));
+                pairs.len() - 1
+            }
+        };
+        let slot = match alg {
+            "ed25519" => &mut pairs[at].1,
+            "slh-dsa-sha2-256s" => &mut pairs[at].2,
+            _ => {
+                bail!("{name}: an entry names an algorithm other than ed25519 or slh-dsa-sha2-256s")
+            }
+        };
+        if slot.replace(entry).is_some() {
+            bail!("{name}: a signing generation lists the key of one algorithm twice");
+        }
+    }
+    let mut both = Vec::with_capacity(pairs.len());
+    for (_, ed25519, slh_dsa) in pairs {
+        let (Some(ed25519), Some(slh_dsa)) = (ed25519, slh_dsa) else {
+            bail!("{name}: each signing generation needs both of its keys (ed25519 and slh-dsa-sha2-256s)");
+        };
+        both.push((ed25519, slh_dsa));
+    }
+    EnvelopeV2Keys::new(&both).map_err(|e| anyhow::anyhow!("{name}: {e}"))
+}
+
+/// The post-quantum floor of a run, from the setting `OHTTP_E2E_PQ_FLOOR`: none when unset, else
+/// `none` or `pq1`; any other value is an error naming the variable, never the value.
+fn pq_floor_setting(value: Option<&str>) -> Result<PqFloor> {
+    match value {
+        None => Ok(PqFloor::None),
+        Some(name) => PqFloor::from_name(name)
+            .ok_or_else(|| anyhow::anyhow!("OHTTP_E2E_PQ_FLOOR must be none or pq1")),
+    }
+}
+
+/// The anti-rollback state of a run without `OHTTP_E2E_ROLLBACK_STATE`: in memory, so every
+/// such run starts as a first use (it accepts any envelope its keys verify, at its floor).
+#[derive(Default)]
+struct MemoryState(Mutex<Option<Vec<u8>>>);
+
+impl MemoryState {
+    fn version(&self) -> u64 {
+        let stored = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        stored.as_deref().map_or(0, rollback_blob_version)
+    }
+}
+
+impl RollbackStorage for MemoryState {
+    fn load(&self) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(self.0.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    fn compare_and_swap(
+        &self,
+        expected_version: u64,
+        blob: &[u8],
+    ) -> Result<CasOutcome, StorageError> {
+        let mut stored = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if stored.as_deref().map_or(0, rollback_blob_version) != expected_version {
+            return Ok(CasOutcome::Conflict);
+        }
+        *stored = Some(blob.to_vec());
+        Ok(CasOutcome::Written)
+    }
+
+    fn confirm(&self, expected_version: u64) -> Result<CasOutcome, StorageError> {
+        Ok(if self.version() == expected_version {
+            CasOutcome::Written
+        } else {
+            CasOutcome::Conflict
+        })
+    }
+}
+
+/// The configuration to seal to out of the version 2 envelope `body` of `network`, verified
+/// with `keys` and accepted by the anti-rollback state (the file `state`, or a fresh one in
+/// memory) at `now`; with it the envelope's `not_after` and the effective floor of the run (the
+/// higher of `floor` and the one the state holds after the envelope, its signed floor included):
+/// the configuration is the strongest suite the envelope offers at that floor. An envelope below
+/// `floor` is refused by the state before anything is written to it. A failure of the state
+/// file itself names `OHTTP_E2E_ROLLBACK_STATE` (never the path).
+fn open_envelope_v2(
+    body: &[u8],
+    network: Network,
+    keys: EnvelopeV2Keys,
+    floor: PqFloor,
+    state: Option<&str>,
+    now: u64,
+) -> Result<(SuiteKeyConfig, u64, PqFloor)> {
+    let storage: Box<dyn RollbackStorage> = match state {
+        Some(path) => Box::new(zodl_ohttp_client::FileRollbackStorage::new(path)),
+        None => Box::<MemoryState>::default(),
+    };
+    let rollback = AntiRollback::new(network, CompiledFloors::new(floor, 0), storage);
+    let verifier = EnvelopeV2Verifier::new(network, keys, Arc::new(rollback))?;
+    let accepted = verifier.accept(body, now).map_err(|e| match e {
+        zodl_ohttp_client::Error::Rollback(
+            RollbackError::Storage(_)
+            | RollbackError::UnreadableState
+            | RollbackError::Contended
+            | RollbackError::OtherNetwork,
+        ) if state.is_some() => anyhow::anyhow!("OHTTP_E2E_ROLLBACK_STATE: {e}"),
+        e => e.into(),
+    })?;
+    let effective = floor.max(accepted.floor());
+    let config = SuiteKeyConfig::select(accepted.configs(), effective)?;
+    Ok((config, accepted.not_after(), effective))
+}
+
+/// The `key selected` line of the version 1 sources, which only ever give the classic suite:
+/// unchanged since before the version 2 source.
+const CLASSIC_KEY_SELECTED: &str = "    key selected: kem=0x0020 kdf=0x0001 aead=0x0001";
+
+/// The `key selected` line of the version 2 source, which names the suite a run seals under: its
+/// ids and name, never the key id (which would tell which of the gateway's keys the run used).
+fn key_selected_line(config: &SuiteKeyConfig) -> String {
+    let suite = config.suite();
+    format!(
+        "    key selected: kem=0x{:04x} kdf=0x{:04x} aead=0x{:04x} suite={}",
+        suite.kem_id(),
+        suite.kdf_id(),
+        suite.aead_id(),
+        suite.name()
+    )
+}
+
 /// The names of the eight per-network variables (`OHTTP_E2E_*_<NET>`).
 fn config_var_names() -> Vec<String> {
     [Network::Mainnet, Network::Testnet]
@@ -111,6 +280,10 @@ fn config_var_names() -> Vec<String> {
 /// matters only to a run that uses it ([`networks_from`]).
 fn config_vars_are_unicode(var: impl Fn(&str) -> Result<String, std::env::VarError>) -> Result<()> {
     for name in config_var_names() {
+        setting(&name, var(&name))?;
+    }
+    for network in [Network::Mainnet, Network::Testnet] {
+        let name = v2_keys_var(network);
         setting(&name, var(&name))?;
     }
     Ok(())
@@ -218,18 +391,23 @@ enum KeySource {
     Signed,
     /// The unsigned `application/ohttp-keys` document, trusted as served.
     Plain,
+    /// The version 2 envelope (`/ohttp-configs/signed/v2`, binary, signed with Ed25519 and
+    /// SLH-DSA-SHA2-256s), verified against `OHTTP_E2E_ENVELOPE_V2_KEYS_<NET>` and the
+    /// anti-rollback state; the only source that offers the hybrid suite.
+    SignedV2,
 }
 
-/// The key-configuration source: the setting `OHTTP_E2E_KEY_CONFIG_SOURCE` (`signed` or
-/// `plain`) when it is set; otherwise, for compatibility with older invocations, the guess this
-/// tool used to make: signed when the config URL contains `/signed`. The flag `guessed` is true
-/// for the guess ([`verified_as_signed`] then looks at the answer too). The guess is
-/// deprecated ([`GUESS_DEPRECATED`]): a later version will require the setting.
+/// The key-configuration source: the setting `OHTTP_E2E_KEY_CONFIG_SOURCE` (`signed`, `signed-v2`
+/// or `plain`) when it is set; otherwise, for compatibility with older invocations, the guess this
+/// tool used to make: signed when the config URL contains `/signed`. The flag `guessed` is true for
+/// the guess ([`verified_as_signed`] then looks at the answer too). The guess is deprecated
+/// ([`GUESS_DEPRECATED`]): a later version will require the setting.
 fn key_source(explicit: Option<&str>, config_url: &str) -> Result<(KeySource, bool)> {
     match explicit {
         Some("signed") => Ok((KeySource::Signed, false)),
         Some("plain") => Ok((KeySource::Plain, false)),
-        Some(_) => bail!("OHTTP_E2E_KEY_CONFIG_SOURCE must be signed or plain"),
+        Some("signed-v2") => Ok((KeySource::SignedV2, false)),
+        Some(_) => bail!("OHTTP_E2E_KEY_CONFIG_SOURCE must be signed, signed-v2 or plain"),
         None if config_url.contains("/signed") => Ok((KeySource::Signed, true)),
         None => Ok((KeySource::Plain, true)),
     }
@@ -332,23 +510,39 @@ fn usage() -> ! {
     );
     eprintln!("  env: OHTTP_E2E_PLAIN_HTTP_RELAY=1: accept http:// relay and replay URLs too");
     eprintln!(
-        "  env: OHTTP_E2E_KEY_CONFIG_SOURCE=signed|plain: the key configuration at <config_url>;"
+        "  env: OHTTP_E2E_KEY_CONFIG_SOURCE=signed|signed-v2|plain: the key configuration at <config_url>;"
     );
+    eprintln!("       signed-v2: the version 2 envelope (OHTTP_E2E_ENVELOPE_V2_KEYS_<NET>), the hybrid suite");
     eprintln!(
         "       unset: signed if <config_url> contains /signed or the answer is application/json"
     );
     eprintln!("       (deprecated: the guess will be removed; set the variable)");
+    eprintln!(
+        "  env: OHTTP_E2E_PQ_FLOOR=none|pq1, OHTTP_E2E_ROLLBACK_STATE=<file>: signed-v2 only"
+    );
     eprintln!("  env: NETWORK=mainnet|testnet (for signed config verification, default mainnet)");
     eprintln!("  env: OHTTP_E2E_DUMP_HEADERS=1: print the number of outer response headers");
     eprintln!("  env: OHTTP_E2E_REPLAY=1, OHTTP_E2E_EXPECT_OK=1: 1 or unset/empty only");
     eprintln!("  env: OHTTP_E2E_REPLAY_GAP_MS=<digits>: pause between OHTTP_E2E_REPLAY_URLS sends");
-    eprintln!("  an exchange run reads these before anything is sent (the DNS mode reads only");
-    eprintln!("  OHTTP_E2E_*_<NET>). Empty counts as unset for OHTTP_E2E_KEY_CONFIG_SOURCE,");
-    eprintln!("  NETWORK, OHTTP_E2E_PLAIN_HTTP_RELAY, OHTTP_E2E_DUMP_HEADERS, OHTTP_E2E_REPLAY,");
-    eprintln!("  OHTTP_E2E_EXPECT_OK, OHTTP_E2E_REPLAY_GAP_MS, OHTTP_E2E_REPLAY_URLS,");
-    eprintln!("  OHTTP_E2E_EXTRA_HEADERS and OHTTP_E2E_*_<NET>; a refused value of the first");
-    eprintln!("  eight, or a non-Unicode value of any of them or of OHTTP_E2E_REQUEST_ID (sent,");
-    eprintln!("  even when empty, only without the replay settings), fails the run.");
+    eprintln!("  an exchange run reads these before anything is sent. The DNS and split modes");
+    eprintln!("  read the four network variables below and OHTTP_E2E_RELAY_WEIGHTS_PUBKEY_<NET>");
+    eprintln!("  (split also OHTTP_E2E_SPLIT_KEYS); of the others they only look, as raw values,");
+    eprintln!("  at OHTTP_E2E_PQ_FLOOR and OHTTP_E2E_ROLLBACK_STATE (refused when set) and");
+    eprintln!("  OHTTP_E2E_KEY_CONFIG_SOURCE (refused when signed-v2).");
+    eprintln!("  Empty counts as unset for");
+    eprintln!("  OHTTP_E2E_KEY_CONFIG_SOURCE, NETWORK, OHTTP_E2E_PLAIN_HTTP_RELAY,");
+    eprintln!("  OHTTP_E2E_DUMP_HEADERS, OHTTP_E2E_REPLAY, OHTTP_E2E_EXPECT_OK,");
+    eprintln!("  OHTTP_E2E_REPLAY_GAP_MS, OHTTP_E2E_REPLAY_URLS, OHTTP_E2E_PQ_FLOOR,");
+    eprintln!(
+        "  OHTTP_E2E_ROLLBACK_STATE, OHTTP_E2E_EXTRA_HEADERS and OHTTP_E2E_*_<NET>. A refused"
+    );
+    eprintln!("  value of the first ten fails the run (OHTTP_E2E_PQ_FLOOR or");
+    eprintln!("  OHTTP_E2E_ROLLBACK_STATE set without signed-v2 included, and with signed-v2 a");
+    eprintln!(
+        "  missing or invalid OHTTP_E2E_ENVELOPE_V2_KEYS_<NET>), as does a non-Unicode value"
+    );
+    eprintln!("  of any of them or of OHTTP_E2E_REQUEST_ID (sent, even when empty, only without");
+    eprintln!("  the replay settings).");
     eprintln!("  OHTTP_E2E_EXTRA_HEADERS, OHTTP_E2E_REQUEST_ID and OHTTP_E2E_*_<NET> (unless");
     eprintln!("  used) are checked for Unicode only: an extra header entry without ':' is");
     eprintln!("  ignored, a header HTTP refuses fails at the send");
@@ -368,6 +562,29 @@ fn usage() -> ! {
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
 
+    // The version 2 settings belong to an exchange run with the version 2 source: the DNS and
+    // split modes seal (or verify) only under version 1, so a floor set for them is refused
+    // rather than silently not kept.
+    // Read as raw values: these modes never read the variables otherwise, so a value that is
+    // not Unicode does not fail them now either; only a set (non-empty) floor or state file and
+    // the exact value `signed-v2` are refused.
+    if (a.len() == 4 && a[1] == "--key-config-source" && a[2] == "dns")
+        || (a.len() == 6 && a[1] == "--split")
+    {
+        for name in ["OHTTP_E2E_PQ_FLOOR", "OHTTP_E2E_ROLLBACK_STATE"] {
+            if std::env::var_os(name).is_some_and(|value| !value.is_empty()) {
+                bail!("{name} is read only with OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2");
+            }
+        }
+        if std::env::var_os("OHTTP_E2E_KEY_CONFIG_SOURCE").as_deref()
+            == Some(std::ffi::OsStr::new("signed-v2"))
+        {
+            bail!(
+                "OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2 is read only by an exchange run, not by \
+                 --key-config-source dns or --split"
+            );
+        }
+    }
     // DNS key config test mode
     if a.len() == 4 && a[1] == "--key-config-source" && a[2] == "dns" {
         return dns_key_config_test(&a[3]);
@@ -382,7 +599,8 @@ fn main() -> Result<()> {
     let (config_url, relay_arg, authority, method, path) = (&a[1], &a[2], &a[3], &a[4], &a[5]);
     // The settings below are read before anything is sent, each checked as its reader says
     // (an empty variable is unset, a refused or non-Unicode value fails the run). This is the
-    // exchange run only: the DNS mode reads none of them but the per-network variables.
+    // exchange run only: the DNS and split modes read none of them but the per-network
+    // variables, and refuse the version 2 settings (above).
     // The opt-in to http:// relay and replay URLs.
     let plain_http = plain_http_setting(env_setting("OHTTP_E2E_PLAIN_HTTP_RELAY")?.as_deref())?;
     // Posted to as a wallet would: the relay URL in its canonical form (`OhttpConfig::relay_url`).
@@ -407,6 +625,61 @@ fn main() -> Result<()> {
         env_setting("OHTTP_E2E_EXPECT_OK")?.as_deref(),
     )?;
     let replay_gap = replay_gap_setting(env_setting("OHTTP_E2E_REPLAY_GAP_MS")?.as_deref())?;
+    // The version 2 envelope's settings: its keys, the floor and the anti-rollback state file.
+    // Only a run with the version 2 source reads them; set for another run, they are an error
+    // rather than silently ignored (a floor the run could not keep).
+    let pq_floor_value = env_setting("OHTTP_E2E_PQ_FLOOR")?;
+    // Parsed only for the version 2 source; any value set for another source is refused below
+    // as a setting that source does not read.
+    let pq_floor = if source == KeySource::SignedV2 {
+        pq_floor_setting(pq_floor_value.as_deref())?
+    } else {
+        PqFloor::None
+    };
+    let rollback_state = env_setting("OHTTP_E2E_ROLLBACK_STATE")?;
+    let v2_keys = if source == KeySource::SignedV2 {
+        // The state file's directory must exist (the file is created on the first write): checked
+        // here, before anything is sent, rather than after the key configuration was fetched.
+        if let Some(path) = &rollback_state {
+            let dir = match std::path::Path::new(path).parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => std::path::Path::new("."),
+            };
+            if !dir.is_dir() {
+                bail!("OHTTP_E2E_ROLLBACK_STATE: the directory of the state file does not exist");
+            }
+            // A file: no trailing separator, and, when it exists, a regular file (never a
+            // directory, a FIFO or a device, which a read would block on or fail).
+            // A last component `.` names a directory too (and `Path::parent` would skip it).
+            let names_dir =
+                path.ends_with(std::path::is_separator) || path == "." || path.ends_with("/.");
+            let path = std::path::Path::new(path);
+            // Only a file that does not exist yet is fine besides a regular file: any other
+            // failure to look at it (a component that is a file, no permission) is refused here.
+            let not_a_file = match std::fs::metadata(path) {
+                Ok(meta) => !meta.is_file(),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            };
+            if names_dir || path.file_name().is_none() || not_a_file {
+                bail!("OHTTP_E2E_ROLLBACK_STATE: must name a regular file, not a directory");
+            }
+        }
+        let name = v2_keys_var(network);
+        match env_setting(&name)? {
+            Some(value) => Some(envelope_v2_keys(&name, &value)?),
+            None => bail!("{name} is needed with OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2"),
+        }
+    } else {
+        if pq_floor_value.is_some() {
+            bail!("OHTTP_E2E_PQ_FLOOR is read only with OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2");
+        }
+        if rollback_state.is_some() {
+            bail!(
+                "OHTTP_E2E_ROLLBACK_STATE is read only with OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2"
+            );
+        }
+        None
+    };
     // These two are checked for Unicode only. An extra-headers entry without a `:` is ignored;
     // a name or value HTTP does not allow is refused when a request carrying it is built, not
     // here: for the extra headers that is the key-configuration request, before anything is
@@ -424,6 +697,15 @@ fn main() -> Result<()> {
     // one of them does not warn about the guess.
     if guessed {
         eprintln!("{GUESS_DEPRECATED}");
+        // The version 2 envelope is never guessed: point at its source (standard error only;
+        // the guessed run is otherwise as before).
+        if url::Url::parse(config_url)
+            .is_ok_and(|url| url.path().trim_end_matches('/').ends_with("/signed/v2"))
+        {
+            eprintln!(
+                "note: the version 2 envelope is read with OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2"
+            );
+        }
         println!(
             "    key configuration source guessed: OHTTP_E2E_KEY_CONFIG_SOURCE is not set \
              (signed|plain)"
@@ -447,7 +729,8 @@ fn main() -> Result<()> {
 
     let http = http_client(60)?;
 
-    // 1. key config (application/ohttp-keys, length-prefixed OR signed JSON)
+    // 1. key config (application/ohttp-keys, length-prefixed OR signed JSON OR the binary
+    // version 2 envelope)
     let t = Instant::now();
     // OHTTP_E2E_EXTRA_HEADERS go on this GET too: an origin checked directly (no relay in front)
     // with RELAY_SECRET_ON_KEY_CONFIG=require wants X-Relay-Secret on the key configuration.
@@ -455,6 +738,7 @@ fn main() -> Result<()> {
     let fetch_headers = match source {
         KeySource::Signed => headers.key_fetch_signed(None),
         KeySource::Plain => headers.key_fetch_plain(None),
+        KeySource::SignedV2 => headers.key_fetch_envelope_v2(None),
     };
     for (k, v) in fetch_headers {
         kb = kb.header(k, v)
@@ -471,7 +755,36 @@ fn main() -> Result<()> {
         .to_string();
     let kc_raw = net(resp.bytes())?;
 
-    let kc = if verified_as_signed(source, guessed, &content_type) {
+    let config: SuiteKeyConfig = if source == KeySource::SignedV2 {
+        let Some(keys) = v2_keys else {
+            bail!("the version 2 source has no keys");
+        };
+        println!(
+            "[1] v2 envelope {} bytes in {:?} (network={})",
+            kc_raw.len(),
+            t.elapsed(),
+            network.as_str()
+        );
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let (config, not_after, floor) = open_envelope_v2(
+            &kc_raw,
+            network,
+            keys,
+            pq_floor,
+            rollback_state.as_deref(),
+            now,
+        )?;
+        println!(
+            "envelope-v2: OK not_after={not_after} effective_floor={} state={}",
+            floor.as_str(),
+            if rollback_state.is_some() {
+                "file"
+            } else {
+                "memory"
+            }
+        );
+        config
+    } else if verified_as_signed(source, guessed, &content_type) {
         println!(
             "[1] signed config {} bytes in {:?} (network={})",
             kc_raw.len(),
@@ -482,14 +795,18 @@ fn main() -> Result<()> {
         let signer = signer(&networks()?, network)?;
         let keys = open_signed_config(&kc_raw, network.as_str(), &signer, now)?;
         println!("signed-configs: OK not_after={}", keys.not_after);
-        keys.document
+        KeyConfig::select(&keys.document)?.into()
     } else {
         println!("[1] key config {} bytes in {:?}", kc_raw.len(), t.elapsed());
-        kc_raw.to_vec()
+        KeyConfig::select(&kc_raw)?.into()
     };
-    let config = KeyConfig::select(&kc)?;
-    // The suite only: the key id would tell which of the gateway's keys this run used.
-    println!("    key selected: kem=0x0020 kdf=0x0001 aead=0x0001");
+    // The suite only: the key id would tell which of the gateway's keys this run used. The
+    // version 1 sources only ever give the classic suite and keep their line as it was.
+    if source == KeySource::SignedV2 {
+        println!("{}", key_selected_line(&config));
+    } else {
+        println!("{CLASSIC_KEY_SELECTED}");
+    }
 
     // 2. BHTTP known-length request
     let mut request = Request::new(method.as_str(), authority.as_str(), path.as_str());
@@ -503,10 +820,23 @@ fn main() -> Result<()> {
             request = request.header("content-type", "application/json");
         }
     }
-    let plain = encode_request(&request.body(body.clone()))?;
+    let request = request.body(body.clone());
 
-    // 3. HPKE seal as a chunked request (draft-ietf-ohai-chunked-ohttp-08 §6.1)
-    let (req, opener) = encapsulate_chunked_request(&config, &plain)?;
+    // 3. HPKE seal as a chunked request (draft-ietf-ohai-chunked-ohttp-08 §6.1). The classic
+    // suite as before; the hybrid one padded for its suite, as a wallet seals it, so that the
+    // sealed request is as long as a classic one of the same size class.
+    let (plain, (req, opener)) = match &config {
+        SuiteKeyConfig::X25519(classic) => {
+            let plain = encode_request(&request)?;
+            let sealed = encapsulate_chunked_request(classic, &plain)?;
+            (plain, sealed)
+        }
+        other => {
+            let plain = encode_request_for_suite(&request, other.suite())?;
+            let sealed = encapsulate_chunked_request_for(other, &plain)?;
+            (plain, sealed)
+        }
+    };
     println!(
         "[2] inner request ({} B bhttp, {} B body) -> {} B ohttp-chunked-req",
         plain.len(),
@@ -1111,12 +1441,137 @@ mod tests {
             key_source(None, plain_url).unwrap(),
             (KeySource::Plain, true)
         );
-        for invalid in ["Signed", "dns", " signed"] {
+        assert_eq!(
+            key_source(Some("signed-v2"), plain_url).unwrap(),
+            (KeySource::SignedV2, false)
+        );
+        // Never guessed: a version 2 URL without the setting is read as version 1.
+        assert_eq!(
+            key_source(None, "https://keys.example/ohttp-configs/signed/v2").unwrap(),
+            (KeySource::Signed, true)
+        );
+        for invalid in ["Signed", "dns", " signed", "v2", "signed_v2"] {
             let error = key_source(Some(invalid), signed_url)
                 .unwrap_err()
                 .to_string();
-            assert_eq!(error, "OHTTP_E2E_KEY_CONFIG_SOURCE must be signed or plain");
+            assert_eq!(
+                error,
+                "OHTTP_E2E_KEY_CONFIG_SOURCE must be signed, signed-v2 or plain"
+            );
         }
+    }
+
+    /// An Ed25519 public key and an SLH-DSA-SHA2-256s one of signing generation `g`, as the
+    /// variable lists them: the Ed25519 key of the seed `[g; 32]`, and 64 bytes (an SLH-DSA
+    /// public key is any 64 bytes).
+    fn v2_entries(g: u8) -> [String; 2] {
+        let ed = ed25519_dalek::SigningKey::from_bytes(&[g; 32])
+            .verifying_key()
+            .to_bytes();
+        [
+            format!("ed25519:{g}:{}", hex::encode(ed)),
+            format!("slh-dsa-sha2-256s:{g}:{}", hex::encode([g; 64])),
+        ]
+    }
+
+    #[test]
+    fn the_v2_keys_are_pairs_of_one_generation_and_errors_name_no_value() {
+        let name = "OHTTP_E2E_ENVELOPE_V2_KEYS_TESTNET";
+        let [ed1, slh1] = v2_entries(1);
+        let [ed2, slh2] = v2_entries(2);
+        // One pair or two, in any order and with any of the separators.
+        for value in [
+            format!("{ed1}\n{slh1}\n"),
+            format!("{slh1}, {ed1}"),
+            format!("{ed1} {slh1}\n{slh2},{ed2}"),
+        ] {
+            let keys = envelope_v2_keys(name, &value).unwrap();
+            assert!(!format!("{keys:?}").contains(&slh1[20..]));
+        }
+        for (value, rule) in [
+            (
+                ed1.clone(),
+                "each signing generation needs both of its keys",
+            ),
+            (
+                format!("{ed1} {slh2}"),
+                "each signing generation needs both of its keys",
+            ),
+            (
+                format!("{ed1} {ed1} {slh1}"),
+                "lists the key of one algorithm twice",
+            ),
+            (
+                format!(
+                    "{ed1} {}",
+                    slh1.replacen("slh-dsa-sha2-256s", "ml-dsa-87", 1)
+                ),
+                "an algorithm other than ed25519 or slh-dsa-sha2-256s",
+            ),
+            (
+                format!("{ed1} slh-dsa-sha2-256s"),
+                "each entry must be <algorithm>:<generation>:<hex key>",
+            ),
+            (String::new(), "must be one key pair, or two"),
+            // Grouped by value: `01` is generation 1 (and then refused for its form).
+            (
+                format!("{ed1} {}", slh1.replacen(":1:", ":01:", 1)),
+                "must carry a decimal signing generation",
+            ),
+            (
+                format!("{} {slh1}", ed1.replacen(":1:", ":x:", 1)),
+                "each entry must carry a decimal signing generation",
+            ),
+            (
+                format!(
+                    "{ed1} {slh1} {ed2} {slh2} {} {}",
+                    v2_entries(3)[0],
+                    v2_entries(3)[1]
+                ),
+                "must be one key pair, or two",
+            ),
+        ] {
+            let error = format!("{:#}", envelope_v2_keys(name, &value).unwrap_err());
+            assert!(error.starts_with(&format!("{name}: ")), "{error}");
+            assert!(error.contains(rule), "{value}: {error}");
+            assert!(!error.contains(&ed1[12..]), "{error}");
+            assert!(!error.contains(&slh1[22..]), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_pq_floor_is_none_or_pq1() {
+        assert_eq!(pq_floor_setting(None).unwrap(), PqFloor::None);
+        assert_eq!(pq_floor_setting(Some("none")).unwrap(), PqFloor::None);
+        assert_eq!(pq_floor_setting(Some("pq1")).unwrap(), PqFloor::Pq1);
+        for invalid in ["PQ1", "pq2", "1", " pq1"] {
+            let error = pq_floor_setting(Some(invalid)).unwrap_err().to_string();
+            assert_eq!(error, "OHTTP_E2E_PQ_FLOOR must be none or pq1");
+        }
+    }
+
+    /// The version 2 source's line names the suite's ids and name, never the key id; the
+    /// version 1 sources keep the line this tool always printed.
+    #[test]
+    fn the_key_selected_line_names_the_suite_only() {
+        assert_eq!(
+            CLASSIC_KEY_SELECTED,
+            "    key selected: kem=0x0020 kdf=0x0001 aead=0x0001"
+        );
+        let mut document = vec![0u8, 41, 4];
+        document.extend_from_slice(&0x0020u16.to_be_bytes());
+        let mut public_key = [0u8; 32];
+        public_key[0] = 9;
+        document.extend_from_slice(&public_key);
+        document.extend_from_slice(&4u16.to_be_bytes());
+        document.extend_from_slice(&[0, 1, 0, 1]);
+        let config: SuiteKeyConfig = KeyConfig::select(&document).unwrap().into();
+        let line = key_selected_line(&config);
+        assert_eq!(
+            line,
+            "    key selected: kem=0x0020 kdf=0x0001 aead=0x0001 suite=x25519"
+        );
+        assert!(!line.contains("=4"), "no key id: {line}");
     }
 
     #[test]
@@ -1177,7 +1632,10 @@ mod tests {
             .to_string();
         assert_eq!(error, "NETWORK must be mainnet or testnet");
         let error = source(Ok("not-shown".into())).unwrap_err().to_string();
-        assert_eq!(error, "OHTTP_E2E_KEY_CONFIG_SOURCE must be signed or plain");
+        assert_eq!(
+            error,
+            "OHTTP_E2E_KEY_CONFIG_SOURCE must be signed, signed-v2 or plain"
+        );
         // Not Unicode: an error, not the default.
         let error = network(Err(VarError::NotUnicode("not-shown".into())))
             .unwrap_err()
@@ -1555,7 +2013,15 @@ mod tests {
         }
         // The preflight of every run refuses it too, and checks nothing else: an incomplete
         // or invalid configuration passes it.
-        for name in config_var_names() {
+        let v2_names = [v2_keys_var(Network::Mainnet), v2_keys_var(Network::Testnet)];
+        assert_eq!(
+            v2_names,
+            [
+                "OHTTP_E2E_ENVELOPE_V2_KEYS_MAINNET",
+                "OHTTP_E2E_ENVELOPE_V2_KEYS_TESTNET"
+            ]
+        );
+        for name in config_var_names().into_iter().chain(v2_names) {
             let var = |asked: &str| -> Result<String, std::env::VarError> {
                 if asked == name {
                     Err(std::env::VarError::NotUnicode("not-shown".into()))
