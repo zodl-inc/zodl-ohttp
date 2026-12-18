@@ -21,6 +21,24 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- `ohttp_write_stage_duration_seconds` has two more labels, `backend` and `rpc`, on the forward
+  stage. For `stage="forward"` they name what the forwarded WRITE was, computed by the same
+  functions as the labels of `ohttp_request_duration_seconds`: `backend` is `lwd`, a configured
+  `BACKENDS` alias (looked up without the request's port, as there: a key configured with a port
+  never matches), `dynamic:<source>` (for a host of a dynamic host source) or `other` (also a light
+  client server request whose authority is not in `GATEWAY_HOSTS`); `rpc` is the light client
+  server's method name (`SendTransaction`), the method and path pattern of the first configured rule
+  that matches a third-party request (for its authority as configured), or `other`. A slow
+  third-party route then no longer reads as a slow forwarding link. Every outcome is observed with
+  them: one histogram per `backend`, `rpc` and `result` that was attempted, bounded by the light
+  client server's method names and the configured aliases, dynamic host sources and rules. The other
+  stages leave both labels empty (`backend="",rpc=""` in the exposition), which Prometheus stores as
+  no label: their stored series and every query on them are unchanged. On `stage="forward"`, queries
+  that aggregate the new labels away (`sum by (le)`, `sum by (le, result)`) give the same results as
+  before, except for the first sample of each new series (`rate` and `increase` start from the
+  second); any other query (no `sum by`, `sum without (...)`, a series count, an alert on such a
+  series, a one-to-one match on the old labels) now sees one series per `backend` and `rpc`:
+  aggregate it with `sum by (le, ...)` first.
 - With a permanent tier (`PERMANENT_REDIS_URL`), a `GetTransaction` answer for a transaction
   mined 100 or more blocks below the tip is also kept there, under the hash of the request (no
   epoch, policy or backend in the key), so it outlives a cache flush and reaches every gateway

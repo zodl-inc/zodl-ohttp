@@ -394,10 +394,11 @@ pub fn loggable_route_in(
 }
 
 /// The `rpc` metric label of `inner_request`: for a `BACKENDS` (third-party) request the method
-/// and path pattern of the policy entry that admits it (`GET /v0/status`, `* /*`), so that the
-/// label names the operation while its values stay bounded by the configuration (never the
-/// request's own path, query or resource ids); `other` when no entry admits it. Any other
-/// request: [`crate::health::normalize_rpc_name`].
+/// and path pattern of the first policy entry that matches it (`GET /v0/status`, `* /*`), and
+/// for a dynamic host the first route of its source's lists that matches it, so that the label
+/// names the operation while its values stay bounded by the configuration (never the request's
+/// own path, query or resource ids); `other` when none matches. Any other request:
+/// [`crate::health::normalize_rpc_name`] (a known light client server method name, or `other`).
 #[allow(dead_code)]
 pub fn rpc_label(config: &Config, inner_request: &InnerRequest) -> String {
     rpc_label_in(

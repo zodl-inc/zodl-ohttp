@@ -46,10 +46,10 @@ lazy_static::lazy_static! {
     static ref OHTTP_WRITE_STAGE_DURATION_SECONDS: HistogramVec = HistogramVec::new(
         prometheus::HistogramOpts::new(
             "ohttp_write_stage_duration_seconds",
-            "Time of one stage of a WRITE (a request not on REPLAY_READ_ROUTES) in seconds. stage: local (the local store's SET NX), hub (the hub's SET NX and replica wait of a read origin), standby (the standby store's SET NX of a read origin), replica_wait (the local replica wait), upstream_lwd (the light client server call), upstream_third_party (a third-party upstream call until its response head), forward (a WRITE a read origin forwarded, until the answer's head)"
+            "Time of one stage of a WRITE (a request not on REPLAY_READ_ROUTES) in seconds. stage: local (the local store's SET NX), hub (the hub's SET NX and replica wait of a read origin), standby (the standby store's SET NX of a read origin), replica_wait (the local replica wait), upstream_lwd (the light client server call), upstream_third_party (a third-party upstream call until its response head), forward (a WRITE a read origin forwarded, until the answer's head). backend, rpc: for stage forward the forwarded request's labels in ohttp_request_duration_seconds (backend: lwd, a BACKENDS alias, dynamic:<source> or other; rpc: a known light client server method name, the first configured rule that matches a third-party request (a BACKENDS_POLICY entry or a dynamic host source's list route), or other); empty (absent) for every other stage"
         )
         .buckets(WRITE_STAGE_BUCKETS.to_vec()),
-        &["network", "stage", "result"]
+        &["network", "stage", "result", "backend", "rpc"]
     )
     .unwrap();
 }
@@ -154,21 +154,118 @@ const WRITE_STAGE_BUCKETS: [f64; 22] = [
 ///   | `replay` | `unavailable`;
 /// - `standby`: `fresh` | `replay` | `unavailable`;
 /// - `replica_wait`: `acknowledged` | `failed`;
-/// - `upstream_lwd`, `upstream_third_party`: `ok` | `error`;
-/// - `forward` (a read origin's forwarded WRITE until the answer's head): `answered` |
-///   `replay` | `declined` | `failed`.
-pub fn observe_write_stage(network: &str, stage: &str, result: &str, elapsed: std::time::Duration) {
+/// - `upstream_lwd`, `upstream_third_party`: `ok` | `error`.
+///
+/// `backend` and `rpc` are empty for these stages: an empty label is no label to Prometheus, so
+/// their series keep the identity they had before the two labels existed. The forward stage is
+/// not one of them: it is observed with [`observe_forward_stage`], with its labels.
+pub fn observe_write_stage(
+    network: &str,
+    stage: WriteStage,
+    result: &str,
+    elapsed: std::time::Duration,
+) {
     OHTTP_WRITE_STAGE_DURATION_SECONDS
-        .with_label_values(&[network, stage, result])
+        .with_label_values(&[network, stage.label(), result, "", ""])
         .observe(elapsed.as_secs_f64());
 }
 
-/// The number of observations of one WRITE stage (tests).
+/// The stages of `ohttp_write_stage_duration_seconds` observed with [`observe_write_stage`]
+/// (every stage but `forward`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteStage {
+    Local,
+    Hub,
+    Standby,
+    ReplicaWait,
+    UpstreamLwd,
+    UpstreamThirdParty,
+}
+
+impl WriteStage {
+    /// The `stage` label.
+    pub fn label(self) -> &'static str {
+        match self {
+            WriteStage::Local => "local",
+            WriteStage::Hub => "hub",
+            WriteStage::Standby => "standby",
+            WriteStage::ReplicaWait => "replica_wait",
+            WriteStage::UpstreamLwd => "upstream_lwd",
+            WriteStage::UpstreamThirdParty => "upstream_third_party",
+        }
+    }
+}
+
+/// A forwarded WRITE took `elapsed` until the head of the answer
+/// (`ohttp_write_stage_duration_seconds{stage="forward"}`; `result`: `answered` | `replay` |
+/// `declined` | `failed`). `backend` and `rpc` are computed by
+/// the same functions as the labels of `ohttp_request_duration_seconds`, so both stay bounded
+/// by the same rules: `backend` is `lwd`, a configured `BACKENDS` alias (its key, which
+/// `BACKENDS` parsing lowercases, looked up without the request's port, so a key configured
+/// with a port is never the label), `dynamic:<source>` for a host of a dynamic host source (the
+/// source's configured name) or `other` ([`normalize_backend`],
+/// `crate::proxy::RouteContext::backend_label`); `rpc` a known light client server method name
+/// ([`normalize_rpc_name`]; also for an unknown authority, or an alias named with a port it is
+/// not configured with), the method and path pattern of the first configured rule that matches a
+/// third-party request (a `BACKENDS_POLICY` entry for the authority as configured, or a route of
+/// the dynamic host source's lists: `crate::proxy::rpc_label_in`), or `other`. Never a
+/// request's own method, path or query. Every outcome is observed with them, declines and
+/// failures included.
+pub fn observe_forward_stage(
+    network: &str,
+    result: &str,
+    backend: &str,
+    rpc: &str,
+    elapsed: std::time::Duration,
+) {
+    OHTTP_WRITE_STAGE_DURATION_SECONDS
+        .with_label_values(&[network, "forward", result, backend, rpc])
+        .observe(elapsed.as_secs_f64());
+}
+
+/// The number of observations of one WRITE stage, any `backend` and `rpc` (tests).
 #[cfg(test)]
 pub fn write_stage_count(network: &str, stage: &str, result: &str) -> u64 {
+    write_stage_samples(&[("network", network), ("stage", stage), ("result", result)])
+}
+
+/// The number of observations of `ohttp_write_stage_duration_seconds` whose labels include
+/// all of `labels` (tests).
+#[cfg(test)]
+pub fn write_stage_samples(labels: &[(&str, &str)]) -> u64 {
+    write_stage_series(labels)
+        .iter()
+        .map(|m| m.get_histogram().get_sample_count())
+        .sum()
+}
+
+/// The series of `ohttp_write_stage_duration_seconds` whose labels include all of `labels`,
+/// read from the histogram itself (registered or not; tests).
+#[cfg(test)]
+pub fn write_stage_series(labels: &[(&str, &str)]) -> Vec<prometheus::proto::Metric> {
+    use prometheus::core::Collector;
     OHTTP_WRITE_STAGE_DURATION_SECONDS
-        .with_label_values(&[network, stage, result])
-        .get_sample_count()
+        .collect()
+        .into_iter()
+        .flat_map(|f| f.get_metric().to_vec())
+        .filter(|m| {
+            labels.iter().all(|(n, v)| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.get_name() == *n && l.get_value() == *v)
+            })
+        })
+        .collect()
+}
+
+/// The value of label `name` of `metric`, `None` without that label (tests).
+#[cfg(test)]
+pub fn label_value(metric: &prometheus::proto::Metric, name: &str) -> Option<String> {
+    metric
+        .get_label()
+        .iter()
+        .find(|l| l.get_name() == name)
+        .map(|l| l.get_value().to_string())
 }
 
 lazy_static::lazy_static! {
@@ -1451,8 +1548,9 @@ pub fn record_lwd_connect_retry() {
 /// Normalize RPC name for metrics (bounded label set to prevent cardinality explosion).
 /// For LWD (gRPC) paths: only known CompactTxStreamer method names, else "other".
 /// For HTTP backends: "other" (the backend is the separate `backend` label), never the raw path;
-/// third-party (`BACKENDS`) requests are labelled by their policy entry instead
-/// (`proxy::rpc_label`). Rejected requests: "other".
+/// third-party requests (a `BACKENDS` alias as configured, a dynamic host) are labelled by the
+/// configured rule that matches them instead (`proxy::rpc_label`). Any other authority with a
+/// light client server path gets that path's method name too.
 pub fn normalize_rpc_name(path: &str, _method: &str) -> String {
     // LWD gRPC paths
     if path.contains("/cash.z.wallet.sdk.rpc.CompactTxStreamer/") || path.starts_with("/cash.z.") {
@@ -3122,17 +3220,22 @@ mod tests {
         let net = "write-stage-test";
         observe_write_stage(
             net,
-            "hub",
+            WriteStage::Hub,
             "acknowledged",
             std::time::Duration::from_millis(120),
         );
         observe_write_stage(
             net,
-            "hub",
+            WriteStage::Hub,
             "acknowledged",
             std::time::Duration::from_millis(80),
         );
-        observe_write_stage(net, "standby", "fresh", std::time::Duration::from_millis(3));
+        observe_write_stage(
+            net,
+            WriteStage::Standby,
+            "fresh",
+            std::time::Duration::from_millis(3),
+        );
         assert_eq!(write_stage_count(net, "hub", "acknowledged"), 2);
         assert_eq!(write_stage_count(net, "standby", "fresh"), 1);
         assert_eq!(write_stage_count(net, "hub", "replay"), 0);
@@ -3148,7 +3251,50 @@ mod tests {
             .map(|l| l.get_name().to_string())
             .collect();
         labels.sort();
-        assert_eq!(labels, ["network", "result", "stage"]);
+        assert_eq!(labels, ["backend", "network", "result", "rpc", "stage"]);
+        // The stages other than `forward` carry no backend or operation (empty labels).
+        assert_eq!(
+            write_stage_samples(&[
+                ("network", net),
+                ("stage", "hub"),
+                ("backend", ""),
+                ("rpc", "")
+            ]),
+            2
+        );
+        observe_forward_stage(
+            net,
+            "answered",
+            "lwd",
+            "SendTransaction",
+            std::time::Duration::from_millis(90),
+        );
+        observe_forward_stage(
+            net,
+            "answered",
+            "api.example.com",
+            "POST /v0/quote",
+            std::time::Duration::from_secs(3),
+        );
+        assert_eq!(write_stage_count(net, "forward", "answered"), 2);
+        assert_eq!(
+            write_stage_samples(&[
+                ("network", net),
+                ("stage", "forward"),
+                ("backend", "lwd"),
+                ("rpc", "SendTransaction")
+            ]),
+            1
+        );
+        assert_eq!(
+            write_stage_samples(&[
+                ("network", net),
+                ("stage", "forward"),
+                ("backend", "api.example.com"),
+                ("rpc", "POST /v0/quote")
+            ]),
+            1
+        );
     }
 
     #[test]

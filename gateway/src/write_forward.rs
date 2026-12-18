@@ -289,6 +289,19 @@ impl Forwarded {
     }
 }
 
+/// What a forwarded WRITE is, as the `backend` and `rpc` labels of
+/// `ohttp_write_stage_duration_seconds{stage="forward"}`, computed as the labels of
+/// `ohttp_request_duration_seconds` are (`crate::proxy::RouteContext::backend_label`,
+/// `crate::health::normalize_rpc_name`, `crate::proxy::rpc_label_in`), so a slow third-party
+/// route and a light client server call are told apart. Both come from fixed or configured
+/// sets (method names, aliases, dynamic host source names, the methods and patterns of policy
+/// rules), never from a request's own method, path or query.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestKind<'a> {
+    pub backend: &'a str,
+    pub rpc: &'a str,
+}
+
 /// The forwarding client of a read origin: one pooled cleartext HTTP/2 client, with a pause
 /// after a declined WRITE or a failed connection attempt.
 pub struct Forwarder {
@@ -338,15 +351,22 @@ impl Forwarder {
 
     /// Forward the Encapsulated Request `body` of a WRITE (`ohttp_write_forward_total`,
     /// `ohttp_write_stage_duration_seconds{stage="forward"}`, until the answer's head);
-    /// `requires`: what this origin's own decision of a WRITE requires (`REQUIRES_HEADER`).
-    pub async fn forward(&self, body: Bytes, requires: &[Requirement]) -> Forwarded {
+    /// `requires`: what this origin's own decision of a WRITE requires (`REQUIRES_HEADER`);
+    /// `kind`: the request's bounded labels for the stage histogram.
+    pub async fn forward(
+        &self,
+        body: Bytes,
+        requires: &[Requirement],
+        kind: RequestKind<'_>,
+    ) -> Forwarded {
         let started = Instant::now();
         let outcome = self.send(body, requires).await;
         crate::health::record_write_forward(&self.network, outcome.label());
-        crate::health::observe_write_stage(
+        crate::health::observe_forward_stage(
             &self.network,
-            "forward",
             outcome.stage_result(),
+            kind.backend,
+            kind.rpc,
             started.elapsed(),
         );
         outcome

@@ -2021,6 +2021,29 @@ impl DynamicHosts {
         self.inner.snapshot.store(Arc::new(Snapshot { hosts }));
     }
 
+    /// Point the served `authority` (a host of an accepted document) at `base_url` without any
+    /// validation, keeping the routes and grants its lists gave it (`insert_unvalidated` replaces
+    /// them with `GET /*`): for tests that keep the request off the network.
+    #[cfg(test)]
+    pub(crate) fn redirect_unvalidated(&self, authority: &str, base_url: &str) {
+        let mut hosts = self.inner.snapshot.load().hosts.clone();
+        let served = hosts.get(authority).expect("a served host").clone();
+        hosts.insert(
+            authority.to_string(),
+            Arc::new(DynamicHost {
+                authority: served.authority.clone(),
+                base_url: base_url.to_string(),
+                source: served.source.clone(),
+                label: served.label.clone(),
+                routes: served.routes.clone(),
+                grants: served.grants.clone(),
+                semaphore: served.semaphore.clone(),
+                rate: served.rate.clone(),
+            }),
+        );
+        self.inner.snapshot.store(Arc::new(Snapshot { hosts }));
+    }
+
     /// Admit the hosts of an accepted document (growth cap), store them as the source's
     /// last-known-good and swap the served set.
     fn apply(&self, index: usize, hash: [u8; 32], extracted: Extracted) -> RefreshResult {
