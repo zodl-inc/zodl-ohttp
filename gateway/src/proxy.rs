@@ -1523,6 +1523,7 @@ async fn forward_to_backend_internal(
                 method = %inner_request.method,
                 uri = %lwd_uri,
                 network = %config.network,
+                kem = health::request_kem(),
                 hop = "upstream",
                 "Forwarding to backend"
             );
@@ -1533,6 +1534,7 @@ async fn forward_to_backend_internal(
                 method = %inner_request.method,
                 uri = %lwd_uri,
                 network = %config.network,
+                kem = health::request_kem(),
                 hop = "upstream",
                 "Forwarding to backend"
             );
@@ -2143,6 +2145,7 @@ pub async fn forward_to_backend_stream_in(
             method = %inner_request.method,
             path = %loggable_route_in(config, inner_request, route),
             network = %config.network,
+            kem = health::request_kem(),
             hop = "upstream",
             "Forwarding to backend (streaming)"
         );
@@ -2153,6 +2156,7 @@ pub async fn forward_to_backend_stream_in(
             method = %inner_request.method,
             path = %loggable_route_in(config, inner_request, route),
             network = %config.network,
+            kem = health::request_kem(),
             hop = "upstream",
             "Forwarding to backend (streaming)"
         );
