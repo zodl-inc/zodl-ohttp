@@ -855,9 +855,9 @@ lazy_static::lazy_static! {
 
     /// `ohttp_decapsulate_duration_seconds`: see `observe_decapsulate`.
     static ref OHTTP_DECAPSULATE_DURATION_SECONDS: HistogramVec = HistogramVec::new(
-        prometheus::HistogramOpts::new("ohttp_decapsulate_duration_seconds", "Time to decapsulate and open one Encapsulated Request (key schedule and every request chunk), in seconds, by the suite of its key (kem) and result (ok, error). Requests refused before decapsulation (an unknown suite or key id) are not observed")
+        prometheus::HistogramOpts::new("ohttp_decapsulate_duration_seconds", "Time to decapsulate and open one Encapsulated Request (key schedule and every request chunk), in seconds, by the relay that sent it (relay, as in ohttp_requests_total), the suite of its key (kem) and result (ok, error). Requests refused before decapsulation (an unknown suite or key id) are not observed")
             .buckets(DECAPSULATE_BUCKETS.to_vec()),
-        &["network", "kem", "result"]
+        &["network", "relay", "kem", "result"]
     )
     .unwrap();
 }
@@ -1516,10 +1516,19 @@ pub fn record_response_wire_budget_exceeded(network: &str, kem: &str) {
         .inc();
 }
 
-/// One decapsulation took `elapsed` (`ohttp_decapsulate_duration_seconds`).
-pub fn observe_decapsulate(network: &str, kem: &str, ok: bool, elapsed: std::time::Duration) {
+/// One decapsulation took `elapsed` (`ohttp_decapsulate_duration_seconds`). `relay`: the
+/// `relay` label of `ohttp_requests_total` for the same request (a configured `RELAY_SECRETS`
+/// or `WRITE_FORWARD_SECRETS` name, `-` when relay authentication is off), so the label stays
+/// bounded and the two metrics can be read side by side.
+pub fn observe_decapsulate(
+    network: &str,
+    relay: &str,
+    kem: &str,
+    ok: bool,
+    elapsed: std::time::Duration,
+) {
     OHTTP_DECAPSULATE_DURATION_SECONDS
-        .with_label_values(&[network, kem, if ok { "ok" } else { "error" }])
+        .with_label_values(&[network, relay, kem, if ok { "ok" } else { "error" }])
         .observe(elapsed.as_secs_f64());
 }
 

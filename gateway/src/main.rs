@@ -2053,7 +2053,7 @@ async fn open_request_with(
                 panic = join.is_panic(),
                 "OHTTP decapsulation task failed"
             );
-            health::observe_decapsulate(network, suite.label(), false, started.elapsed());
+            health::observe_decapsulate(network, relay, suite.label(), false, started.elapsed());
             health::record_request_detailed(
                 "decapsulate_task_failed",
                 "ohttp",
@@ -2074,7 +2074,13 @@ async fn open_request_with(
                 .into_response());
         }
     };
-    health::observe_decapsulate(network, suite.label(), opened.is_ok(), started.elapsed());
+    health::observe_decapsulate(
+        network,
+        relay,
+        suite.label(),
+        opened.is_ok(),
+        started.elapsed(),
+    );
     match opened {
         Ok(v) => {
             health::set_request_kem(v.response_ctx.suite().label());
@@ -4633,6 +4639,94 @@ mod handler_tests {
         assert_eq!(hybrid_slots.available(), 1);
     }
 
+    /// The samples of `ohttp_decapsulate_duration_seconds` whose labels include `labels`.
+    fn decapsulations(labels: &[(&str, &str)]) -> u64 {
+        health::REGISTRY
+            .gather()
+            .iter()
+            .filter(|f| f.get_name() == "ohttp_decapsulate_duration_seconds")
+            .flat_map(|f| f.get_metric().iter())
+            .filter(|m| {
+                labels.iter().all(|(n, v)| {
+                    m.get_label()
+                        .iter()
+                        .any(|l| l.get_name() == *n && l.get_value() == *v)
+                })
+            })
+            .map(|m| m.get_histogram().get_sample_count())
+            .sum()
+    }
+
+    /// Every decapsulation is observed under the relay that sent the request (the same value as
+    /// the `relay` label of `ohttp_requests_total`), its suite and its result, so the suites can
+    /// be read per relay: one series per relay, suite and result, and nothing else.
+    #[tokio::test]
+    async fn decapsulations_are_observed_per_relay_and_suite() {
+        health::init_metrics();
+        let net = "testnet-decap-relay";
+        let state = app_state_with(hybrid_config(net), origin_env("sync", true), None);
+        let keys = state.hpke.as_ref().unwrap();
+        // A fresh encapsulation for every request.
+        let hybrid = || seal_hybrid(&keys.public_config_all(), b"a hybrid request").0;
+        let classic = || seal(&keys.public_config(), b"a classic request").0;
+        // The hybrid suite's header and key, but a request that does not open.
+        let mut broken = hybrid();
+        let last = broken.len() - 1;
+        broken[last] ^= 1;
+        let open = |body: Vec<u8>, relay: &'static str| {
+            let state = state.clone();
+            async move {
+                open_request(
+                    &state,
+                    &admission::ChargedBody::uncharged(bytes::Bytes::from(body)),
+                    Uuid::new_v4(),
+                    net,
+                    relay,
+                )
+                .await
+                .is_ok()
+            }
+        };
+        assert!(open(hybrid(), "edge-a").await);
+        assert!(open(hybrid(), "edge-b").await);
+        assert!(open(classic(), "edge-a").await);
+        assert!(open(classic(), "-").await);
+        assert!(!open(broken, "edge-b").await);
+
+        let n = |relay: &str, kem: &str, result: &str| {
+            decapsulations(&[
+                ("network", net),
+                ("relay", relay),
+                ("kem", kem),
+                ("result", result),
+            ])
+        };
+        assert_eq!(n("edge-a", "mlkem1024p384", "ok"), 1);
+        assert_eq!(n("edge-b", "mlkem1024p384", "ok"), 1);
+        assert_eq!(n("edge-b", "mlkem1024p384", "error"), 1);
+        assert_eq!(n("edge-a", "x25519", "ok"), 1);
+        assert_eq!(n("-", "x25519", "ok"), 1);
+        assert_eq!(decapsulations(&[("network", net)]), 5);
+        // One series per relay, suite and result that was seen, each with exactly these labels.
+        let series: Vec<Vec<String>> = health::REGISTRY
+            .gather()
+            .iter()
+            .filter(|f| f.get_name() == "ohttp_decapsulate_duration_seconds")
+            .flat_map(|f| f.get_metric().iter())
+            .filter(|m| m.get_label().iter().any(|l| l.get_value() == net))
+            .map(|m| {
+                m.get_label()
+                    .iter()
+                    .map(|l| l.get_name().to_string())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(series.len(), 5, "{series:?}");
+        for names in series {
+            assert_eq!(names, ["kem", "network", "relay", "result"]);
+        }
+    }
+
     /// 26 senders that declare a 10 MiB body each (more than the 256 MiB body budget in all)
     /// and then stall do not make the gateway refuse a 4 KiB request with the outer 503: a
     /// declared length reserves nothing, so the request is read and goes on to the next step.
@@ -4867,6 +4961,13 @@ mod handler_tests {
             ["-", "edge-a", "edge-b"].map(String::from).into(),
             "{relays:?}"
         );
+        // The one request that was decapsulated (authenticated by edge-a, then refused at the
+        // replay check) is observed under the same relay as its ohttp_requests_total series.
+        assert_eq!(
+            decapsulations(&[("network", net), ("relay", "edge-a"), ("result", "ok")]),
+            1
+        );
+        assert_eq!(decapsulations(&[("network", net)]), 1);
     }
 
     /// The two requests of every case: the third-party WRITE refused (path `refused_path`,
@@ -6876,6 +6977,14 @@ mod handler_tests {
             ),
             2.0
         );
+        // So are their decapsulations: at the receiving gateway under the forwarding secret's
+        // name, at the read origin under `-`.
+        assert_eq!(
+            decapsulations(&[("network", net), ("relay", "origin-a")]),
+            2
+        );
+        assert_eq!(decapsulations(&[("network", net), ("relay", "-")]), 2);
+        assert_eq!(decapsulations(&[("network", net)]), 4);
 
         // A READ is decided and served at the read origin.
         let hub_lwd = p.hub_lwd.load(Ordering::SeqCst);

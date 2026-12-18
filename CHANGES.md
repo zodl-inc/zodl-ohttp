@@ -21,6 +21,14 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- `ohttp_decapsulate_duration_seconds` has one more label, `relay`: the `relay` label of
+  `ohttp_requests_total` for the same request (the `RELAY_SECRETS` entry that authenticated it,
+  for a forwarded WRITE the `WRITE_FORWARD_SECRETS` entry, `-` when relay authentication is off).
+  Only configured names appear, so the label stays bounded. The decapsulations of each suite can
+  then be read per relay (`sum by (relay, kem)`). Queries that aggregate it away (`sum by (le)`,
+  `sum by (le, kem)`) give the same results as before, except for the first sample of each new
+  series; a query that matches an exact label set, or counts series, now sees one series per
+  relay.
 - `ohttp_write_stage_duration_seconds` has two more labels, `backend` and `rpc`, on the forward
   stage. For `stage="forward"` they name what the forwarded WRITE was, computed by the same
   functions as the labels of `ohttp_request_duration_seconds`: `backend` is `lwd`, a configured

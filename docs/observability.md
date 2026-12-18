@@ -114,13 +114,24 @@ that does not open). It counts suites, never clients: the share of hybrid reques
 `sum(rate(ohttp_requests_total{kem="mlkem1024p384"}[1h])) / sum(rate(ohttp_requests_total{kem!="-"}[1h]))`.
 Queries that `sum` keep working; one that matches an exact label set needs `kem` added.
 
-`ohttp_decapsulate_duration_seconds{network,kem,result}` is the time of the decapsulation stage
-of one request (the KEM decapsulation, the key schedule and the opening of every request
+`ohttp_decapsulate_duration_seconds{network,relay,kem,result}` is the time of the decapsulation
+stage of one request (the KEM decapsulation, the key schedule and the opening of every request
 chunk), `result` `ok` or `error`; a request refused before it (a suite or key id the gateway does
-not hold, or an encapsulated key of the wrong length) is not observed. Each suite has its own
-decapsulation slots and its own wait queue, so a flood of one suite never refuses a request of the
-other: per suite, at most one decapsulation per core runs at once in a process, each on a blocking
-thread (never on a runtime worker), and up to 16 per core wait for a slot, each at most 2 s.
+not hold, or an encapsulated key of the wrong length) is not observed. `relay` is the `relay`
+label of `ohttp_requests_total` for the same request (a configured `RELAY_SECRETS` name, for a
+forwarded WRITE at the receiving gateway its `WRITE_FORWARD_SECRETS` name, `-` when relay
+authentication is off), so it stays as bounded as there. A forwarded WRITE is decapsulated twice,
+at the read origin (under the relay that sent it) and at the receiving gateway (under the
+forwarding secret's name), so a sum over every relay counts it twice. The suites per relay are
+`sum by (relay, kem) (rate(ohttp_decapsulate_duration_seconds_count[5m]))`, and the hybrid
+suite's decapsulation time per relay is the same histogram's `histogram_quantile` by
+`(le, relay)` over `kem="mlkem1024p384"`. Queries that `sum` keep working; one that matches an
+exact label set needs `relay` added.
+
+Each suite has its own decapsulation slots and its own wait queue, so a flood of one suite never
+refuses a request of the other: per suite, at most one decapsulation per core runs at once in a
+process, each on a blocking thread (never on a runtime worker), and up to 16 per core wait for a
+slot, each at most 2 s.
 `ohttp_decapsulate_waiting{kem}` is the number waiting now. `ohttp_admission_rejected_total{network,reason}`
 counts the requests refused with the outer 503 before decapsulation: `decapsulate_queue_full`
 (every slot of the request's suite busy and its queue full), `decapsulate_queue_timeout` (no slot
