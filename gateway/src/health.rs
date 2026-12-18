@@ -35,10 +35,10 @@ lazy_static::lazy_static! {
     static ref OHTTP_TRACED_REQUEST_DURATION_SECONDS: HistogramVec = HistogramVec::new(
         prometheus::HistogramOpts::new(
             "ohttp_traced_request_duration_seconds",
-            "OHTTP request duration in seconds, requests with a client trace id only"
+            "OHTTP request duration in seconds, requests with a client trace id only; the labels of ohttp_request_duration_seconds (kem: the HPKE suite of the request's key, x25519 or mlkem1024p384; - only outside the handling of a request)"
         )
         .buckets(DURATION_BUCKETS.to_vec()),
-        &["network", "hop", "backend", "rpc"]
+        &["network", "hop", "backend", "rpc", "kem"]
     )
     .unwrap();
 
@@ -46,10 +46,10 @@ lazy_static::lazy_static! {
     static ref OHTTP_WRITE_STAGE_DURATION_SECONDS: HistogramVec = HistogramVec::new(
         prometheus::HistogramOpts::new(
             "ohttp_write_stage_duration_seconds",
-            "Time of one stage of a WRITE (a request not on REPLAY_READ_ROUTES) in seconds. stage: local (the local store's SET NX), hub (the hub's SET NX and replica wait of a read origin), standby (the standby store's SET NX of a read origin), replica_wait (the local replica wait), upstream_lwd (the light client server call), upstream_third_party (a third-party upstream call until its response head), forward (a WRITE a read origin forwarded, until the answer's head). backend, rpc: for stage forward the forwarded request's labels in ohttp_request_duration_seconds (backend: lwd, a BACKENDS alias, dynamic:<source> or other; rpc: a known light client server method name, the first configured rule that matches a third-party request (a BACKENDS_POLICY entry or a dynamic host source's list route), or other); empty (absent) for every other stage"
+            "Time of one stage of a WRITE (a request not on REPLAY_READ_ROUTES) in seconds. stage: local (the local store's SET NX), hub (the hub's SET NX and replica wait of a read origin), standby (the standby store's SET NX of a read origin), replica_wait (the local replica wait), upstream_lwd (the light client server call), upstream_third_party (a third-party upstream call until its response head), forward (a WRITE a read origin forwarded, until the answer's head). backend, rpc: for stage forward the forwarded request's labels in ohttp_request_duration_seconds (backend: lwd, a BACKENDS alias, dynamic:<source> or other; rpc: a known light client server method name, the first configured rule that matches a third-party request (a BACKENDS_POLICY entry or a dynamic host source's list route), or other); empty (absent) for every other stage; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"
         )
         .buckets(WRITE_STAGE_BUCKETS.to_vec()),
-        &["network", "stage", "result", "backend", "rpc"]
+        &["network", "stage", "result", "backend", "rpc", "kem"]
     )
     .unwrap();
 }
@@ -60,9 +60,9 @@ lazy_static::lazy_static! {
     static ref OHTTP_WRITE_FORWARD_TOTAL: IntCounterVec = IntCounterVec::new(
         Opts::new(
             "ohttp_write_forward_total",
-            "WRITEs a read origin forwarded to the gateway at the hub store (REPLAY_WRITE_FORWARD_URL), by result: answered (streamed back), replay (the hub store held the nonce), connect / unsent / declined / declined_once / skipped (not run there: decided here as without forwarding; unsent = given up before the HTTP client asked for its body (waiting for its connection), so none of it was sent; skipped = within the backoff after a lasting reason, an unclear answer or three one-off declines in a row), timeout / transport / unclear (failed closed: sent without an answer, or its store gave no verdict after the nonce may have been stored)"
+            "WRITEs a read origin forwarded to the gateway at the hub store (REPLAY_WRITE_FORWARD_URL), by result: answered (streamed back), replay (the hub store held the nonce), connect / unsent / declined / declined_once / skipped (not run there: decided here as without forwarding; unsent = given up before the HTTP client asked for its body (waiting for its connection), so none of it was sent; skipped = within the backoff after a lasting reason, an unclear answer or three one-off declines in a row), timeout / transport / unclear (failed closed: sent without an answer, or its store gave no verdict after the nonce may have been stored); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"
         ),
-        &["network", "result"]
+        &["network", "result", "kem"]
     )
     .unwrap();
 }
@@ -161,16 +161,34 @@ pub fn write_forward_client_connections(network: &str, transport: &str, result: 
 /// One forwarded WRITE's `result` (`write_forward::Forwarded::label`).
 pub fn record_write_forward(network: &str, result: &str) {
     OHTTP_WRITE_FORWARD_TOTAL
-        .with_label_values(&[network, result])
+        .with_label_values(&[network, result, request_kem()])
         .inc();
 }
 
-/// Forwarded WRITEs of one result so far (tests).
+/// Forwarded WRITEs of one result so far, every suite (tests).
 #[cfg(test)]
 pub fn write_forwards(network: &str, result: &str) -> u64 {
-    OHTTP_WRITE_FORWARD_TOTAL
-        .with_label_values(&[network, result])
-        .get()
+    counter_sum(
+        &OHTTP_WRITE_FORWARD_TOTAL,
+        &[("network", network), ("result", result)],
+    )
+}
+
+/// The sum of the series of `counter` whose labels include all of `labels` (tests).
+#[cfg(test)]
+pub fn counter_sum(counter: &IntCounterVec, labels: &[(&str, &str)]) -> u64 {
+    use prometheus::core::Collector;
+    counter
+        .collect()
+        .into_iter()
+        .flat_map(|f| f.get_metric().to_vec())
+        .filter(|m| {
+            labels
+                .iter()
+                .all(|(n, v)| label_value(m, n).as_deref() == Some(*v))
+        })
+        .map(|m| m.get_counter().get_value() as u64)
+        .sum()
 }
 
 // A block of its own, like the ones above.
@@ -179,26 +197,43 @@ lazy_static::lazy_static! {
     static ref OHTTP_SEND_TX_RESULTS_TOTAL: IntCounterVec = IntCounterVec::new(
         Opts::new(
             "ohttp_send_tx_results_total",
-            "SendTransaction calls by the outcome of lightwalletd's SendResponse (send_outcome.rs): accepted (errorCode 0), duplicate (already in the node's mempool or queued), mined (already in the chain), expired, double_spend (an input or note already spent), fee, invalid (other validation failures), malformed (not a transaction), unavailable (the node could not take transactions), cancelled (verification cancelled), other (an unknown error), no_answer (no SendResponse: a gRPC error, a failed call or stream). relay: the relay that sent the request"
+            "SendTransaction calls by the outcome of lightwalletd's SendResponse (send_outcome.rs): accepted (errorCode 0), duplicate (already in the node's mempool or queued), mined (already in the chain), expired, double_spend (an input or note already spent), fee, invalid (other validation failures), malformed (not a transaction), unavailable (the node could not take transactions), cancelled (verification cancelled), other (an unknown error), no_answer (no SendResponse: a gRPC error, a failed call or stream). relay: the relay that sent the request; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"
         ),
-        &["network", "relay", "result"]
+        &["network", "relay", "kem", "result"]
     )
     .unwrap();
 }
 
-/// One `SendTransaction` came to `result` (`send_outcome::SendOutcome::label`).
-pub fn record_send_tx_result(network: &str, relay: &str, result: &str) {
+/// One `SendTransaction` came to `result` (`send_outcome::SendOutcome::label`). `kem`: the suite
+/// of the request's key (the `kem` label of `ohttp_requests_total`).
+pub fn record_send_tx_result(network: &str, relay: &str, kem: &'static str, result: &str) {
+    let kem = kem_label(kem);
     OHTTP_SEND_TX_RESULTS_TOTAL
-        .with_label_values(&[network, relay, result])
+        .with_label_values(&[network, relay, kem, result])
         .inc();
+}
+
+/// `SendTransaction` outcomes of one network, relay and result so far, every suite (tests).
+#[cfg(test)]
+pub fn send_tx_results(network: &str, relay: &str, result: &str) -> u64 {
+    counter_sum(
+        &OHTTP_SEND_TX_RESULTS_TOTAL,
+        &[("network", network), ("relay", relay), ("result", result)],
+    )
 }
 
 /// `SendTransaction` outcomes of one label set so far (tests).
 #[cfg(test)]
-pub fn send_tx_results(network: &str, relay: &str, result: &str) -> u64 {
-    OHTTP_SEND_TX_RESULTS_TOTAL
-        .with_label_values(&[network, relay, result])
-        .get()
+pub fn send_tx_results_of_kem(network: &str, relay: &str, kem: &str, result: &str) -> u64 {
+    counter_sum(
+        &OHTTP_SEND_TX_RESULTS_TOTAL,
+        &[
+            ("network", network),
+            ("relay", relay),
+            ("kem", kem),
+            ("result", result),
+        ],
+    )
 }
 
 lazy_static::lazy_static! {
@@ -206,9 +241,9 @@ lazy_static::lazy_static! {
     static ref OHTTP_REPLAY_HUB_CHECK_TOTAL: IntCounterVec = IntCounterVec::new(
         Opts::new(
             "ohttp_replay_hub_check_total",
-            "WRITE nonce checks at a hub peer with a replica acknowledgement, by path: pipelined (SET NX and WAIT in one round trip on an idle WAIT connection) or main (SET NX on the main connection, then the acknowledgement: no idle WAIT connection, or a pool of one)"
+            "WRITE nonce checks at a hub peer with a replica acknowledgement, by path: pipelined (SET NX and WAIT in one round trip on an idle WAIT connection) or main (SET NX on the main connection, then the acknowledgement: no idle WAIT connection, or a pool of one); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"
         ),
-        &["network", "path"]
+        &["network", "path", "kem"]
     )
     .unwrap();
 }
@@ -216,7 +251,7 @@ lazy_static::lazy_static! {
 /// One hub nonce check went `path` (`pipelined` | `main`).
 pub fn record_hub_check_path(network: &str, path: &str) {
     OHTTP_REPLAY_HUB_CHECK_TOTAL
-        .with_label_values(&[network, path])
+        .with_label_values(&[network, path, request_kem()])
         .inc();
 }
 
@@ -247,9 +282,10 @@ const WRITE_STAGE_BUCKETS: [f64; 22] = [
 /// - `replica_wait`: `acknowledged` | `failed`;
 /// - `upstream_lwd`, `upstream_third_party`: `ok` | `error`.
 ///
-/// `backend` and `rpc` are empty for these stages: an empty label is no label to Prometheus, so
-/// their series keep the identity they had before the two labels existed. The forward stage is
-/// not one of them: it is observed with [`observe_forward_stage`], with its labels.
+/// `backend` and `rpc` are empty for these stages (`backend="",rpc=""` in the exposition): an
+/// empty label is no label once Prometheus stores the series, so those two add nothing to their
+/// stored identity (`kem`, as on every stage, does). The forward stage is not one of them: it is
+/// observed with [`observe_forward_stage`], with its labels.
 pub fn observe_write_stage(
     network: &str,
     stage: WriteStage,
@@ -257,7 +293,7 @@ pub fn observe_write_stage(
     elapsed: std::time::Duration,
 ) {
     OHTTP_WRITE_STAGE_DURATION_SECONDS
-        .with_label_values(&[network, stage.label(), result, "", ""])
+        .with_label_values(&[network, stage.label(), result, "", "", request_kem()])
         .observe(elapsed.as_secs_f64());
 }
 
@@ -310,7 +346,7 @@ pub fn observe_forward_stage(
     elapsed: std::time::Duration,
 ) {
     OHTTP_WRITE_STAGE_DURATION_SECONDS
-        .with_label_values(&[network, "forward", result, backend, rpc])
+        .with_label_values(&[network, "forward", result, backend, rpc, request_kem()])
         .observe(elapsed.as_secs_f64());
 }
 
@@ -369,9 +405,9 @@ lazy_static::lazy_static! {
     .unwrap();
 
     static ref OHTTP_REQUEST_DURATION_SECONDS: HistogramVec = HistogramVec::new(
-        prometheus::HistogramOpts::new("ohttp_request_duration_seconds", "OHTTP request duration in seconds")
+        prometheus::HistogramOpts::new("ohttp_request_duration_seconds", "OHTTP request duration in seconds; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - only when recorded outside the handling of a request, never for an answered OHTTP request")
             .buckets(DURATION_BUCKETS.to_vec()),
-        &["network", "hop", "backend", "rpc"]
+        &["network", "hop", "backend", "rpc", "kem"]
     )
     .unwrap();
 
@@ -382,21 +418,21 @@ lazy_static::lazy_static! {
     .unwrap();
 
     static ref OHTTP_UPSTREAM_ERRORS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_upstream_errors_total", "Total upstream errors by network and backend"),
-        &["network", "backend", "error_type"]
+        Opts::new("ohttp_upstream_errors_total", "Total upstream errors by network and backend; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request, or before it (error_type decrypt)"),
+        &["network", "backend", "error_type", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_UPSTREAM_REQUESTS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_upstream_requests_total", "Total upstream requests by RPC method"),
-        &["network", "backend", "rpc", "http_status", "grpc_status"]
+        Opts::new("ohttp_upstream_requests_total", "Total upstream requests by RPC method; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "backend", "rpc", "http_status", "grpc_status", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_UPSTREAM_REQUEST_DURATION_SECONDS: HistogramVec = HistogramVec::new(
-        prometheus::HistogramOpts::new("ohttp_upstream_request_duration_seconds", "Upstream request duration in seconds")
+        prometheus::HistogramOpts::new("ohttp_upstream_request_duration_seconds", "Upstream request duration in seconds; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)")
             .buckets(DURATION_BUCKETS.to_vec()),
-        &["network", "backend", "rpc"]
+        &["network", "backend", "rpc", "kem"]
     )
     .unwrap();
 
@@ -421,52 +457,61 @@ lazy_static::lazy_static! {
     )
     .unwrap();
 
-    static ref OHTTP_LWD_ERRORS: IntCounter = IntCounter::new(
-        "ohttp_lwd_errors_total",
-        "Total lightwalletd forwarding errors"
+    static ref OHTTP_LWD_ERRORS: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "ohttp_lwd_errors_total",
+            "Total lightwalletd forwarding errors; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"
+        ),
+        &["kem"]
     )
     .unwrap();
 
-    static ref OHTTP_LWD_CONNECT_RETRIES: IntCounter = IntCounter::new(
-        "ohttp_lwd_connect_retries_total",
-        "lightwalletd requests sent a second time because the first connection attempt failed"
+    static ref OHTTP_LWD_CONNECT_RETRIES: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "ohttp_lwd_connect_retries_total",
+            "lightwalletd requests sent a second time because the first connection attempt failed; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"
+        ),
+        &["kem"]
     )
     .unwrap();
 
-    // Kept registered (existing queries may select it) although nothing
-    // increments it any more: the chunked encoder reports a sealing failure as a stream error.
-    static ref OHTTP_ENCRYPT_ERRORS: IntCounter = IntCounter::new(
-        "ohttp_encrypt_errors_total",
-        "Total HPKE encryption errors"
+    // A response chunk that could not be sealed (`record_encrypt_error`); the chunked encoder
+    // also ends the stream with an error.
+    static ref OHTTP_ENCRYPT_ERRORS: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "ohttp_encrypt_errors_total",
+            "Response chunks that could not be sealed (should stay 0); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"
+        ),
+        &["kem"]
     )
     .unwrap();
 
     static ref OHTTP_LWD_SHED_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_lwd_shed_total", "lightwalletd calls refused with UNAVAILABLE because their class is at its cap (class=heavy: MAX_INFLIGHT_LWD_HEAVY)"),
-        &["network", "class"]
+        Opts::new("ohttp_lwd_shed_total", "lightwalletd calls refused with UNAVAILABLE because their class is at its cap (class=heavy: MAX_INFLIGHT_LWD_HEAVY); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "class", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_LWD_PERMIT_WAITED_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_lwd_permit_waited_total", "lightwalletd calls that waited for a permit before proceeding"),
-        &["network", "class"]
+        Opts::new("ohttp_lwd_permit_waited_total", "lightwalletd calls that waited for a permit before proceeding; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "class", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_LWD_PERMIT_WAIT_SECONDS: HistogramVec = HistogramVec::new(
-        prometheus::HistogramOpts::new("ohttp_lwd_permit_wait_seconds", "Time lightwalletd calls spent waiting for a permit")
+        prometheus::HistogramOpts::new("ohttp_lwd_permit_wait_seconds", "Time lightwalletd calls spent waiting for a permit; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)")
             .buckets(vec![0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0]),
-        &["network", "class"]
+        &["network", "class", "kem"]
     )
     .unwrap();
     static ref OHTTP_POLICY_DENIED_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_policy_denied_total", "Policy-denied requests by alias"),
-        &["alias"]
+        Opts::new("ohttp_policy_denied_total", "Policy-denied requests by alias; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["alias", "kem"]
     )
     .unwrap();
     static ref OHTTP_CACHE_REQUESTS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_cache_requests_total", "Total cache requests by result"),
-        &["network", "rpc", "result"]
+        Opts::new("ohttp_cache_requests_total", "Total cache requests by result; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "rpc", "result", "kem"]
     )
     .unwrap();
 
@@ -476,9 +521,9 @@ lazy_static::lazy_static! {
     )
     .unwrap();
 
-    pub static ref OHTTP_REPLAY_REJECTED: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_replay_rejected_total", "Total requests rejected as replays"),
-        &["network"]
+    static ref OHTTP_REPLAY_REJECTED: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_replay_rejected_total", "Total requests rejected as replays; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "kem"]
     )
     .unwrap();
 
@@ -502,69 +547,69 @@ lazy_static::lazy_static! {
     .unwrap();
 
     static ref OHTTP_REDIS_OP_TIMEOUT_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_redis_op_timeout_total", "Total Redis operation timeouts by network and operation"),
-        &["network", "operation"]
+        Opts::new("ohttp_redis_op_timeout_total", "Total Redis operation timeouts by network and operation; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "operation", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_RESPONSE_TRUNCATED_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_response_truncated_total", "Total upstream responses truncated at gateway size cap"),
-        &["network"]
+        Opts::new("ohttp_response_truncated_total", "Total upstream responses truncated at gateway size cap; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "kem"]
     )
     .unwrap();
 
     // Chunked streaming and the per-block cache.
     static ref OHTTP_CHUNKS_SENT_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_chunks_sent_total", "Sealed response chunks sent, by kind (full, flush = short chunk after a stall, final)"),
-        &["network", "kind"]
+        Opts::new("ohttp_chunks_sent_total", "Sealed response chunks sent, by kind (full, flush = short chunk after a stall, final); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "kind", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_BLOCK_CACHE_HITS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_block_cache_hits_total", "GetBlockRange blocks served from the per-block cache"),
-        &["network"]
+        Opts::new("ohttp_block_cache_hits_total", "GetBlockRange blocks served from the per-block cache; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_BLOCK_CACHE_MISSES_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_block_cache_misses_total", "GetBlockRange blocks not found in the per-block cache"),
-        &["network"]
+        Opts::new("ohttp_block_cache_misses_total", "GetBlockRange blocks not found in the per-block cache; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_UPSTREAM_BLOCKS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_upstream_blocks_total", "Blocks fetched from lightwalletd for GetBlockRange (after singleflight)"),
-        &["network"]
+        Opts::new("ohttp_upstream_blocks_total", "Blocks fetched from lightwalletd for GetBlockRange (after singleflight); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_SINGLEFLIGHT_JOINS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_singleflight_joins_total", "Upstream calls that joined an identical call already in flight, by RPC"),
-        &["network", "rpc"]
+        Opts::new("ohttp_singleflight_joins_total", "Upstream calls that joined an identical call already in flight, by RPC; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "rpc", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_UPSTREAM_CALLS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_upstream_calls_total", "Calls actually sent to lightwalletd (after caches and singleflight), by RPC"),
-        &["network", "rpc"]
+        Opts::new("ohttp_upstream_calls_total", "Calls actually sent to lightwalletd (after caches and singleflight), by RPC; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "rpc", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_BLOCK_CACHE_STALE_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_block_cache_stale_total", "Cached blocks whose hash no longer matched the chain index (dropped, refetched; with FINAL_REPAIR final ones are kept, not served, and reported)"),
-        &["network"]
+        Opts::new("ohttp_block_cache_stale_total", "Cached blocks whose hash no longer matched the chain index (dropped, refetched; with FINAL_REPAIR final ones are kept, not served, and reported); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_BLOCK_CACHE_UNVALIDATED_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_block_cache_unvalidated_total", "Cached blocks inside the index window with no index entry (not served)"),
-        &["network"]
+        Opts::new("ohttp_block_cache_unvalidated_total", "Cached blocks inside the index window with no index entry (not served); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_LOCAL_CACHE_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_local_cache_total", "Per-process in-memory LRU lookups by result (hit, miss, oversized = value over the admission cap, not inserted)"),
-        &["network", "result"]
+        Opts::new("ohttp_local_cache_total", "Per-process in-memory LRU lookups by result (hit, miss, oversized = value over the admission cap, not inserted); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "result", "kem"]
     )
     .unwrap();
 
@@ -611,8 +656,8 @@ lazy_static::lazy_static! {
     .unwrap();
 
     static ref OHTTP_BLOCK_CACHE_CONTINUITY_MISMATCH_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_block_cache_continuity_mismatch_total", "Cached blocks dropped because prevHash/hash did not chain to their neighbour"),
-        &["network"]
+        Opts::new("ohttp_block_cache_continuity_mismatch_total", "Cached blocks dropped because prevHash/hash did not chain to their neighbour; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "kem"]
     )
     .unwrap();
 
@@ -648,8 +693,8 @@ lazy_static::lazy_static! {
     .unwrap();
 
     static ref OHTTP_REPLAY_PEER_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_replay_peer_total", "Replay nonce writes to peer origins by outcome: fresh (stored), replay (nonce already there: cross-origin replay refused), replay_async (already there when replicated asynchronously: served by both origins inside the replication window), error, timeout, disconnected"),
-        &["network", "peer", "result"]
+        Opts::new("ohttp_replay_peer_total", "Replay nonce writes to peer origins by outcome: fresh (stored), replay (nonce already there: cross-origin replay refused), replay_async (already there when replicated asynchronously: served by both origins inside the replication window), error, timeout, disconnected; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (the async replication of nonces: always -)"),
+        &["network", "peer", "result", "kem"]
     )
     .unwrap();
 
@@ -697,53 +742,53 @@ lazy_static::lazy_static! {
     .unwrap();
 
     static ref OHTTP_FRESHNESS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_freshness_total", "Inner requests by freshness verdict (REPLAY_FRESHNESS): fresh, missing, malformed or stale"),
-        &["network", "result"]
+        Opts::new("ohttp_freshness_total", "Inner requests by freshness verdict (REPLAY_FRESHNESS): fresh, missing, malformed or stale; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "result", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_REPLAY_WRITE_WAIT_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_replay_write_wait_total", "WRITE replay nonces checked for replica acknowledgement (REPLAY_WRITE_WAIT_REPLICAS): result ok or failed (answered with an encrypted UNAVAILABLE)"),
-        &["network", "result"]
+        Opts::new("ohttp_replay_write_wait_total", "WRITE replay nonces checked for replica acknowledgement (REPLAY_WRITE_WAIT_REPLICAS): result ok or failed (answered with an encrypted UNAVAILABLE); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "result", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_REPLAY_LOCAL_AOF_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_replay_local_aof_total", "WRITE replay nonces held only by the local store, checked for an AOF fsync (REPLAY_LOCAL_WAITAOF_MS): result ok or failed (answered with an encrypted UNAVAILABLE)"),
-        &["network", "result"]
+        Opts::new("ohttp_replay_local_aof_total", "WRITE replay nonces held only by the local store, checked for an AOF fsync (REPLAY_LOCAL_WAITAOF_MS): result ok or failed (answered with an encrypted UNAVAILABLE); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "result", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_REPLAY_LOCAL_AOF_SECONDS: HistogramVec = HistogramVec::new(
-        prometheus::HistogramOpts::new("ohttp_replay_local_aof_seconds", "Time to get a WRITE replay nonce fsynced to the local security Redis AOF")
+        prometheus::HistogramOpts::new("ohttp_replay_local_aof_seconds", "Time to get a WRITE replay nonce fsynced to the local security Redis AOF; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request")
             .buckets(vec![0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]),
-        &["network"]
+        &["network", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_REPLAY_WRITE_WAIT_SECONDS: HistogramVec = HistogramVec::new(
-        prometheus::HistogramOpts::new("ohttp_replay_write_wait_seconds", "Time to get a WRITE replay nonce acknowledged by the security Redis replicas")
+        prometheus::HistogramOpts::new("ohttp_replay_write_wait_seconds", "Time to get a WRITE replay nonce acknowledged by the security Redis replicas; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request")
             .buckets(vec![0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25]),
-        &["network"]
+        &["network", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_REPLAY_CLASS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_replay_class_total", "Inner requests by replay-protection class (REPLAY_READ_ROUTES): read or write; only counted when replay peers are configured"),
-        &["network", "class"]
+        Opts::new("ohttp_replay_class_total", "Inner requests by replay-protection class (REPLAY_READ_ROUTES): read or write; only counted when replay peers are configured; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "class", "kem"]
     )
     .unwrap();
 
 
     static ref OHTTP_THIRD_PARTY_CACHE_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_third_party_cache_total", "Third-party answer cache lookups (THIRD_PARTY_CACHE_ROUTES) by authority and result (hit, miss)"),
-        &["network", "authority", "result"]
+        Opts::new("ohttp_third_party_cache_total", "Third-party answer cache lookups (THIRD_PARTY_CACHE_ROUTES) by authority and result (hit, miss); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "authority", "result", "kem"]
     )
     .unwrap();
 
     static ref OHTTP_THIRD_PARTY_LIMITED_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_third_party_limited_total", "Third-party upstream calls refused by the per-backend cap (THIRD_PARTY_RATE_LIMITS, inner 429)"),
-        &["network", "authority"]
+        Opts::new("ohttp_third_party_limited_total", "Third-party upstream calls refused by the per-backend cap (THIRD_PARTY_RATE_LIMITS, inner 429); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "authority", "kem"]
     )
     .unwrap();
 }
@@ -769,8 +814,8 @@ lazy_static::lazy_static! {
     .unwrap();
 
     static ref OHTTP_BLOCK_CACHE_FINAL_SUSPECTS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_block_cache_final_suspects_total", "Stored final entries found not chaining to their neighbour, or (cache tier) not named by the index: one per block range, or per entry in a lookup (reported to the repair at most every 10 s per process)"),
-        &["network"]
+        Opts::new("ohttp_block_cache_final_suspects_total", "Stored final entries found not chaining to their neighbour, or (cache tier) not named by the index: one per block range, or per entry in a lookup (reported to the repair at most every 10 s per process); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "kem"]
     )
     .unwrap();
 
@@ -1027,13 +1072,13 @@ lazy_static::lazy_static! {
 // Providers of the integrations crate that answer some requests themselves (kind coinbase).
 lazy_static::lazy_static! {
     static ref OHTTP_INTEGRATION_DENIED_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_integration_denied_total", "Requests to an integration answered without an upstream call because they were refused, by integration (the configuration file's table label) and reason (policy, disabled, invalid_request, invalid_address, stale_timestamp, invalid_signature, unexpected_body, sell_unavailable, rate_limited, clock_unavailable)"),
-        &["integration", "reason"]
+        Opts::new("ohttp_integration_denied_total", "Requests to an integration answered without an upstream call because they were refused, by integration (the configuration file's table label) and reason (policy, disabled, invalid_request, invalid_address, stale_timestamp, invalid_signature, unexpected_body, sell_unavailable, rate_limited, clock_unavailable); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["integration", "reason", "kem"]
     )
     .unwrap();
     static ref OHTTP_INTEGRATION_SIGN_FAILURES_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_integration_sign_failures_total", "Upstream calls of an integration not made because no credential could be signed (no usable key), answered 503"),
-        &["integration"]
+        Opts::new("ohttp_integration_sign_failures_total", "Upstream calls of an integration not made because no credential could be signed (no usable key), answered 503; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["integration", "kem"]
     )
     .unwrap();
 }
@@ -1355,6 +1400,17 @@ pub fn init_metrics() {
     REGISTRY
         .register(Box::new(OHTTP_REDIS_OP_TIMEOUT_TOTAL.clone()))
         .ok();
+    // These three had no labels and were exported as 0 from the start; their series per suite
+    // are too, so a query that selected them before still finds them.
+    for counter in [
+        &*OHTTP_LWD_ERRORS,
+        &*OHTTP_LWD_CONNECT_RETRIES,
+        &*OHTTP_ENCRYPT_ERRORS,
+    ] {
+        for kem in ["x25519", "mlkem1024p384", "-"] {
+            counter.with_label_values(&[kem]);
+        }
+    }
 }
 
 /// Normalize HTTP method to bounded set for metrics.
@@ -1443,40 +1499,88 @@ tokio::task_local! {
     static REQUEST_KEM: std::cell::Cell<&'static str>;
 }
 
-/// Run `f`, the handling of one Encapsulated Request, so that the request counters it records
-/// carry the `kem` label: `-` until [`set_request_kem`] names the suite. Like
-/// [`as_forwarded`], it covers the handler future only, where every request counter is recorded.
+/// Run `f`, the handling of one Encapsulated Request, so that the metrics it records carry the
+/// `kem` label: `-` until [`set_request_kem`] names the suite. It covers the handler future,
+/// also while it is dropped (tokio drops a scoped future inside its scope). The response body,
+/// polled after the handler, carries the label with [`carry_request_kem`]. Work the handler
+/// hands to a task of its own (`tokio::spawn`) is not covered: what that task records carries
+/// `-`.
 pub async fn with_request_kem<F: std::future::Future>(f: F) -> F::Output {
     REQUEST_KEM.scope(std::cell::Cell::new("-"), f).await
 }
 
 /// The request being handled was decapsulated under the suite `kem` (its metric label).
 pub fn set_request_kem(kem: &'static str) {
+    let kem = kem_label(kem);
     let _ = REQUEST_KEM.try_with(|cell| cell.set(kem));
 }
 
-fn request_kem() -> &'static str {
+/// `kem` as a label value: one of the gateway's suites, anything else `-`, so the label holds
+/// three values at most whatever a caller passes.
+fn kem_label(kem: &'static str) -> &'static str {
+    match kem {
+        "x25519" | "mlkem1024p384" => kem,
+        _ => "-",
+    }
+}
+
+/// The suite of the request being handled (`x25519`, `mlkem1024p384`), `-` before it is
+/// decapsulated or outside a request: the `kem` label of its metrics and its log lines.
+pub fn request_kem() -> &'static str {
     REQUEST_KEM.try_with(|cell| cell.get()).unwrap_or("-")
 }
 
 /// `stream` with the `kem` label of the request being handled carried into it: the response
 /// body is polled after the handler has returned (outside [`with_request_kem`]), so every
-/// counter recorded while it streams would otherwise carry `-`.
+/// metric recorded while it streams, or while it is dropped (a client that went away), would
+/// otherwise carry `-`. The suite is taken when this is called, after decapsulation: the stream
+/// itself does not name it.
 pub fn carry_request_kem<S>(stream: S) -> impl futures_util::Stream<Item = S::Item> + Send
 where
     S: futures_util::Stream + Send + 'static,
     S::Item: Send,
 {
-    use futures_util::StreamExt;
-    let kem = request_kem();
-    async_stream::stream! {
-        let mut stream = Box::pin(stream);
-        loop {
-            let next = REQUEST_KEM.scope(std::cell::Cell::new(kem), stream.next()).await;
-            match next {
-                Some(item) => yield item,
-                None => break,
+    CarryKem {
+        kem: request_kem(),
+        inner: Some(Box::pin(stream)),
+    }
+}
+
+/// See [`carry_request_kem`]: every poll of `inner`, and its drop, run with `kem` set.
+struct CarryKem<S> {
+    kem: &'static str,
+    inner: Option<std::pin::Pin<Box<S>>>,
+}
+
+impl<S: futures_util::Stream> futures_util::Stream for CarryKem<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<S::Item>> {
+        // Unpin: the stream itself is boxed.
+        let this = self.get_mut();
+        let kem = this.kem;
+        let Some(inner) = this.inner.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        let next =
+            REQUEST_KEM.sync_scope(std::cell::Cell::new(kem), || inner.as_mut().poll_next(cx));
+        if let std::task::Poll::Ready(None) = next {
+            // Ended: dropped now, inside the scope, and never polled again.
+            if let Some(inner) = this.inner.take() {
+                REQUEST_KEM.sync_scope(std::cell::Cell::new(kem), move || drop(inner));
             }
+        }
+        next
+    }
+}
+
+impl<S> Drop for CarryKem<S> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            REQUEST_KEM.sync_scope(std::cell::Cell::new(self.kem), move || drop(inner));
         }
     }
 }
@@ -1537,7 +1641,9 @@ pub fn observe_decapsulate(
 /// own answer and counts the refusal.
 pub fn record_replay_rejected(network: &str) {
     if !forwarded() {
-        OHTTP_REPLAY_REJECTED.with_label_values(&[network]).inc();
+        OHTTP_REPLAY_REJECTED
+            .with_label_values(&[network, request_kem()])
+            .inc();
     }
 }
 
@@ -1545,7 +1651,9 @@ pub fn record_replay_rejected(network: &str) {
 /// decided it, also a receiving gateway for a forwarded WRITE, whose answer the read origin
 /// streams back without looking into it.
 pub fn record_replay_rejected_sealed(network: &str) {
-    OHTTP_REPLAY_REJECTED.with_label_values(&[network]).inc();
+    OHTTP_REPLAY_REJECTED
+        .with_label_values(&[network, request_kem()])
+        .inc();
 }
 
 /// Count a request in `ohttp_requests_total`. `relay`: the name of the `RELAY_SECRETS` entry that
@@ -1583,7 +1691,8 @@ pub fn record_request_detailed(
         .inc();
 }
 
-/// Observes a request duration. `traced`: the outer request carried a valid client trace id; the
+/// Observes a request duration, labelled with the suite of the request's key (`kem`, as in
+/// `ohttp_requests_total`). `traced`: the outer request carried a valid client trace id; the
 /// duration then also goes into `ohttp_traced_request_duration_seconds`.
 pub fn record_duration(
     network: &str,
@@ -1596,7 +1705,7 @@ pub fn record_duration(
     if forwarded() {
         return;
     }
-    let labels = [network, hop, backend, rpc];
+    let labels = [network, hop, backend, rpc, request_kem()];
     OHTTP_REQUEST_DURATION_SECONDS
         .with_label_values(&labels)
         .observe(duration_secs);
@@ -1617,7 +1726,7 @@ pub fn record_in_flight_dec(network: &str) {
 
 pub fn record_upstream_error(network: &str, backend: &str, error_type: &str) {
     OHTTP_UPSTREAM_ERRORS_TOTAL
-        .with_label_values(&[network, backend, error_type])
+        .with_label_values(&[network, backend, error_type, request_kem()])
         .inc();
 }
 
@@ -1642,15 +1751,19 @@ pub fn record_decrypt_error() {
 
 /// A response chunk could not be sealed (`ohttp_encrypt_errors_total`; should stay 0).
 pub fn record_encrypt_error() {
-    OHTTP_ENCRYPT_ERRORS.inc();
+    OHTTP_ENCRYPT_ERRORS
+        .with_label_values(&[request_kem()])
+        .inc();
 }
 
 pub fn record_lwd_error() {
-    OHTTP_LWD_ERRORS.inc();
+    OHTTP_LWD_ERRORS.with_label_values(&[request_kem()]).inc();
 }
 
 pub fn record_lwd_connect_retry() {
-    OHTTP_LWD_CONNECT_RETRIES.inc();
+    OHTTP_LWD_CONNECT_RETRIES
+        .with_label_values(&[request_kem()])
+        .inc();
 }
 
 /// Normalize RPC name for metrics (bounded label set to prevent cardinality explosion).
@@ -1701,18 +1814,26 @@ pub fn record_upstream_request(
     grpc_status: &str,
     duration_secs: f64,
 ) {
+    let kem = request_kem();
     OHTTP_UPSTREAM_REQUESTS_TOTAL
-        .with_label_values(&[network, backend, rpc, &http_status.to_string(), grpc_status])
+        .with_label_values(&[
+            network,
+            backend,
+            rpc,
+            &http_status.to_string(),
+            grpc_status,
+            kem,
+        ])
         .inc();
 
     OHTTP_UPSTREAM_REQUEST_DURATION_SECONDS
-        .with_label_values(&[network, backend, rpc])
+        .with_label_values(&[network, backend, rpc, kem])
         .observe(duration_secs);
 }
 
 pub fn record_cache_request(network: &str, rpc: &str, result: &str) {
     OHTTP_CACHE_REQUESTS_TOTAL
-        .with_label_values(&[network, rpc, result])
+        .with_label_values(&[network, rpc, result, request_kem()])
         .inc();
 }
 
@@ -1724,34 +1845,37 @@ pub fn record_cache_tip_height(network: &str, height: u64) {
 
 pub fn record_lwd_shed(network: &str, class: &str) {
     OHTTP_LWD_SHED_TOTAL
-        .with_label_values(&[network, class])
+        .with_label_values(&[network, class, request_kem()])
         .inc();
 }
 
 pub fn record_lwd_permit_wait(network: &str, class: &str, wait_seconds: f64) {
+    let kem = request_kem();
     OHTTP_LWD_PERMIT_WAITED_TOTAL
-        .with_label_values(&[network, class])
+        .with_label_values(&[network, class, kem])
         .inc();
     OHTTP_LWD_PERMIT_WAIT_SECONDS
-        .with_label_values(&[network, class])
+        .with_label_values(&[network, class, kem])
         .observe(wait_seconds);
 }
 
 pub fn record_policy_denied(alias: &str) {
-    OHTTP_POLICY_DENIED_TOTAL.with_label_values(&[alias]).inc();
+    OHTTP_POLICY_DENIED_TOTAL
+        .with_label_values(&[alias, request_kem()])
+        .inc();
 }
 
 /// A request to `integration` refused without an upstream call (bounded `reason`).
 pub fn record_integration_denied(integration: &str, reason: &str) {
     OHTTP_INTEGRATION_DENIED_TOTAL
-        .with_label_values(&[integration, reason])
+        .with_label_values(&[integration, reason, request_kem()])
         .inc();
 }
 
 /// An upstream call of `integration` not made: no credential could be signed.
 pub fn record_integration_sign_failure(integration: &str) {
     OHTTP_INTEGRATION_SIGN_FAILURES_TOTAL
-        .with_label_values(&[integration])
+        .with_label_values(&[integration, request_kem()])
         .inc();
 }
 
@@ -1967,7 +2091,7 @@ pub fn record_replay_peer_connected(network: &str, peer: usize, connected: bool)
 /// label); `result`: fresh | replay | replay_async | error | timeout | disconnected.
 pub fn record_replay_peer(network: &str, peer: usize, result: &str) {
     OHTTP_REPLAY_PEER_TOTAL
-        .with_label_values(&[network, &peer.to_string(), result])
+        .with_label_values(&[network, &peer.to_string(), result, request_kem()])
         .inc();
 }
 
@@ -2007,12 +2131,14 @@ pub fn record_replay_async_dropped(network: &str, peer: usize, reason: &str) {
         .inc();
 }
 
-/// Current value of `ohttp_cache_requests_total` for one series (tests).
+/// Current value of `ohttp_cache_requests_total` for one network, rpc and result, every suite
+/// (tests).
 #[cfg(test)]
 pub(crate) fn cache_request_count(network: &str, rpc: &str, result: &str) -> u64 {
-    OHTTP_CACHE_REQUESTS_TOTAL
-        .with_label_values(&[network, rpc, result])
-        .get()
+    counter_sum(
+        &OHTTP_CACHE_REQUESTS_TOTAL,
+        &[("network", network), ("rpc", rpc), ("result", result)],
+    )
 }
 
 /// Current value of `ohttp_replay_async_dropped_total` for one series (tests).
@@ -2038,32 +2164,34 @@ pub fn record_replay_peer_consecutive_failures(network: &str, peer: usize, count
 /// `result`: fresh | missing | malformed | stale.
 pub fn record_freshness(network: &str, result: &str) {
     OHTTP_FRESHNESS_TOTAL
-        .with_label_values(&[network, result])
+        .with_label_values(&[network, result, request_kem()])
         .inc();
 }
 
 pub fn observe_replay_local_aof(network: &str, ok: bool, elapsed: std::time::Duration) {
+    let kem = request_kem();
     OHTTP_REPLAY_LOCAL_AOF_TOTAL
-        .with_label_values(&[network, if ok { "ok" } else { "failed" }])
+        .with_label_values(&[network, if ok { "ok" } else { "failed" }, kem])
         .inc();
     OHTTP_REPLAY_LOCAL_AOF_SECONDS
-        .with_label_values(&[network])
+        .with_label_values(&[network, kem])
         .observe(elapsed.as_secs_f64());
 }
 
 pub fn observe_replay_write_wait(network: &str, ok: bool, elapsed: std::time::Duration) {
+    let kem = request_kem();
     OHTTP_REPLAY_WRITE_WAIT_TOTAL
-        .with_label_values(&[network, if ok { "ok" } else { "failed" }])
+        .with_label_values(&[network, if ok { "ok" } else { "failed" }, kem])
         .inc();
     OHTTP_REPLAY_WRITE_WAIT_SECONDS
-        .with_label_values(&[network])
+        .with_label_values(&[network, kem])
         .observe(elapsed.as_secs_f64());
 }
 
 /// `class`: read | write.
 pub fn record_replay_class(network: &str, class: &str) {
     OHTTP_REPLAY_CLASS_TOTAL
-        .with_label_values(&[network, class])
+        .with_label_values(&[network, class, request_kem()])
         .inc();
 }
 
@@ -2262,10 +2390,10 @@ pub fn lwd_errors_ok(network: &str) -> bool {
     policy.healthy(ok, failed)
 }
 
-/// `reason`: timeout | error.
+/// `reason`: error (`timeout` is no longer produced).
 pub fn record_lwd_read_retry(network: &str, reason: &str) {
     OHTTP_LWD_READ_RETRIES_TOTAL
-        .with_label_values(&[network, reason])
+        .with_label_values(&[network, reason, request_kem()])
         .inc();
 }
 
@@ -2277,8 +2405,8 @@ lazy_static::lazy_static! {
     )
     .unwrap();
     static ref OHTTP_REPLAY_WRITE_FALLBACK_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_replay_write_fallback_total", "WRITE replay nonces decided at a second store (write_fallback.rs). path: short_ack (the local replica acknowledgement was short, e.g. a resync after a failover of the local store), local_unavailable (the local store gave no verdict, REPLAY_UNAVAILABLE_FALLBACK), hub_short_ack / hub_unavailable (the same for the hub of an async-reads origin), window / hub_window (the check of every WRITE at the fallback store, inside the window after startup or a disruption), check / hub_check (the same check outside the window), peer_tolerated (a peer that gave no verdict was tolerated: REPLAY_PEER_FAIL_CLOSED=0 in sync mode, REPLAY_PEER_FAIL_CLOSED_WRITES=0). result: accepted (the WRITE runs), replay (a store held the nonce: refused), unavailable (a store did not answer: the fallbacks fail closed, the checks keep the first verdict of a route on REPLAY_ONE_SIDED_WRITE_ROUTES), unacknowledged (the store's own replicas did not confirm: fail-closed), overflow (write-back queue full: fail-closed), one_sided_refused (only one store took the nonce and the route is not on REPLAY_ONE_SIDED_WRITE_ROUTES: fail-closed)"),
-        &["network", "path", "result"]
+        Opts::new("ohttp_replay_write_fallback_total", "WRITE replay nonces decided at a second store (write_fallback.rs). path: short_ack (the local replica acknowledgement was short, e.g. a resync after a failover of the local store), local_unavailable (the local store gave no verdict, REPLAY_UNAVAILABLE_FALLBACK), hub_short_ack / hub_unavailable (the same for the hub of an async-reads origin), window / hub_window (the check of every WRITE at the fallback store, inside the window after startup or a disruption), check / hub_check (the same check outside the window), peer_tolerated (a peer that gave no verdict was tolerated: REPLAY_PEER_FAIL_CLOSED=0 in sync mode, REPLAY_PEER_FAIL_CLOSED_WRITES=0). result: accepted (the WRITE runs), replay (a store held the nonce: refused), unavailable (a store did not answer: the fallbacks fail closed, the checks keep the first verdict of a route on REPLAY_ONE_SIDED_WRITE_ROUTES), unacknowledged (the store's own replicas did not confirm: fail-closed), overflow (write-back queue full: fail-closed), one_sided_refused (only one store took the nonce and the route is not on REPLAY_ONE_SIDED_WRITE_ROUTES: fail-closed); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "path", "result", "kem"]
     )
     .unwrap();
     static ref OHTTP_REPLAY_WRITE_BACK_TOTAL: IntCounterVec = IntCounterVec::new(
@@ -2295,8 +2423,8 @@ lazy_static::lazy_static! {
 
 lazy_static::lazy_static! {
     static ref OHTTP_REPLAY_READ_FALLBACK_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_replay_read_fallback_total", "READ replay nonces decided at the peer stores because the local store gave no verdict (REPLAY_UNAVAILABLE_FALLBACK). result: accepted | replay | unavailable (fail-closed)"),
-        &["network", "result"]
+        Opts::new("ohttp_replay_read_fallback_total", "READ replay nonces decided at the peer stores because the local store gave no verdict (REPLAY_UNAVAILABLE_FALLBACK). result: accepted | replay | unavailable (fail-closed); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "result", "kem"]
     )
     .unwrap();
     static ref OHTTP_REPLAY_UNAVAILABLE_FALLBACK: IntGaugeVec = IntGaugeVec::new(
@@ -2345,13 +2473,13 @@ lazy_static::lazy_static! {
     )
     .unwrap();
     static ref OHTTP_LWD_TIMEOUTS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_lwd_timeouts_total", "lightwalletd call attempts ended by a per-class deadline (a read retried on another attempt counts each attempt). class: unary | stream; phase: head (no response head in time), body (unary: the whole call), gap (stream: no frame in time)"),
-        &["network", "class", "phase"]
+        Opts::new("ohttp_lwd_timeouts_total", "lightwalletd call attempts ended by a per-class deadline (a read retried on another attempt counts each attempt). class: unary | stream | send (SendTransaction); phase: head (no response head in time), body (the call's overall deadline), gap (stream: no frame in time); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "class", "phase", "kem"]
     )
     .unwrap();
     static ref OHTTP_LWD_READ_RETRIES_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_lwd_read_retries_total", "Idempotent lightwalletd calls sent a second time (to another instance when LWD_ENDPOINTS has one) because the first attempt failed before its response head. reason: error (transport error); timeout is no longer produced (reads without a head in time are hedged, see ohttp_lwd_hedges_total)"),
-        &["network", "reason"]
+        Opts::new("ohttp_lwd_read_retries_total", "Idempotent lightwalletd calls sent a second time (to another instance when LWD_ENDPOINTS has one) because the first attempt failed before its response head. reason: error (transport error); timeout is no longer produced (reads without a head in time are hedged, see ohttp_lwd_hedges_total); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "reason", "kem"]
     )
     .unwrap();
     static ref OHTTP_HEALTHZ_LWD_ERROR_RATIO: prometheus::GaugeVec = prometheus::GaugeVec::new(
@@ -2360,8 +2488,8 @@ lazy_static::lazy_static! {
     )
     .unwrap();
     static ref OHTTP_LWD_POOL_RESETS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_lwd_pool_resets_total", "Times the pooled lightwalletd client (LWD_CONNECTION_POOL=1) was replaced after a call ran into its deadline, so that new calls open new connections"),
-        &["network"]
+        Opts::new("ohttp_lwd_pool_resets_total", "Times the pooled lightwalletd client (LWD_CONNECTION_POOL=1) was replaced after a call ran into its deadline, so that new calls open new connections; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "kem"]
     )
     .unwrap();
 }
@@ -2369,7 +2497,7 @@ lazy_static::lazy_static! {
 /// `result`: accepted | replay | unavailable.
 pub fn record_replay_read_fallback(network: &str, result: &str) {
     OHTTP_REPLAY_READ_FALLBACK_TOTAL
-        .with_label_values(&[network, result])
+        .with_label_values(&[network, result, request_kem()])
         .inc();
 }
 
@@ -2451,33 +2579,33 @@ pub fn record_permanent_write_skipped(network: &str, op: &str) {
         .inc();
 }
 
-/// `class`: unary | stream; `phase`: head | body | gap.
+/// `class`: unary | stream | send; `phase`: head | body | gap.
 pub fn record_lwd_timeout(network: &str, class: &str, phase: &str) {
     OHTTP_LWD_TIMEOUTS_TOTAL
-        .with_label_values(&[network, class, phase])
+        .with_label_values(&[network, class, phase, request_kem()])
         .inc();
 }
 
 lazy_static::lazy_static! {
     static ref OHTTP_LWD_UTXO_SPLIT_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_lwd_utxo_split_total", "GetAddressUtxos and GetAddressUtxosStream reads of more distinct addresses than lwd_utxo_split_addresses (utxo_split), by outcome: split (answered from chunks run at once), chunk_error (a chunk failed: the request failed with the first failed chunk's answer), and sent unsplit: chunk_unanswered (an instance did not answer a chunk, a transport error, or the lightwalletd concurrency limit refused one), unsplit_max_entries (maxEntries other than 0), unsplit_addresses (more addresses than 64 chunks), unsplit_body (a body that does not encode back to the same bytes), no_permit (fewer than two chunk permits free), tip_unknown (no chosen instance answered its tip), tip_moved (an instance answered another tip after the chunks, or none, or an output is above it), unmergeable (outputs of different transactions at one height in different chunks, or an answer the merge cannot read), oversize (the chunk answers went over 8 MiB, or a unary answer over 10000 outputs)"),
-        &["network", "rpc", "outcome"]
+        Opts::new("ohttp_lwd_utxo_split_total", "GetAddressUtxos and GetAddressUtxosStream reads of more distinct addresses than lwd_utxo_split_addresses (utxo_split), by outcome: split (answered from chunks run at once), chunk_error (a chunk failed: the request failed with the first failed chunk's answer), and sent unsplit: chunk_unanswered (an instance did not answer a chunk, a transport error, or the lightwalletd concurrency limit refused one), unsplit_max_entries (maxEntries other than 0), unsplit_addresses (more addresses than 64 chunks), unsplit_body (a body that does not encode back to the same bytes), no_permit (fewer than two chunk permits free), tip_unknown (no chosen instance answered its tip), tip_moved (an instance answered another tip after the chunks, or none, or an output is above it), unmergeable (outputs of different transactions at one height in different chunks, or an answer the merge cannot read), oversize (the chunk answers went over 8 MiB, or a unary answer over 10000 outputs); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "rpc", "outcome", "kem"]
     )
     .unwrap();
 }
 
 lazy_static::lazy_static! {
     static ref OHTTP_LWD_HEDGES_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_lwd_hedges_total", "Hedged lightwalletd reads (lwd_endpoints): event started (a read without a head after LWD_HEDGE_DELAY_MS was sent to another instance as well), won (the hedge's head came first), no_permit (no hedge: LWD_HEDGE_MAX_INFLIGHT hedges in flight), rate_limited (no hedge: six or more hedges in the last minute already, and one more would exceed one in ten of its hedgeable reads), loser_skipped (an instance lost its second or a later hedge in a row and is skipped for a while), loser_detached (the attempt that lost the race runs to its end in a task of its own, its answer discarded), loser_cancelled (the attempt that lost the race was cancelled: as many detached ones as LWD_HEDGE_MAX_INFLIGHT were running), loser_expired (a detached one was cut by its head deadline or by the bound on reading its body), below_ignored (the hedge of a read of a height only the first attempt's instance is known to have, sent to an instance within LWD_TIP_READ_SLACK_BLOCKS below it, answered an error head while the first attempt still ran: ignored, the call waits for the first attempt)"),
-        &["network", "event"]
+        Opts::new("ohttp_lwd_hedges_total", "Hedged lightwalletd reads (lwd_endpoints): event started (a read without a head after LWD_HEDGE_DELAY_MS was sent to another instance as well), won (the hedge's head came first), no_permit (no hedge: LWD_HEDGE_MAX_INFLIGHT hedges in flight), rate_limited (no hedge: six or more hedges in the last minute already, and one more would exceed one in ten of its hedgeable reads), loser_skipped (an instance lost its second or a later hedge in a row and is skipped for a while), loser_detached (the attempt that lost the race runs to its end in a task of its own, its answer discarded), loser_cancelled (the attempt that lost the race was cancelled: as many detached ones as LWD_HEDGE_MAX_INFLIGHT were running), loser_expired (a detached one was cut by its head deadline or by the bound on reading its body), below_ignored (the hedge of a read of a height only the first attempt's instance is known to have, sent to an instance within LWD_TIP_READ_SLACK_BLOCKS below it, answered an error head while the first attempt still ran: ignored, the call waits for the first attempt); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh; loser_expired, recorded by the detached losing attempt, is always -)"),
+        &["network", "event", "kem"]
     )
     .unwrap();
 }
 
 lazy_static::lazy_static! {
     static ref OHTTP_LWD_TIP_PICKS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_lwd_tip_picks_total", "Instances of LWD_ENDPOINTS chosen by their known tips (LWD_TIP_AWARE). attempt: first, hedge, retry. choice: at_height (among the instances known to have the height the read names; for GetLightdInfo and GetLatestTreeState, the chain follower's tip height, else above it), highest (among those with the highest known tip: a read of the tip, also to those at most LWD_TIP_READ_SLACK_BLOCKS below it, the hedge or retry of a read that names no height, a read of a height none of the instances it can go to is known to have, or the hedge of a read of one answer of a height only the first attempt's instance is known to have, to one at most LWD_TIP_READ_SLACK_BLOCKS below that height), none_at_height (attempt hedge only: not hedged, the first attempt is at an instance known to have the height, whose latest poll did not fail, and no other one is known to have it or, for a read of one answer, to be within LWD_TIP_READ_SLACK_BLOCKS below it). Choices the tips did not take part in (no known tip, the first attempt of a read that needs no height, a single candidate, every candidate qualifies) are not counted"),
-        &["network", "attempt", "choice"]
+        Opts::new("ohttp_lwd_tip_picks_total", "Instances of LWD_ENDPOINTS chosen by their known tips (LWD_TIP_AWARE). attempt: first, hedge, retry. choice: at_height (among the instances known to have the height the read names; for GetLightdInfo and GetLatestTreeState, the chain follower's tip height, else above it), highest (among those with the highest known tip: a read of the tip, also to those at most LWD_TIP_READ_SLACK_BLOCKS below it, the hedge or retry of a read that names no height, a read of a height none of the instances it can go to is known to have, or the hedge of a read of one answer of a height only the first attempt's instance is known to have, to one at most LWD_TIP_READ_SLACK_BLOCKS below that height), none_at_height (attempt hedge only: not hedged, the first attempt is at an instance known to have the height, whose latest poll did not fail, and no other one is known to have it or, for a read of one answer, to be within LWD_TIP_READ_SLACK_BLOCKS below it). Choices the tips did not take part in (no known tip, the first attempt of a read that needs no height, a single candidate, every candidate qualifies) are not counted; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "attempt", "choice", "kem"]
     )
     .unwrap();
     static ref OHTTP_LWD_TIP_POLLS_TOTAL: IntCounterVec = IntCounterVec::new(
@@ -2486,8 +2614,8 @@ lazy_static::lazy_static! {
     )
     .unwrap();
     static ref OHTTP_LWD_TIP_LEARNED_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_lwd_tip_learned_total", "Answers of an LWD_ENDPOINTS instance (LWD_TIP_AWARE) that raised its known tip between tip polls: a GetLatestBlock answer or a block of GetBlock or GetBlockRange (the chain follower's fetches included) at a height above the tip its last poll, not yet aged out, found; counted when the answer has been read"),
-        &["network"]
+        Opts::new("ohttp_lwd_tip_learned_total", "Answers of an LWD_ENDPOINTS instance (LWD_TIP_AWARE) that raised its known tip between tip polls: a GetLatestBlock answer or a block of GetBlock or GetBlockRange (the chain follower's fetches included) at a height above the tip its last poll, not yet aged out, found; counted when the answer has been read; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (the chain follower's fetches, a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "kem"]
     )
     .unwrap();
     static ref OHTTP_LWD_BACKEND_TIP_LAG_BLOCKS: IntGaugeVec = IntGaugeVec::new(
@@ -2500,29 +2628,32 @@ lazy_static::lazy_static! {
 /// `attempt`: first | hedge | retry; `choice`: at_height | highest | none_at_height.
 pub fn record_lwd_tip_pick(network: &str, attempt: &str, choice: &str) {
     OHTTP_LWD_TIP_PICKS_TOTAL
-        .with_label_values(&[network, attempt, choice])
+        .with_label_values(&[network, attempt, choice, request_kem()])
         .inc();
 }
 
 #[cfg(test)]
 pub fn lwd_tip_picks(network: &str, attempt: &str, choice: &str) -> u64 {
-    OHTTP_LWD_TIP_PICKS_TOTAL
-        .with_label_values(&[network, attempt, choice])
-        .get()
+    counter_sum(
+        &OHTTP_LWD_TIP_PICKS_TOTAL,
+        &[
+            ("network", network),
+            ("attempt", attempt),
+            ("choice", choice),
+        ],
+    )
 }
 
 /// An answer raised an instance's known tip (`lwd_endpoints::TipWitness`).
 pub fn record_lwd_tip_learned(network: &str) {
     OHTTP_LWD_TIP_LEARNED_TOTAL
-        .with_label_values(&[network])
+        .with_label_values(&[network, request_kem()])
         .inc();
 }
 
 #[cfg(test)]
 pub fn lwd_tip_learned(network: &str) -> u64 {
-    OHTTP_LWD_TIP_LEARNED_TOTAL
-        .with_label_values(&[network])
-        .get()
+    counter_sum(&OHTTP_LWD_TIP_LEARNED_TOTAL, &[("network", network)])
 }
 
 /// `result`: ok | failed.
@@ -2588,8 +2719,8 @@ pub fn lwd_backend_tip_lag(network: &str, position: usize) -> Option<i64> {
 
 lazy_static::lazy_static! {
     static ref OHTTP_LWD_UNSENT_RETRIES_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_lwd_unsent_retries_total", "Calls sent a second time, on a new connection, because the first connection ended before the request was written to it (the HTTP client returned the request unsent). call: send (SendTransaction), other (any other call that has no read retry). Reads of the gateway's own lightwalletd retried for the same reason count in ohttp_lwd_read_retries_total"),
-        &["network", "call"]
+        Opts::new("ohttp_lwd_unsent_retries_total", "Calls sent a second time, on a new connection, because the first connection ended before the request was written to it (the HTTP client returned the request unsent). call: send (SendTransaction), other (any other call that has no read retry). Reads of the gateway's own lightwalletd retried for the same reason count in ohttp_lwd_read_retries_total; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "call", "kem"]
     )
     .unwrap();
     static ref OHTTP_CHAIN_TIP_AT_REWRITES_TOTAL: IntCounterVec = IntCounterVec::new(
@@ -2607,15 +2738,16 @@ lazy_static::lazy_static! {
 /// `call`: send | other.
 pub fn record_lwd_unsent_retry(network: &str, call: &str) {
     OHTTP_LWD_UNSENT_RETRIES_TOTAL
-        .with_label_values(&[network, call])
+        .with_label_values(&[network, call, request_kem()])
         .inc();
 }
 
 #[cfg(test)]
 pub fn lwd_unsent_retries(network: &str, call: &str) -> u64 {
-    OHTTP_LWD_UNSENT_RETRIES_TOTAL
-        .with_label_values(&[network, call])
-        .get()
+    counter_sum(
+        &OHTTP_LWD_UNSENT_RETRIES_TOTAL,
+        &[("network", network), ("call", call)],
+    )
 }
 
 pub fn record_chain_tip_at_rewrite(network: &str) {
@@ -2646,60 +2778,60 @@ pub(crate) fn chain_tip_stamp_lost(network: &str) -> u64 {
 
 lazy_static::lazy_static! {
     static ref OHTTP_LWD_MEMPOOL_NO_HEAD_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_lwd_mempool_no_head_total", "GetMempoolStream calls to lightwalletd that got no response head within their deadline and were ended cleanly (an empty mempool, or an instance that does not answer)"),
-        &["network"]
+        Opts::new("ohttp_lwd_mempool_no_head_total", "GetMempoolStream calls to lightwalletd that got no response head within their deadline and were ended cleanly (an empty mempool, or an instance that does not answer); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "kem"]
     )
     .unwrap();
 }
 
 lazy_static::lazy_static! {
     static ref OHTTP_CACHE_TIP_MISMATCH_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_cache_tip_mismatch_total", "Tip-scoped answers not at the tip of their key: phase store (a GetLightdInfo or GetLatestTreeState answer that names another position: not cached), store_behind (an answer without a chain position from an instance whose known tip is below the tip of its key: not cached; for GetSubtreeRoots also an end of the per-entry list not remembered), lookup (a stored entry deleted and fetched again; the request counts as a miss in ohttp_cache_requests_total)"),
-        &["network", "rpc", "phase"]
+        Opts::new("ohttp_cache_tip_mismatch_total", "Tip-scoped answers not at the tip of their key: phase store (a GetLightdInfo or GetLatestTreeState answer that names another position: not cached), store_behind (an answer without a chain position from an instance whose known tip is below the tip of its key: not cached; for GetSubtreeRoots also an end of the per-entry list not remembered), lookup (a stored entry deleted and fetched again; the request counts as a miss in ohttp_cache_requests_total); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)"),
+        &["network", "rpc", "phase", "kem"]
     )
     .unwrap();
 }
 
-/// `phase`: store | lookup.
+/// `phase`: store | store_behind | lookup.
 pub fn record_cache_tip_mismatch(network: &str, rpc: &str, phase: &str) {
     OHTTP_CACHE_TIP_MISMATCH_TOTAL
-        .with_label_values(&[network, rpc, phase])
+        .with_label_values(&[network, rpc, phase, request_kem()])
         .inc();
 }
 
 #[cfg(test)]
 pub fn cache_tip_mismatches(network: &str, rpc: &str, phase: &str) -> u64 {
-    OHTTP_CACHE_TIP_MISMATCH_TOTAL
-        .with_label_values(&[network, rpc, phase])
-        .get()
+    counter_sum(
+        &OHTTP_CACHE_TIP_MISMATCH_TOTAL,
+        &[("network", network), ("rpc", rpc), ("phase", phase)],
+    )
 }
 
 pub fn record_lwd_mempool_no_head(network: &str) {
     OHTTP_LWD_MEMPOOL_NO_HEAD_TOTAL
-        .with_label_values(&[network])
+        .with_label_values(&[network, request_kem()])
         .inc();
 }
 
 #[cfg(test)]
 pub fn lwd_mempool_no_head(network: &str) -> u64 {
-    OHTTP_LWD_MEMPOOL_NO_HEAD_TOTAL
-        .with_label_values(&[network])
-        .get()
+    counter_sum(&OHTTP_LWD_MEMPOOL_NO_HEAD_TOTAL, &[("network", network)])
 }
 
 /// `event`: started | won | no_permit | rate_limited | loser_skipped | loser_detached |
 /// loser_cancelled | loser_expired.
 pub fn record_lwd_hedge(network: &str, event: &str) {
     OHTTP_LWD_HEDGES_TOTAL
-        .with_label_values(&[network, event])
+        .with_label_values(&[network, event, request_kem()])
         .inc();
 }
 
 #[cfg(test)]
 pub fn lwd_timeouts(network: &str, class: &str, phase: &str) -> u64 {
-    OHTTP_LWD_TIMEOUTS_TOTAL
-        .with_label_values(&[network, class, phase])
-        .get()
+    counter_sum(
+        &OHTTP_LWD_TIMEOUTS_TOTAL,
+        &[("network", network), ("class", class), ("phase", phase)],
+    )
 }
 
 /// (ok, failed) calls to the own lightwalletd recorded for `network` in the last minute.
@@ -2713,14 +2845,15 @@ pub fn lwd_call_totals(network: &str) -> (u64, u64) {
 
 #[cfg(test)]
 pub fn lwd_hedges(network: &str, event: &str) -> u64 {
-    OHTTP_LWD_HEDGES_TOTAL
-        .with_label_values(&[network, event])
-        .get()
+    counter_sum(
+        &OHTTP_LWD_HEDGES_TOTAL,
+        &[("network", network), ("event", event)],
+    )
 }
 
 pub fn record_lwd_pool_reset(network: &str) {
     OHTTP_LWD_POOL_RESETS_TOTAL
-        .with_label_values(&[network])
+        .with_label_values(&[network, request_kem()])
         .inc();
 }
 
@@ -2729,7 +2862,7 @@ pub fn record_lwd_pool_reset(network: &str) {
 /// unacknowledged | overflow | one_sided_refused.
 pub fn record_replay_write_fallback(network: &str, path: &str, result: &str) {
     OHTTP_REPLAY_WRITE_FALLBACK_TOTAL
-        .with_label_values(&[network, path, result])
+        .with_label_values(&[network, path, result, request_kem()])
         .inc();
 }
 
@@ -2756,49 +2889,49 @@ pub fn record_store_reconnect(network: &str, store: &str, reason: &str) {
 
 pub fn record_cache_redis_timeout(network: &str, operation: &str) {
     OHTTP_REDIS_OP_TIMEOUT_TOTAL
-        .with_label_values(&[network, operation])
+        .with_label_values(&[network, operation, request_kem()])
         .inc();
 }
 
 pub fn record_response_truncated(network: &str) {
     OHTTP_RESPONSE_TRUNCATED_TOTAL
-        .with_label_values(&[network])
+        .with_label_values(&[network, request_kem()])
         .inc();
 }
 
 pub fn record_chunk_sent(network: &str, kind: &str) {
     OHTTP_CHUNKS_SENT_TOTAL
-        .with_label_values(&[network, kind])
+        .with_label_values(&[network, kind, request_kem()])
         .inc();
 }
 
 pub fn record_block_cache_hits(network: &str, n: u64) {
     OHTTP_BLOCK_CACHE_HITS_TOTAL
-        .with_label_values(&[network])
+        .with_label_values(&[network, request_kem()])
         .inc_by(n);
 }
 
 pub fn record_block_cache_misses(network: &str, n: u64) {
     OHTTP_BLOCK_CACHE_MISSES_TOTAL
-        .with_label_values(&[network])
+        .with_label_values(&[network, request_kem()])
         .inc_by(n);
 }
 
 pub fn record_upstream_blocks(network: &str, n: u64) {
     OHTTP_UPSTREAM_BLOCKS_TOTAL
-        .with_label_values(&[network])
+        .with_label_values(&[network, request_kem()])
         .inc_by(n);
 }
 
 pub fn record_singleflight_join(network: &str, rpc: &str) {
     OHTTP_SINGLEFLIGHT_JOINS_TOTAL
-        .with_label_values(&[network, rpc])
+        .with_label_values(&[network, rpc, request_kem()])
         .inc();
 }
 
 pub fn record_upstream_call(network: &str, rpc: &str) {
     OHTTP_UPSTREAM_CALLS_TOTAL
-        .with_label_values(&[network, rpc])
+        .with_label_values(&[network, rpc, request_kem()])
         .inc();
 }
 
@@ -2807,7 +2940,7 @@ pub fn record_upstream_call(network: &str, rpc: &str) {
 pub fn record_upstream_calls(network: &str, rpc: &str, n: usize) {
     if n > 0 {
         OHTTP_UPSTREAM_CALLS_TOTAL
-            .with_label_values(&[network, rpc])
+            .with_label_values(&[network, rpc, request_kem()])
             .inc_by(n as u64);
     }
 }
@@ -2815,39 +2948,40 @@ pub fn record_upstream_calls(network: &str, rpc: &str, n: usize) {
 /// A many-address UTXO read and what the split did with it (`ohttp_lwd_utxo_split_total`).
 pub fn record_lwd_utxo_split(network: &str, rpc: &str, outcome: &str) {
     OHTTP_LWD_UTXO_SPLIT_TOTAL
-        .with_label_values(&[network, rpc, outcome])
+        .with_label_values(&[network, rpc, outcome, request_kem()])
         .inc();
 }
 
 /// For tests: `ohttp_lwd_utxo_split_total` of one outcome.
 #[cfg(test)]
 pub fn lwd_utxo_split_count(network: &str, rpc: &str, outcome: &str) -> u64 {
-    OHTTP_LWD_UTXO_SPLIT_TOTAL
-        .with_label_values(&[network, rpc, outcome])
-        .get()
+    counter_sum(
+        &OHTTP_LWD_UTXO_SPLIT_TOTAL,
+        &[("network", network), ("rpc", rpc), ("outcome", outcome)],
+    )
 }
 
 pub fn record_block_cache_stale(network: &str) {
     OHTTP_BLOCK_CACHE_STALE_TOTAL
-        .with_label_values(&[network])
+        .with_label_values(&[network, request_kem()])
         .inc();
 }
 
 pub fn record_block_cache_unvalidated(network: &str) {
     OHTTP_BLOCK_CACHE_UNVALIDATED_TOTAL
-        .with_label_values(&[network])
+        .with_label_values(&[network, request_kem()])
         .inc();
 }
 
 pub fn record_local_cache(network: &str, hit: bool) {
     OHTTP_LOCAL_CACHE_TOTAL
-        .with_label_values(&[network, if hit { "hit" } else { "miss" }])
+        .with_label_values(&[network, if hit { "hit" } else { "miss" }, request_kem()])
         .inc();
 }
 
 pub fn record_local_cache_oversized(network: &str) {
     OHTTP_LOCAL_CACHE_TOTAL
-        .with_label_values(&[network, "oversized"])
+        .with_label_values(&[network, "oversized", request_kem()])
         .inc();
 }
 
@@ -2903,7 +3037,7 @@ pub fn record_mempool_upstream_ended(network: &str, reason: &str) {
 
 pub fn record_block_cache_continuity_mismatch(network: &str) {
     OHTTP_BLOCK_CACHE_CONTINUITY_MISMATCH_TOTAL
-        .with_label_values(&[network])
+        .with_label_values(&[network, request_kem()])
         .inc();
 }
 
@@ -2935,9 +3069,10 @@ pub fn deep_reorg_count(network: &str) -> u64 {
 /// The value of `ohttp_redis_op_timeout_total` (tests).
 #[cfg(test)]
 pub fn redis_op_timeout_count(network: &str, operation: &str) -> u64 {
-    OHTTP_REDIS_OP_TIMEOUT_TOTAL
-        .with_label_values(&[network, operation])
-        .get()
+    counter_sum(
+        &OHTTP_REDIS_OP_TIMEOUT_TOTAL,
+        &[("network", network), ("operation", operation)],
+    )
 }
 
 /// The value of `ohttp_final_repair_total` (tests).
@@ -2993,7 +3128,7 @@ pub fn record_deep_reorg(network: &str) {
 
 pub fn record_final_suspect(network: &str) {
     OHTTP_BLOCK_CACHE_FINAL_SUSPECTS_TOTAL
-        .with_label_values(&[network])
+        .with_label_values(&[network, request_kem()])
         .inc();
 }
 
@@ -3046,7 +3181,7 @@ pub fn record_local_cache_flush(network: &str) {
 
 pub fn record_third_party_cache(network: &str, authority: &str, result: &str) {
     OHTTP_THIRD_PARTY_CACHE_TOTAL
-        .with_label_values(&[network, authority, result])
+        .with_label_values(&[network, authority, result, request_kem()])
         .inc();
 }
 
@@ -3282,7 +3417,7 @@ pub fn add_query_value_source_skipped(network: &str, source: &str, skipped: u64)
 
 pub fn record_third_party_limited(network: &str, authority: &str) {
     OHTTP_THIRD_PARTY_LIMITED_TOTAL
-        .with_label_values(&[network, authority])
+        .with_label_values(&[network, authority, request_kem()])
         .inc();
 }
 
@@ -3322,6 +3457,175 @@ mod tests {
         assert_eq!(count("-"), 1);
     }
 
+    /// A handler dropped before it finished (a client that went away) records what its drop
+    /// records under the request's suite: tokio drops a scoped future inside its scope.
+    #[tokio::test]
+    async fn the_kem_label_reaches_the_drop_of_the_handler() {
+        use futures_util::FutureExt;
+        super::init_metrics();
+        let net = "kem-handler-drop-test";
+        struct OnDrop(&'static str);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                super::record_cache_request(self.0, "GetLightdInfo", "hit");
+            }
+        }
+        let mut handler = Box::pin(super::with_request_kem(async {
+            super::set_request_kem("mlkem1024p384");
+            let _guard = OnDrop(net);
+            std::future::pending::<()>().await;
+        }));
+        assert!((&mut handler).now_or_never().is_none());
+        drop(handler);
+        let count = |kem: &str| {
+            super::counter_sum(
+                &super::OHTTP_CACHE_REQUESTS_TOTAL,
+                &[("network", net), ("kem", kem)],
+            )
+        };
+        assert_eq!(count("mlkem1024p384"), 1);
+        assert_eq!(count("-"), 0);
+    }
+
+    /// The three counters that had no labels: every suite's series is exported from the start
+    /// (created by `init_metrics`), and a count goes to the request's suite.
+    #[tokio::test]
+    async fn the_formerly_unlabelled_counters_exist_per_suite() {
+        super::init_metrics();
+        let names = [
+            "ohttp_lwd_errors_total",
+            "ohttp_lwd_connect_retries_total",
+            "ohttp_encrypt_errors_total",
+        ];
+        let value = |name: &str, kem: &str| -> Option<f64> {
+            super::REGISTRY
+                .gather()
+                .iter()
+                .find(|f| f.get_name() == name)
+                .and_then(|f| {
+                    f.get_metric()
+                        .iter()
+                        .find(|m| super::label_value(m, "kem").as_deref() == Some(kem))
+                        .map(|m| m.get_counter().get_value())
+                })
+        };
+        for name in names {
+            for kem in ["x25519", "mlkem1024p384", "-"] {
+                assert!(value(name, kem).is_some(), "{name} {kem}");
+            }
+        }
+        // Shared by every test: compare before and after.
+        let before: Vec<f64> = names
+            .iter()
+            .map(|n| value(n, "mlkem1024p384").unwrap())
+            .collect();
+        super::with_request_kem(async {
+            super::set_request_kem("mlkem1024p384");
+            super::record_lwd_error();
+            super::record_lwd_connect_retry();
+            super::record_encrypt_error();
+        })
+        .await;
+        for (name, before) in names.iter().zip(before) {
+            assert!(
+                value(name, "mlkem1024p384").unwrap() >= before + 1.0,
+                "{name}"
+            );
+        }
+    }
+
+    /// Only the gateway's suites become label values; anything else is `-`, also when passed to
+    /// `record_send_tx_result` directly.
+    #[tokio::test]
+    async fn an_unknown_suite_is_labelled_dash() {
+        super::init_metrics();
+        let kem = super::with_request_kem(async {
+            super::set_request_kem("x448");
+            super::request_kem()
+        })
+        .await;
+        assert_eq!(kem, "-");
+        let net = "kem-unknown-test";
+        super::record_send_tx_result(net, "relay-x", "x448", "accepted");
+        assert_eq!(
+            super::send_tx_results_of_kem(net, "relay-x", "-", "accepted"),
+            1
+        );
+        assert_eq!(super::send_tx_results(net, "relay-x", "accepted"), 1);
+    }
+
+    /// A carried stream that has ended answers `None` again without polling the inner stream.
+    #[tokio::test]
+    async fn a_carried_stream_is_fused_once_it_ends() {
+        use futures_util::StreamExt;
+        // One item, then the end; polled after its end, it panics.
+        let mut polls = 0;
+        let inner = futures_util::stream::poll_fn(move |_| {
+            polls += 1;
+            match polls {
+                1 => std::task::Poll::Ready(Some(1)),
+                2 => std::task::Poll::Ready(None),
+                _ => panic!("polled after its end"),
+            }
+        });
+        let mut stream = Box::pin(super::carry_request_kem(inner));
+        assert_eq!(stream.next().await, Some(1));
+        assert_eq!(stream.next().await, None);
+        assert_eq!(stream.next().await, None);
+    }
+
+    /// A response body dropped unpolled, after the handler has returned (a client that went
+    /// away), records what its drop records under the request's suite.
+    #[tokio::test]
+    async fn the_kem_label_reaches_the_drop_of_the_response_stream() {
+        super::init_metrics();
+        let net = "kem-stream-drop-test";
+        struct OnDrop(&'static str);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                super::record_cache_request(self.0, "GetLightdInfo", "hit");
+            }
+        }
+        let stream = super::with_request_kem(async {
+            super::set_request_kem("mlkem1024p384");
+            let guard = OnDrop(net);
+            super::carry_request_kem(async_stream::stream! {
+                let _guard = guard;
+                yield 0;
+            })
+        })
+        .await;
+        drop(stream);
+        let count = |kem: &str| {
+            super::counter_sum(
+                &super::OHTTP_CACHE_REQUESTS_TOTAL,
+                &[("network", net), ("kem", kem)],
+            )
+        };
+        assert_eq!(count("mlkem1024p384"), 1);
+        assert_eq!(count("-"), 0);
+        // Polled once (an item sent, the body not ended), then dropped: the same.
+        let mut stream = Box::pin(
+            super::with_request_kem(async {
+                super::set_request_kem("x25519");
+                let guard = OnDrop(net);
+                super::carry_request_kem(async_stream::stream! {
+                    let _guard = guard;
+                    yield 0;
+                    yield 1;
+                })
+            })
+            .await,
+        );
+        {
+            use futures_util::StreamExt;
+            assert_eq!(stream.next().await, Some(0));
+        }
+        drop(stream);
+        assert_eq!(count("x25519"), 1);
+        assert_eq!(count("-"), 0);
+    }
+
     #[test]
     fn write_stages_are_counted_by_stage_and_result() {
         init_metrics();
@@ -3359,7 +3663,10 @@ mod tests {
             .map(|l| l.get_name().to_string())
             .collect();
         labels.sort();
-        assert_eq!(labels, ["backend", "network", "result", "rpc", "stage"]);
+        assert_eq!(
+            labels,
+            ["backend", "kem", "network", "result", "rpc", "stage"]
+        );
         // The stages other than `forward` carry no backend or operation (empty labels).
         assert_eq!(
             write_stage_samples(&[
@@ -3750,7 +4057,7 @@ mod tests {
             false,
         );
         OHTTP_UPSTREAM_REQUEST_DURATION_SECONDS
-            .with_label_values(&["buckets-test", "lwd", "SendTransaction"])
+            .with_label_values(&["buckets-test", "lwd", "SendTransaction", "-"])
             .observe(0.4);
 
         let families = REGISTRY.gather();
@@ -3853,6 +4160,246 @@ mod tests {
             1
         );
         assert!(series("ohttp_traced_request_duration_seconds", "untraced").is_none());
+    }
+
+    /// Every per-request counter and histogram recorded while a request is handled carries the
+    /// suite of its key; recorded outside a request (a background task), `-`.
+    #[tokio::test]
+    async fn per_request_metrics_carry_the_kem_label() {
+        init_metrics();
+        let net = "per-request-kem-test";
+        let record = || {
+            record_upstream_request(net, "lwd", "GetLightdInfo", 200, "0", 0.01);
+            record_upstream_error(net, "lwd", "request_failed");
+            record_cache_request(net, "GetLightdInfo", "hit");
+            record_third_party_cache(net, "kem.example", "hit");
+            record_third_party_limited(net, "kem.example");
+            record_policy_denied("kem-alias.example");
+            record_integration_denied("kem-integration", "policy");
+            record_integration_sign_failure("kem-integration");
+            record_write_forward(net, "answered");
+            observe_write_stage(
+                net,
+                WriteStage::Local,
+                "new",
+                std::time::Duration::from_millis(1),
+            );
+            observe_forward_stage(
+                net,
+                "answered",
+                "lwd",
+                "SendTransaction",
+                std::time::Duration::from_millis(1),
+            );
+            record_lwd_shed(net, "heavy");
+            record_lwd_permit_wait(net, "general", 0.01);
+            record_replay_rejected_sealed(net);
+            record_freshness(net, "fresh");
+            record_replay_class(net, "write");
+            record_response_truncated(net);
+            record_chunk_sent(net, "full");
+            record_send_tx_result(net, "relay-a", request_kem(), "accepted");
+            record_duration(net, "ohttp", "lwd", "SendTransaction", 0.01, true);
+            record_hub_check_path(net, "main");
+            observe_replay_write_wait(net, true, std::time::Duration::from_millis(1));
+            observe_replay_local_aof(net, true, std::time::Duration::from_millis(1));
+            record_singleflight_join(net, "GetLightdInfo");
+            record_local_cache(net, true);
+            record_cache_tip_mismatch(net, "GetLightdInfo", "lookup");
+            record_replay_peer(net, 0, "fresh");
+            record_replay_write_fallback(net, "hub_check", "accepted");
+            record_replay_read_fallback(net, "accepted");
+            record_replay_wait_saturated(net, "local");
+            record_cache_redis_timeout(net, "get");
+            record_lwd_timeout(net, "unary", "head");
+            record_lwd_unsent_retry(net, "send");
+            record_lwd_read_retry(net, "error");
+            record_lwd_hedge(net, "started");
+            record_lwd_utxo_split(net, "GetAddressUtxos", "split");
+            record_upstream_call(net, "GetLightdInfo");
+            record_block_cache_hits(net, 1);
+            record_block_cache_misses(net, 1);
+            record_upstream_blocks(net, 1);
+            record_lwd_tip_pick(net, "first", "at_height");
+            record_lwd_mempool_no_head(net);
+            record_lwd_pool_reset(net);
+            record_block_cache_stale(net);
+            record_block_cache_unvalidated(net);
+            record_block_cache_continuity_mismatch(net);
+            record_lwd_tip_learned(net);
+            record_final_suspect(net);
+        };
+        for kem in ["x25519", "mlkem1024p384"] {
+            with_request_kem(async {
+                set_request_kem(kem);
+                record();
+            })
+            .await;
+        }
+        record();
+        // (name, labels identifying this test's series)
+        let cases: [(&str, (&str, &str)); 52] = [
+            ("ohttp_upstream_requests_total", ("network", net)),
+            ("ohttp_upstream_request_duration_seconds", ("network", net)),
+            ("ohttp_upstream_errors_total", ("network", net)),
+            ("ohttp_cache_requests_total", ("network", net)),
+            ("ohttp_third_party_cache_total", ("network", net)),
+            ("ohttp_third_party_limited_total", ("network", net)),
+            ("ohttp_policy_denied_total", ("alias", "kem-alias.example")),
+            (
+                "ohttp_integration_denied_total",
+                ("integration", "kem-integration"),
+            ),
+            (
+                "ohttp_integration_sign_failures_total",
+                ("integration", "kem-integration"),
+            ),
+            ("ohttp_write_forward_total", ("network", net)),
+            ("ohttp_write_stage_duration_seconds", ("network", net)),
+            ("ohttp_lwd_shed_total", ("network", net)),
+            ("ohttp_lwd_permit_waited_total", ("network", net)),
+            ("ohttp_lwd_permit_wait_seconds", ("network", net)),
+            ("ohttp_replay_rejected_total", ("network", net)),
+            ("ohttp_freshness_total", ("network", net)),
+            ("ohttp_replay_class_total", ("network", net)),
+            ("ohttp_response_truncated_total", ("network", net)),
+            ("ohttp_chunks_sent_total", ("network", net)),
+            ("ohttp_replay_hub_check_total", ("network", net)),
+            ("ohttp_replay_write_wait_total", ("network", net)),
+            ("ohttp_replay_write_wait_seconds", ("network", net)),
+            ("ohttp_replay_local_aof_total", ("network", net)),
+            ("ohttp_replay_local_aof_seconds", ("network", net)),
+            ("ohttp_singleflight_joins_total", ("network", net)),
+            ("ohttp_local_cache_total", ("network", net)),
+            ("ohttp_cache_tip_mismatch_total", ("network", net)),
+            ("ohttp_send_tx_results_total", ("network", net)),
+            ("ohttp_request_duration_seconds", ("network", net)),
+            ("ohttp_traced_request_duration_seconds", ("network", net)),
+            ("ohttp_replay_peer_total", ("network", net)),
+            ("ohttp_replay_write_fallback_total", ("network", net)),
+            ("ohttp_replay_read_fallback_total", ("network", net)),
+            ("ohttp_replay_wait_saturated_total", ("network", net)),
+            ("ohttp_redis_op_timeout_total", ("network", net)),
+            ("ohttp_lwd_timeouts_total", ("network", net)),
+            ("ohttp_lwd_unsent_retries_total", ("network", net)),
+            ("ohttp_lwd_read_retries_total", ("network", net)),
+            ("ohttp_lwd_hedges_total", ("network", net)),
+            ("ohttp_lwd_utxo_split_total", ("network", net)),
+            ("ohttp_upstream_calls_total", ("network", net)),
+            ("ohttp_block_cache_hits_total", ("network", net)),
+            ("ohttp_block_cache_misses_total", ("network", net)),
+            ("ohttp_upstream_blocks_total", ("network", net)),
+            ("ohttp_lwd_tip_picks_total", ("network", net)),
+            ("ohttp_lwd_mempool_no_head_total", ("network", net)),
+            ("ohttp_lwd_pool_resets_total", ("network", net)),
+            ("ohttp_block_cache_stale_total", ("network", net)),
+            ("ohttp_block_cache_unvalidated_total", ("network", net)),
+            (
+                "ohttp_block_cache_continuity_mismatch_total",
+                ("network", net),
+            ),
+            ("ohttp_lwd_tip_learned_total", ("network", net)),
+            ("ohttp_block_cache_final_suspects_total", ("network", net)),
+        ];
+        let families = REGISTRY.gather();
+        for (name, (label, value)) in cases {
+            let family = families
+                .iter()
+                .find(|f| f.get_name() == name)
+                .unwrap_or_else(|| panic!("{name} not registered"));
+            let count = |kem: &str| -> u64 {
+                family
+                    .get_metric()
+                    .iter()
+                    .filter(|m| {
+                        label_value(m, label).as_deref() == Some(value)
+                            && label_value(m, "kem").as_deref() == Some(kem)
+                    })
+                    .map(|m| {
+                        if m.has_histogram() {
+                            m.get_histogram().get_sample_count()
+                        } else {
+                            m.get_counter().get_value() as u64
+                        }
+                    })
+                    .sum()
+            };
+            // The write stage histogram: two observations (local, forward) per request.
+            let per = if name == "ohttp_write_stage_duration_seconds" {
+                2
+            } else {
+                1
+            };
+            for kem in ["x25519", "mlkem1024p384", "-"] {
+                assert_eq!(count(kem), per, "{name} {kem}");
+            }
+            // Bounded: these three values and nothing else.
+            assert_eq!(
+                family
+                    .get_metric()
+                    .iter()
+                    .filter(|m| label_value(m, label).as_deref() == Some(value))
+                    .filter_map(|m| label_value(m, "kem"))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                3,
+                "{name}"
+            );
+            assert!(
+                family
+                    .get_metric()
+                    .iter()
+                    .filter(|m| label_value(m, label).as_deref() == Some(value))
+                    .all(|m| matches!(
+                        label_value(m, "kem").as_deref(),
+                        Some("x25519" | "mlkem1024p384" | "-")
+                    )),
+                "{name}"
+            );
+        }
+    }
+
+    /// A request duration carries the suite of the request's key, in both histograms; outside a
+    /// request (or before decapsulation) it is `-`.
+    #[tokio::test]
+    async fn request_durations_carry_the_kem_label() {
+        init_metrics();
+        let net = "duration-kem-test";
+        for kem in ["x25519", "mlkem1024p384"] {
+            with_request_kem(async {
+                set_request_kem(kem);
+                record_duration(net, "ohttp", "lwd", "SendTransaction", 0.2, true);
+            })
+            .await;
+        }
+        record_duration(net, "ohttp", "lwd", "SendTransaction", 0.2, false);
+        let families = REGISTRY.gather();
+        for (name, expected) in [
+            (
+                "ohttp_request_duration_seconds",
+                vec!["-", "mlkem1024p384", "x25519"],
+            ),
+            (
+                "ohttp_traced_request_duration_seconds",
+                vec!["mlkem1024p384", "x25519"],
+            ),
+        ] {
+            let mut kems: Vec<String> = families
+                .iter()
+                .find(|f| f.get_name() == name)
+                .unwrap_or_else(|| panic!("{name} not registered"))
+                .get_metric()
+                .iter()
+                .filter(|m| label_value(m, "network").as_deref() == Some(net))
+                .inspect(|m| {
+                    assert_eq!(label_value(m, "rpc").as_deref(), Some("SendTransaction"));
+                    assert_eq!(m.get_histogram().get_sample_count(), 1, "{name}");
+                })
+                .filter_map(|m| label_value(m, "kem"))
+                .collect();
+            kems.sort();
+            assert_eq!(kems, expected, "{name}");
+        }
     }
 
     #[test]
@@ -4195,8 +4742,8 @@ lazy_static::lazy_static! {
     )
     .unwrap();
     static ref OHTTP_REPLAY_WAIT_SATURATED_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_replay_wait_saturated_total", "WRITE replay nonces whose replica wait found every dedicated WAIT connection of the store busy for the whole wait budget (REPLAY_WAIT_CONNS): decided as a short acknowledgement after a SET XX found the nonce. store: local | peer"),
-        &["network", "store"]
+        Opts::new("ohttp_replay_wait_saturated_total", "WRITE replay nonces whose replica wait found every dedicated WAIT connection of the store busy for the whole wait budget (REPLAY_WAIT_CONNS): decided as a short acknowledgement after a SET XX found the nonce. store: local | peer; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
+        &["network", "store", "kem"]
     )
     .unwrap();
 }
@@ -4204,7 +4751,7 @@ lazy_static::lazy_static! {
 /// `store`: local | peer.
 pub fn record_replay_wait_saturated(network: &str, store: &str) {
     OHTTP_REPLAY_WAIT_SATURATED_TOTAL
-        .with_label_values(&[network, store])
+        .with_label_values(&[network, store, request_kem()])
         .inc();
 }
 /// How often one kind of store warning (`warn_due`) is logged per network and process.

@@ -19,7 +19,7 @@ Every hop mints its own id; no id is trusted across a hop boundary.
 | `relay` | the gateway | Name of the `RELAY_SECRET` entry that authenticated the request (`relay-<n>` for a bare entry, `-` without relay authentication). |
 | `origin` | the gateway | `ORIGIN_ID`, or `-`. |
 | `network` | the gateway | `NETWORK`. |
-| `hop` | the gateway | `ohttp` (the outer exchange), `lwd` (lightwalletd), `upstream` (a third-party backend). |
+| `hop` | the gateway | `ohttp` (the outer exchange), `lwd` (lightwalletd), `upstream` (a third-party backend), `gateway` (an answer of the gateway itself). |
 
 The relay id is untrusted input: it is accepted only if it matches
 `^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`, is never forwarded upstream or echoed to the client, and
@@ -35,15 +35,24 @@ with the client address) on the relay id after the fact.
 
 | Message | Fields beyond the ids |
 |---|---|
-| `Gateway received OHTTP request` | `bytes_in` |
-| `Serving lightwalletd request` | `method`, `path`, `route`, `grpc_status`, `bytes_out`, `duration_ms` |
-| `Streaming lightwalletd request` / `Lightwalletd response ended` | `route`, `grpc_status`, `outcome`, `bytes_out`, `duration_ms` |
-| `Serving third-party request` | `method`, `path` (the policy pattern that admitted it, not the concrete path or query), `status`, `bytes_out`, `duration_ms` |
-| `Forwarding to backend (streaming)` | `backend`, `method`, `path` (third-party: the policy pattern) |
+| `Gateway received OHTTP request` | `bytes_in`, `kem` (always `-`: it precedes decapsulation) |
+| `Serving lightwalletd request` | `method`, `path`, `route`, `grpc_status`, `bytes_out`, `duration_ms`, `kem` |
+| `Streaming lightwalletd request` / `Lightwalletd response ended` | `route`, `grpc_status`, `outcome`, `bytes_out`, `duration_ms`, `kem` |
+| `Serving third-party request` | `method`, `path` (the policy pattern that admitted it, not the concrete path or query), `status`, `bytes_out`, `duration_ms`, `kem` |
+| `Serving gateway request` | `method`, `path`, `route`, `status`, `bytes_out`, `duration_ms`, `kem` |
+| `Forwarding to backend (streaming)` | `backend`, `method`, `path` (third-party: the policy pattern), `kem` |
+| `Forwarding to backend` | `backend`, `method`, `uri`, `kem` |
+
+`kem` is the HPKE suite of the request's key (`x25519`, `mlkem1024p384`; `-` before the request was
+decapsulated): the same value as the `kem` label of the metrics recorded while the request is
+handled (work on a task of its own, such as a cache fill, is labelled `-`). It is not request data:
+the Encapsulated Request's header, which the relay sees in the clear, carries its KEM identifier.
 
 Refusals (relay authentication, replay, decapsulation, policy, limits) are logged at `warn` with
-`request_id` and a reason. With `LOG_OUTER_HEADER_NAMES=1` the names of the outer headers each
-request arrived with are logged as well, never their values.
+`request_id`, a reason and `kem` (`-` for every refusal before decapsulation, such as relay
+authentication, a content type, admission limits, the body size, or a request that does not open).
+With `LOG_OUTER_HEADER_NAMES=1` the names of the outer headers each request arrived with are logged
+as well, never their values.
 
 ## Correlating a request with a relay operator
 
@@ -113,6 +122,14 @@ counted before it was decapsulated (refused at the relay secret, a content type,
 that does not open). It counts suites, never clients: the share of hybrid requests is
 `sum(rate(ohttp_requests_total{kem="mlkem1024p384"}[1h])) / sum(rate(ohttp_requests_total{kem!="-"}[1h]))`.
 Queries that `sum` keep working; one that matches an exact label set needs `kem` added.
+
+Every per-request counter and histogram recorded after decapsulation carries the same `kem` label
+(each such row of the gateway README lists `kem`; what is not labelled is under
+`ohttp_requests_total` there, and CHANGES has the full list), so the suite can be read per route.
+The share of hybrid requests among the answered `SendTransaction` calls is
+`sum(rate(ohttp_request_duration_seconds_count{rpc="SendTransaction",kem="mlkem1024p384"}[1h])) / sum(rate(ohttp_request_duration_seconds_count{rpc="SendTransaction",kem!="-"}[1h]))`,
+and `sum by (result, kem) (increase(ohttp_send_tx_results_total[1h]))` splits their outcomes by
+suite.
 
 `ohttp_decapsulate_duration_seconds{network,relay,kem,result}` is the time of the decapsulation
 stage of one request (the KEM decapsulation, the key schedule and the opening of every request

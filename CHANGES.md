@@ -21,6 +21,64 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- Every per-request counter and histogram recorded after decapsulation has one more label, `kem`,
+  with the same value as the `kem` label of `ohttp_requests_total` for the same request: the HPKE
+  suite of the request's key (`x25519`, `mlkem1024p384`). The metrics:
+  `ohttp_traced_request_duration_seconds`, `ohttp_write_stage_duration_seconds`,
+  `ohttp_write_forward_total`, `ohttp_send_tx_results_total`, `ohttp_replay_hub_check_total`,
+  `ohttp_request_duration_seconds`, `ohttp_upstream_errors_total`, `ohttp_upstream_requests_total`,
+  `ohttp_upstream_request_duration_seconds`, `ohttp_lwd_errors_total`,
+  `ohttp_lwd_connect_retries_total`, `ohttp_encrypt_errors_total`, `ohttp_lwd_shed_total`,
+  `ohttp_lwd_permit_waited_total`, `ohttp_lwd_permit_wait_seconds`, `ohttp_policy_denied_total`,
+  `ohttp_cache_requests_total`, `ohttp_replay_rejected_total`, `ohttp_redis_op_timeout_total`,
+  `ohttp_response_truncated_total`, `ohttp_chunks_sent_total`, `ohttp_block_cache_hits_total`,
+  `ohttp_block_cache_misses_total`, `ohttp_upstream_blocks_total`, `ohttp_singleflight_joins_total`,
+  `ohttp_upstream_calls_total`, `ohttp_block_cache_stale_total`,
+  `ohttp_block_cache_unvalidated_total`, `ohttp_local_cache_total`,
+  `ohttp_block_cache_continuity_mismatch_total`, `ohttp_replay_peer_total`, `ohttp_freshness_total`,
+  `ohttp_replay_write_wait_total`, `ohttp_replay_local_aof_total`, `ohttp_replay_local_aof_seconds`,
+  `ohttp_replay_write_wait_seconds`, `ohttp_replay_class_total`, `ohttp_third_party_cache_total`,
+  `ohttp_third_party_limited_total`, `ohttp_block_cache_final_suspects_total`,
+  `ohttp_integration_denied_total`, `ohttp_integration_sign_failures_total`,
+  `ohttp_replay_write_fallback_total`, `ohttp_replay_read_fallback_total`,
+  `ohttp_lwd_timeouts_total`, `ohttp_lwd_read_retries_total`, `ohttp_lwd_pool_resets_total`,
+  `ohttp_lwd_utxo_split_total`, `ohttp_lwd_hedges_total`, `ohttp_lwd_tip_picks_total`,
+  `ohttp_lwd_tip_learned_total`, `ohttp_lwd_unsent_retries_total`,
+  `ohttp_lwd_mempool_no_head_total`, `ohttp_cache_tip_mismatch_total` and
+  `ohttp_replay_wait_saturated_total`. Not labelled: what is recorded before or at decapsulation
+  (`ohttp_relay_requests_total`, `ohttp_relay_request_id_total`, `ohttp_admission_rejected_total`,
+  `ohttp_decrypt_errors_total`; `ohttp_decapsulate_duration_seconds` has its own `kem`), the
+  response-side `ohttp_response_class_spill_total` and `ohttp_response_wire_budget_exceeded_total`,
+  which already had `kem`, the metrics of background or per-connection work (replication,
+  write-back, store reconnects and fallback health, the chain follower and its tip polls, the final
+  repair, the mempool fan-out, the connections of WRITE forwarding, dynamic hosts and query value
+  sources, relay weights, the key envelope), and gauges and info metrics. A request's suite can then
+  be read per route (`sum by (backend, rpc, kem)`) and per `SendTransaction` outcome (`sum by
+  (result, kem)`). `-` marks a value recorded before the request was decapsulated (a decryption
+  error) or on a task of its own: a background prefetch or refresh, a copy to the permanent tier,
+  the async replication of nonces, the chain follower's fetches (`ohttp_lwd_tip_learned_total`), the
+  losing attempt of a hedged read once detached, and a cache fill, which runs detached even for one
+  request (so what a fill records, such as the store results of `ohttp_cache_requests_total` or the
+  lightwalletd permit waits of a cached method, carries `-`). The values are these three only, so
+  each existing series splits into at most three. Queries that aggregate the label away (`sum by
+  (le, rpc)`, `sum by (result)`) give the same results as before, except for the first sample of
+  each new series; a query that matches an exact label set, or counts series, now sees one series
+  per suite. `ohttp_lwd_errors_total`, `ohttp_lwd_connect_retries_total` and
+  `ohttp_encrypt_errors_total` had no labels; each suite's series is exported from the start at 0,
+  as they were. The response body carries the suite while it streams and while it is dropped (a
+  client that went away), so what is recorded then is labelled too. The per-request log lines
+  (`Gateway received OHTTP request`, always `-`, `Serving lightwalletd request`, `Streaming
+  lightwalletd request`, `Lightwalletd response ended`, `Serving third-party request`, `Serving
+  gateway request`, `Forwarding to backend`, `Forwarding to backend (streaming)`) carry the same
+  value as a `kem` field, and so do the `warn` lines of per-request refusals (`-` for a refusal
+  before decapsulation). The suite is not request data: the Encapsulated Request's header, which the
+  relay sees in the clear, carries its KEM identifier.
+- Documentation fixes with no behaviour change: the `ohttp_lwd_timeouts_total` help names the `send`
+  class (as the README already did) and describes `phase="body"` as the call's overall deadline; the
+  `ohttp_lwd_read_retries_total` doc comment says `reason="timeout"` is no longer produced;
+  docs/observability.md lists the `hop` value `gateway` of `Serving gateway request`; the README row
+  and code comment of `ohttp_encrypt_errors_total` said it was no longer incremented, but it counts
+  response chunks that could not be sealed, and says so now.
 - `ohttp_decapsulate_duration_seconds` has one more label, `relay`: the `relay` label of
   `ohttp_requests_total` for the same request (the `RELAY_SECRETS` entry that authenticated it,
   for a forwarded WRITE the `WRITE_FORWARD_SECRETS` entry, `-` when relay authentication is off).
@@ -38,15 +96,15 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   server's method name (`SendTransaction`), the method and path pattern of the first configured rule
   that matches a third-party request (for its authority as configured), or `other`. A slow
   third-party route then no longer reads as a slow forwarding link. Every outcome is observed with
-  them: one histogram per `backend`, `rpc` and `result` that was attempted, bounded by the light
-  client server's method names and the configured aliases, dynamic host sources and rules. The other
-  stages leave both labels empty (`backend="",rpc=""` in the exposition), which Prometheus stores as
-  no label: their stored series and every query on them are unchanged. On `stage="forward"`, queries
-  that aggregate the new labels away (`sum by (le)`, `sum by (le, result)`) give the same results as
-  before, except for the first sample of each new series (`rate` and `increase` start from the
-  second); any other query (no `sum by`, `sum without (...)`, a series count, an alert on such a
-  series, a one-to-one match on the old labels) now sees one series per `backend` and `rpc`:
-  aggregate it with `sum by (le, ...)` first.
+  them: one histogram per `backend`, `rpc`, `result` and `kem` that was attempted, bounded by the
+  light client server's method names and the configured aliases, dynamic host sources and rules. The
+  other stages leave both labels empty (`backend="",rpc=""` in the exposition), which Prometheus
+  stores as no label: these two leave their stored series unchanged (the `kem` label above splits
+  every stage's series). On `stage="forward"`, queries that aggregate the new labels away (`sum by
+  (le)`, `sum by (le, result)`) give the same results as before, except for the first sample of each
+  new series (`rate` and `increase` start from the second); any other query (no `sum by`, `sum
+  without (...)`, a series count, an alert on such a series, a one-to-one match on the old labels)
+  now sees one series per `backend`, `rpc` and `kem`: aggregate it with `sum by (le, ...)` first.
 - WRITE forwarding can run over TLS. A read origin with an `https://`
   `REPLAY_WRITE_FORWARD_URL` speaks TLS 1.3 to the receiving gateway (rustls, aws-lc-rs provider,
   its default groups with X25519MLKEM768 first, ALPN `h2`, no resumption, no early data), checks

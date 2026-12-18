@@ -281,14 +281,20 @@ pub fn classify_answer(body: &[u8], grpc_status: Option<&str>) -> SendOutcome {
 }
 
 /// Counts one `SendTransaction` that got no lightwalletd answer at all (the call failed or was
-/// refused before it reached lightwalletd).
+/// refused before it reached lightwalletd), under the suite of the request being handled.
 pub fn record_no_answer(network: &str, relay: &str) {
-    health::record_send_tx_result(network, relay, SendOutcome::NoAnswer.label());
+    health::record_send_tx_result(
+        network,
+        relay,
+        health::request_kem(),
+        SendOutcome::NoAnswer.label(),
+    );
 }
 
 /// Forwards `upstream` unchanged and counts its outcome once it ends, fails or is dropped
 /// (`enabled = false`: forwards only). `head_status`: the `grpc-status` of the response head,
-/// if it carried one (a Trailers-Only answer).
+/// if it carried one (a Trailers-Only answer). The suite of the request being handled is taken
+/// now: the outcome is counted when the stream ends or is dropped, after the handler.
 pub fn observe<S>(
     enabled: bool,
     network: &str,
@@ -303,6 +309,7 @@ where
         enabled: bool,
         network: String,
         relay: String,
+        kem: &'static str,
         body: Vec<u8>,
         status: Option<String>,
         done: bool,
@@ -312,7 +319,12 @@ where
             if self.enabled && !self.done {
                 self.done = true;
                 let outcome = classify_answer(&self.body, self.status.as_deref());
-                health::record_send_tx_result(&self.network, &self.relay, outcome.label());
+                health::record_send_tx_result(
+                    &self.network,
+                    &self.relay,
+                    self.kem,
+                    outcome.label(),
+                );
                 // Nothing of the answer is held past its classification.
                 self.body = Vec::new();
             }
@@ -328,6 +340,7 @@ where
         enabled,
         network: network.to_string(),
         relay: relay.to_string(),
+        kem: health::request_kem(),
         body: Vec::new(),
         status: head_status,
         done: false,
@@ -654,6 +667,77 @@ mod tests {
         for o in SendOutcome::ALL {
             assert_eq!(health::send_tx_results(other, "relay-a", o.label()), 0);
         }
+    }
+
+    /// The outcome carries the suite of the request that `observe` was called for, also when the
+    /// stream is polled or dropped after that request's scope has ended; `record_no_answer`
+    /// takes the suite of the request being handled.
+    #[tokio::test]
+    async fn outcomes_carry_the_kem_of_the_request() {
+        health::init_metrics();
+        let net = "send-outcome-kem";
+        let ok = answer(0, &format!("\"{}\"", "ef".repeat(32)));
+        for kem in ["x25519", "mlkem1024p384"] {
+            let s = health::with_request_kem(async {
+                health::set_request_kem(kem);
+                observe(
+                    true,
+                    net,
+                    "relay-a",
+                    None,
+                    futures_util::stream::iter(vec![Ok(UpFrame::Data(ok.clone().into()))]),
+                )
+            })
+            .await;
+            // Polled outside the request's scope.
+            s.collect::<Vec<_>>().await;
+            health::with_request_kem(async {
+                health::set_request_kem(kem);
+                record_no_answer(net, "relay-a");
+            })
+            .await;
+        }
+        for kem in ["x25519", "mlkem1024p384"] {
+            for result in ["accepted", "no_answer"] {
+                assert_eq!(
+                    health::send_tx_results_of_kem(net, "relay-a", kem, result),
+                    1,
+                    "{kem} {result}"
+                );
+            }
+        }
+        // Set up while a hybrid request is handled, dropped unpolled after its scope ended (the
+        // client went away): no answer, under the request's suite.
+        let s = health::with_request_kem(async {
+            health::set_request_kem("mlkem1024p384");
+            observe(
+                true,
+                net,
+                "relay-c",
+                None,
+                futures_util::stream::iter(vec![Ok(UpFrame::Data(ok.clone().into()))]),
+            )
+        })
+        .await;
+        drop(s);
+        assert_eq!(
+            health::send_tx_results_of_kem(net, "relay-c", "mlkem1024p384", "no_answer"),
+            1
+        );
+        assert_eq!(health::send_tx_results(net, "relay-c", "no_answer"), 1);
+        // Dropped unpolled outside a request: no suite.
+        drop(observe(
+            true,
+            net,
+            "relay-b",
+            None,
+            futures_util::stream::iter(vec![Ok(UpFrame::Data(ok.into()))]),
+        ));
+        assert_eq!(
+            health::send_tx_results_of_kem(net, "relay-b", "-", "no_answer"),
+            1
+        );
+        assert_eq!(health::send_tx_results(net, "relay-a", "accepted"), 2);
     }
 
     #[tokio::test]

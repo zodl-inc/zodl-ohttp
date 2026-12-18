@@ -1650,7 +1650,9 @@ impl ChunkedResponder {
 /// "Forwarding to backend" line used to be the one place a request showed up with its
 /// `client_trace_id`; operators correlate a device trace with the gateway on exactly that.
 /// One line when the answer is dispatched (route, gRPC status when already known), one when
-/// a streamed body ends (bytes, duration, outcome).
+/// a streamed body ends (bytes, duration, outcome). Each carries `kem`, the suite of the
+/// request's key (`-` before decapsulation); the Encapsulated Request's header, which the relay
+/// sees in the clear, carries its KEM identifier.
 struct RequestLog {
     request_id: Uuid,
     client_trace_id: Option<String>,
@@ -1680,6 +1682,7 @@ impl RequestLog {
             duration_ms = self.start.elapsed().as_millis() as u64,
             network = %self.network,
             origin = %self.origin,
+            kem = health::request_kem(),
             hop = "lwd",
             "Serving lightwalletd request"
         );
@@ -1698,6 +1701,7 @@ impl RequestLog {
             duration_ms = self.start.elapsed().as_millis() as u64,
             network = %self.network,
             origin = %self.origin,
+            kem = health::request_kem(),
             hop = "gateway",
             "Serving gateway request"
         );
@@ -1717,6 +1721,7 @@ impl RequestLog {
             duration_ms = self.start.elapsed().as_millis() as u64,
             network = %self.network,
             origin = %self.origin,
+            kem = health::request_kem(),
             hop = "upstream",
             "Serving third-party request"
         );
@@ -1741,6 +1746,7 @@ impl RequestLog {
             grpc_status,
             network = %self.network,
             origin = %self.origin,
+            kem = health::request_kem(),
             hop = "lwd",
             "Streaming lightwalletd request"
         );
@@ -1750,6 +1756,8 @@ impl RequestLog {
         let origin = self.origin.clone();
         let path = self.path.clone();
         let start = self.start;
+        // Taken now: the end is logged while the body streams, after the handler.
+        let kem = health::request_kem();
         chunked_stream::on_end(upstream, move |end| {
             info!(
                 request_id = %request_id,
@@ -1762,6 +1770,7 @@ impl RequestLog {
                 duration_ms = start.elapsed().as_millis() as u64,
                 network = %network,
                 origin = %origin,
+                kem,
                 hop = "lwd",
                 "Lightwalletd response ended"
             );
@@ -1963,6 +1972,7 @@ async fn open_request_with(
     let Some(hpke_state) = &state.hpke else {
         warn!(
             request_id = %request_id,
+            kem = health::request_kem(),
             network = %network,
             "OHTTP mode not enabled"
         );
@@ -1974,6 +1984,7 @@ async fn open_request_with(
     let refused = |e: anyhow::Error| {
         warn!(
             request_id = %request_id,
+            kem = health::request_kem(),
             network = %network,
             error = %e,
             "OHTTP decapsulation failed"
@@ -2005,6 +2016,7 @@ async fn open_request_with(
         Err(why) => {
             warn!(
                 request_id = %request_id,
+                kem = health::request_kem(),
                 network = %network,
                 reason = why.label(),
                 "Encapsulated request not admitted to decapsulation"
@@ -2349,6 +2361,7 @@ async fn handle_ohttp_request(
         if secret_headers.len() > 1 {
             warn!(
                 request_id = %request_id,
+                kem = health::request_kem(),
                 network = %network,
                 count = secret_headers.len(),
                 "Multiple X-Relay-Secret headers"
@@ -2382,6 +2395,7 @@ async fn handle_ohttp_request(
                 if !authenticated {
                     warn!(
                         request_id = %request_id,
+                        kem = health::request_kem(),
                         network = %network,
                         visible_ascii = header_secret.is_some(),
                         "Unauthorized gateway request (invalid X-Relay-Secret)"
@@ -2404,6 +2418,7 @@ async fn handle_ohttp_request(
             None => {
                 warn!(
                     request_id = %request_id,
+                    kem = health::request_kem(),
                     network = %network,
                     "Missing X-Relay-Secret"
                 );
@@ -2426,6 +2441,7 @@ async fn handle_ohttp_request(
         // This should not happen due to startup check, but defend in depth
         warn!(
             request_id = %request_id,
+            kem = health::request_kem(),
             network = %network,
             "Configuration error: no relay secrets configured"
         );
@@ -2457,6 +2473,7 @@ async fn handle_ohttp_request(
     if content_type != ohttp_chunked::CONTENT_TYPE_CHUNKED_REQ {
         warn!(
             request_id = %request_id,
+            kem = health::request_kem(),
             network = %network,
             content_type = content_type,
             "Invalid Content-Type for chunked OHTTP request"
@@ -2490,6 +2507,7 @@ async fn handle_ohttp_request(
         Err(_) => {
             warn!(
                 request_id = %request_id,
+                kem = health::request_kem(),
                 network = %network,
                 "Global in-flight request limit reached (MAX_INFLIGHT_REQUESTS)"
             );
@@ -2517,6 +2535,7 @@ async fn handle_ohttp_request(
     let too_large = |declared: Option<usize>| {
         warn!(
             request_id = %request_id,
+            kem = health::request_kem(),
             network = %network,
             declared = ?declared,
             limit = MAX_ENCAPSULATED_REQUEST_BYTES,
@@ -2568,6 +2587,7 @@ async fn handle_ohttp_request(
         Err(admission::BodyReadError::OverBudget) => {
             warn!(
                 request_id = %request_id,
+                kem = health::request_kem(),
                 network = %network,
                 "Request body budget exhausted"
             );
@@ -2636,6 +2656,7 @@ async fn handle_ohttp_request(
             bytes_in = body.len(),
             network = %network,
             origin = state.origin.label(),
+            kem = health::request_kem(),
             hop = "ohttp",
             "Gateway received OHTTP request"
         );
@@ -2648,6 +2669,7 @@ async fn handle_ohttp_request(
             bytes_in = body.len(),
             network = %network,
             origin = state.origin.label(),
+            kem = health::request_kem(),
             hop = "ohttp",
             "Gateway received OHTTP request"
         );
@@ -2690,6 +2712,7 @@ async fn handle_ohttp_request(
             Ok(cache::LocalReplayCheck::Replay) => {
                 warn!(
                     request_id = %request_id,
+                    kem = health::request_kem(),
                     network = %network,
                     origin = state.origin.label(),
                     "Replay detected"
@@ -2712,6 +2735,7 @@ async fn handle_ohttp_request(
             Err(e) => {
                 warn!(
                     request_id = %request_id,
+                    kem = health::request_kem(),
                     network = %network,
                     error = %e,
                     "Replay protection unavailable (security Redis failure)"
@@ -2748,6 +2772,7 @@ async fn handle_ohttp_request(
         // No Redis at all: replay protection cannot run, so fail closed.
         warn!(
             request_id = %request_id,
+            kem = health::request_kem(),
             network = %network,
             "Replay protection unavailable (no Redis configured)"
         );
@@ -2787,6 +2812,7 @@ async fn handle_ohttp_request(
         Err(e) => {
             warn!(
                 request_id = %request_id,
+                kem = health::request_kem(),
                 network = %network,
                 error = %e,
                 "BHTTP parse failed"
@@ -2822,6 +2848,7 @@ async fn handle_ohttp_request(
         if freshness::refuses(fresh_settings.mode, verdict) {
             warn!(
                 request_id = %request_id,
+                kem = health::request_kem(),
                 network = %network,
                 verdict = ?verdict,
                 "Request outside the freshness window (refused)"
@@ -2927,6 +2954,7 @@ async fn handle_ohttp_request(
         warn!(
             policy = "deny",
             request_id = %request_id,
+            kem = health::request_kem(),
             authority = %inner_request.authority,
             method = %inner_request.method,
             path = %inner_request.path,
@@ -3021,6 +3049,7 @@ async fn handle_ohttp_request(
             write_forward::Forwarded::Replay => {
                 warn!(
                     request_id = %request_id,
+                    kem = health::request_kem(),
                     network = %network,
                     origin = state.origin.label(),
                     "Replay detected at a peer origin (forwarded WRITE)"
@@ -3054,6 +3083,7 @@ async fn handle_ohttp_request(
             write_forward::Forwarded::Failed(why) => {
                 warn!(
                     request_id = %request_id,
+                    kem = health::request_kem(),
                     network = %network,
                     reason = why,
                     "Forwarded WRITE without an answer (fail-closed)"
@@ -3131,6 +3161,7 @@ async fn handle_ohttp_request(
             Ok(_) => {
                 warn!(
                     request_id = %request_id,
+                    kem = health::request_kem(),
                     network = %network,
                     origin = state.origin.label(),
                     class = class.as_str(),
@@ -3164,6 +3195,7 @@ async fn handle_ohttp_request(
             Err(e) => {
                 warn!(
                     request_id = %request_id,
+                    kem = health::request_kem(),
                     network = %network,
                     error = %e,
                     class = class.as_str(),
@@ -3230,6 +3262,7 @@ async fn handle_ohttp_request(
             if let Ok(cache::WriteAdmission::Replay) = result {
                 warn!(
                     request_id = %request_id,
+                    kem = health::request_kem(),
                     network = %network,
                     origin = state.origin.label(),
                     "Replay detected at a peer origin (WRITE confirmed at the peer stores)"
@@ -3262,6 +3295,7 @@ async fn handle_ohttp_request(
             if let Err(e) = result {
                 warn!(
                     request_id = %request_id,
+                    kem = health::request_kem(),
                     network = %network,
                     error = %e,
                     "Replay protection unavailable (WRITE nonce not acknowledged by replicas, fail-closed)"
@@ -3371,6 +3405,7 @@ async fn handle_ohttp_request(
             };
             warn!(
                 request_id = %request_id,
+                kem = health::request_kem(),
                 path = %inner_request.path,
                 error = %error_msg,
                 "gRPC message rejected"
@@ -3418,6 +3453,7 @@ async fn handle_ohttp_request(
         };
         warn!(
             request_id = %request_id,
+            kem = health::request_kem(),
             path = %inner_request.path,
             max_range = state.config.max_block_range,
             error = %e,
@@ -3583,6 +3619,7 @@ async fn handle_ohttp_request(
             Err(e) => {
                 warn!(
                     request_id = %request_id,
+                    kem = health::request_kem(),
                     path = %log.path,
                     error = %e,
                     network = %network,
@@ -3786,6 +3823,7 @@ async fn handle_ohttp_request(
                         // A corrupt entry: answer from lightwalletd instead.
                         warn!(
                             request_id = %request_id,
+                            kem = health::request_kem(),
                             path = %inner_request.path,
                             error = %e,
                             network = %network,
@@ -3882,6 +3920,7 @@ async fn handle_ohttp_request(
         Err(e) => {
             warn!(
                 request_id = %request_id,
+                kem = health::request_kem(),
                 path = %inner_request.path,
                 error = %e,
                 network = %network,
@@ -5019,6 +5058,8 @@ mod handler_tests {
         );
 
         let no_answer_before = health::send_tx_results(&network, "-", "no_answer");
+        // `post` seals to the classic key (`public_config`).
+        let classic_before = health::send_tx_results_of_kem(&network, "-", "x25519", "no_answer");
 
         // RawTransaction { data: <bytes> } in one gRPC frame.
         let mut raw = vec![0x0a, nonce.len() as u8];
@@ -5050,6 +5091,10 @@ mod handler_tests {
         assert!(
             health::send_tx_results(&network, "-", "no_answer") > no_answer_before,
             "counted as no_answer: {answer}"
+        );
+        assert!(
+            health::send_tx_results_of_kem(&network, "-", "x25519", "no_answer") > classic_before,
+            "under the suite of the request: {answer}"
         );
     }
 
@@ -5128,6 +5173,145 @@ mod handler_tests {
             lwd_hits,
         )
         .await;
+    }
+
+    /// The per-request log lines carry the request's suite, also the line logged when a
+    /// streamed body ends after the handler returned; outside a request, `-`.
+    #[test]
+    fn request_log_lines_carry_the_suite() {
+        use futures_util::{FutureExt, StreamExt};
+        #[derive(Clone, Default)]
+        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = Captured::default();
+        let writer = out.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        let log = RequestLog {
+            request_id: Uuid::new_v4(),
+            client_trace_id: None,
+            network: "testnet-log-kem".to_string(),
+            origin: "-".to_string(),
+            method: "POST".to_string(),
+            path: LIGHTD_INFO.to_string(),
+            start: Instant::now(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let body = health::with_request_kem(async {
+                health::set_request_kem("mlkem1024p384");
+                log.served("lwd", "0", 1);
+                log.served_gateway("host_list", 200, 1);
+                log.stream(
+                    "lwd_stream",
+                    "0",
+                    futures_util::stream::iter(vec![Ok(chunked_stream::UpFrame::Data(
+                        bytes::Bytes::from_static(b"x"),
+                    ))]),
+                )
+            })
+            .now_or_never()
+            .unwrap();
+            // The body ends outside the request's scope.
+            assert_eq!(body.collect::<Vec<_>>().now_or_never().unwrap().len(), 1);
+            log.served_third_party(200, 1);
+        });
+        let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let kem_of = |message: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter(|v| v["fields"]["message"] == message)
+                .map(|v| v["fields"]["kem"].as_str().unwrap_or("absent").to_string())
+                .collect()
+        };
+        assert_eq!(kem_of("Serving lightwalletd request"), ["mlkem1024p384"]);
+        assert_eq!(kem_of("Serving gateway request"), ["mlkem1024p384"]);
+        assert_eq!(kem_of("Streaming lightwalletd request"), ["mlkem1024p384"]);
+        assert_eq!(kem_of("Lightwalletd response ended"), ["mlkem1024p384"]);
+        assert_eq!(kem_of("Serving third-party request"), ["-"]);
+    }
+
+    /// A request's duration is observed under the suite it was sealed with, through the OHTTP
+    /// handler: one classic and one hybrid request for the host list (answered by the gateway
+    /// itself) give one observation under each suite and none under `-`.
+    #[tokio::test]
+    async fn request_durations_carry_the_suite_through_the_handler() {
+        if !store_up("redis://127.0.0.1:6379", "the test Redis").await {
+            return;
+        }
+        health::init_metrics();
+        let net = "testnet-handler-kem";
+        let mut config = config(
+            net,
+            "redis://127.0.0.1:6379/1",
+            "127.0.0.1:1",
+            "http://127.0.0.1:1",
+        );
+        config.hpke_keys = hybrid_config(net).hpke_keys;
+        config.host_list = host_list::HostListSettings {
+            mode: host_list::PublishMode::All,
+            max_age_secs: 300,
+        };
+        let origin = origin_env("sync", true);
+        let cache = base_cache(&config, &origin, PEER_WAIT).await;
+        let state = app_state(config, origin, cache);
+        let list = || {
+            bhttp(
+                "GET",
+                "lwd.example.com",
+                host_list::HOST_LIST_PATH,
+                "application/json",
+                b"",
+            )
+        };
+        let keys = state.hpke.as_ref().unwrap();
+        let (classic, _, _) = seal(&keys.public_config(), &list());
+        let (hybrid, _, _) = seal_hybrid(&keys.public_config_all(), &list());
+        for sealed in [classic, hybrid] {
+            assert_eq!(post_sealed(&state, sealed).await.0, StatusCode::OK);
+        }
+        let observed = |kem: &str| -> u64 {
+            health::REGISTRY
+                .gather()
+                .iter()
+                .filter(|f| f.get_name() == "ohttp_request_duration_seconds")
+                .flat_map(|f| f.get_metric().iter())
+                .filter(|m| {
+                    health::label_value(m, "network").as_deref() == Some(net)
+                        && health::label_value(m, "rpc").as_deref() == Some("third_party_hosts")
+                        && health::label_value(m, "kem").as_deref() == Some(kem)
+                })
+                .map(|m| m.get_histogram().get_sample_count())
+                .sum()
+        };
+        assert_eq!(observed("x25519"), 1);
+        assert_eq!(observed("mlkem1024p384"), 1);
+        assert_eq!(observed("-"), 0);
+        // The sealed chunks are counted while the body is polled, after the handler returned:
+        // under each request's suite, carried into the response body.
+        for (kem, seen) in [("x25519", true), ("mlkem1024p384", true), ("-", false)] {
+            assert_eq!(
+                counter("ohttp_chunks_sent_total", &[("network", net), ("kem", kem)]) > 0.0,
+                seen,
+                "{kem}"
+            );
+        }
+        for kem in ["x25519", "mlkem1024p384"] {
+            assert_eq!(
+                counter("ohttp_requests_total", &[("network", net), ("kem", kem)]),
+                1.0,
+                "the same suite as ohttp_requests_total: {kem}"
+            );
+        }
     }
 
     /// The third-party host list (THIRD_PARTY_HOSTS_PUBLISH) through the OHTTP handler: answered
@@ -5940,6 +6124,17 @@ mod handler_tests {
         let (status, _, _) = post(&state, get("/v1/quotes?convert=USD")).await;
         assert_eq!(status, 200);
         assert_eq!(quotes_counters(&network), (1.0, 1.0, 0.0));
+        // Under the suite of the requests (`post` seals to the classic key).
+        for (kem, n) in [("x25519", 2.0), ("-", 0.0)] {
+            assert_eq!(
+                counter(
+                    "ohttp_third_party_cache_total",
+                    &[("network", &network), ("kem", kem)]
+                ),
+                n,
+                "{kem}"
+            );
+        }
         // The other listed value is its own key; the cap is spent.
         let (status, _, _) = post(&state, get("/v1/quotes?convert=EUR")).await;
         assert_eq!(status, 429);
@@ -6985,6 +7180,82 @@ mod handler_tests {
         );
         assert_eq!(decapsulations(&[("network", net), ("relay", "-")]), 2);
         assert_eq!(decapsulations(&[("network", net)]), 4);
+        // Both sides label the WRITEs with the suite of the request (`post` seals to the classic
+        // key): the read origin's forwards and forward stage, the receiving gateway's upstream
+        // calls and SendTransaction outcome; nothing under `-`.
+        for (kem, n) in [("x25519", 2.0), ("-", 0.0)] {
+            assert_eq!(
+                counter(
+                    "ohttp_write_forward_total",
+                    &[("network", net), ("result", "answered"), ("kem", kem)]
+                ),
+                n,
+                "{kem}"
+            );
+            assert_eq!(
+                health::write_stage_samples(&[
+                    ("network", net),
+                    ("stage", "forward"),
+                    ("kem", kem)
+                ]),
+                n as u64,
+                "{kem}"
+            );
+        }
+        assert!(
+            counter(
+                "ohttp_upstream_requests_total",
+                &[("network", net), ("kem", "x25519")]
+            ) >= 1.0
+        );
+        assert_eq!(
+            counter(
+                "ohttp_upstream_requests_total",
+                &[("network", net), ("kem", "-")]
+            ),
+            0.0
+        );
+        // The mock lightwalletd closes every connection: the receiving gateway counts the
+        // SendTransaction as `no_answer`, under the request's suite.
+        assert!(
+            counter(
+                "ohttp_send_tx_results_total",
+                &[("network", net), ("relay", "origin-a"), ("kem", "x25519")]
+            ) >= 1.0
+        );
+        assert_eq!(
+            counter(
+                "ohttp_send_tx_results_total",
+                &[("network", net), ("relay", "origin-a"), ("kem", "-")]
+            ),
+            0.0
+        );
+        // The client's duration of both forwarded WRITEs, observed at the read origin only.
+        let durations = |kem: &str| -> u64 {
+            health::REGISTRY
+                .gather()
+                .iter()
+                .filter(|f| f.get_name() == "ohttp_request_duration_seconds")
+                .flat_map(|f| f.get_metric().iter())
+                .filter(|m| {
+                    health::label_value(m, "network").as_deref() == Some(net)
+                        && health::label_value(m, "kem").as_deref() == Some(kem)
+                })
+                .map(|m| m.get_histogram().get_sample_count())
+                .sum()
+        };
+        assert_eq!(durations("x25519"), 2);
+        assert_eq!(durations("-"), 0);
+        assert_eq!(
+            counter(
+                "ohttp_send_tx_results_total",
+                &[("network", net), ("relay", "origin-a")]
+            ),
+            counter(
+                "ohttp_send_tx_results_total",
+                &[("network", net), ("relay", "origin-a"), ("kem", "x25519")]
+            )
+        );
 
         // A READ is decided and served at the read origin.
         let hub_lwd = p.hub_lwd.load(Ordering::SeqCst);
