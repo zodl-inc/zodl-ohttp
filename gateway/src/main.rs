@@ -2144,20 +2144,26 @@ async fn write_forward_handler(
         );
         response
     };
-    // `relay`: the forwarding secret's name once it matched, `-` before.
+    // `relay`: the forwarding secret's name once it matched, `-` before. A decline carries the
+    // traffic class the WRITE would have once handled: the read origin's mark
+    // (`write_forward::TRAFFIC_HEADER`), or a valid client trace id, as in `handle_ohttp_request`.
+    let synthetic = request_id::extract_client_trace_id(&headers).is_some()
+        || write_forward::is_synthetic(&headers);
     let declined = |status: &str, http: u16, relay: &str| {
-        health::record_request_detailed(
-            status,
-            "forwarded",
-            &network,
-            "forward",
-            "-",
-            http,
-            "-",
-            "-",
-            "other",
-            relay,
-        );
+        health::with_request_traffic(synthetic, || {
+            health::record_request_detailed(
+                status,
+                "forwarded",
+                &network,
+                "forward",
+                "-",
+                http,
+                "-",
+                "-",
+                "other",
+                relay,
+            )
+        });
     };
     let matched = write_forward::authenticated(&forward.secrets, &headers);
     // A listener that requires TLS (WRITE_FORWARD_TLS=required) runs only what it received over
@@ -2345,6 +2351,14 @@ async fn handle_ohttp_request(
     // Privacy note: This is OPT-IN. A client_trace_id links the relay's view (client IP) with
     // the gateway's view (request content) for debugging. Do not use in regular traffic.
     let client_trace_id = request_id::extract_client_trace_id(&headers);
+    // A request with a valid client trace id is synthetic traffic (synthetic checks, test tools
+    // and debug builds send one, release clients do not); a forwarded WRITE also when the read
+    // origin marked it so. Its request metrics carry `traffic="synthetic"`, refusals included.
+    let synthetic = client_trace_id.is_some()
+        || (matches!(entry, Entry::Forwarded { .. }) && write_forward::is_synthetic(&headers));
+    if synthetic {
+        health::set_request_synthetic();
+    }
 
     // Privacy evidence: the gateway only ever sees the relay. `_peer` is the relay's address and no
     // client-identifying forwarding header should be present.
@@ -3027,7 +3041,10 @@ async fn handle_ohttp_request(
             backend: &backend,
             rpc: &rpc,
         };
-        match forwarder.forward(body.clone(), &requires, kind).await {
+        match forwarder
+            .forward(body.clone(), &requires, kind, synthetic)
+            .await
+        {
             write_forward::Forwarded::Answer(answer) => {
                 // The duration the client sees, observed here (the receiving gateway does not).
                 health::record_duration(
@@ -3036,7 +3053,6 @@ async fn handle_ohttp_request(
                     &backend,
                     &rpc,
                     start.elapsed().as_secs_f64(),
-                    client_trace_id.is_some(),
                 );
                 health::record_request_detailed(
                     "forwarded",
@@ -3404,7 +3420,6 @@ async fn handle_ohttp_request(
             "gateway",
             "third_party_hosts",
             start.elapsed().as_secs_f64(),
-            client_trace_id.is_some(),
         );
         log.served_gateway("host_list", status, resp.body.len());
         return responder.collected(resp);
@@ -3541,7 +3556,6 @@ async fn handle_ohttp_request(
             &backend,
             &backend_rpc,
             start.elapsed().as_secs_f64(),
-            client_trace_id.is_some(),
         );
         log.served_third_party(resp.status, resp.body.len());
         return responder.collected(resp);
@@ -3602,7 +3616,6 @@ async fn handle_ohttp_request(
                 &backend,
                 &backend_rpc,
                 start.elapsed().as_secs_f64(),
-                client_trace_id.is_some(),
             );
             log.served_third_party(status, resp.body.len());
             return responder.collected(resp);
@@ -3676,7 +3689,6 @@ async fn handle_ohttp_request(
             &backend,
             &backend_rpc,
             start.elapsed().as_secs_f64(),
-            client_trace_id.is_some(),
         );
         return responder.stream(status, headers, log.stream("backend_stream", "-", stream));
     }
@@ -3705,7 +3717,6 @@ async fn handle_ohttp_request(
             &backend,
             &rpc,
             start.elapsed().as_secs_f64(),
-            client_trace_id.is_some(),
         );
     };
 
@@ -4351,11 +4362,24 @@ mod handler_tests {
 
     /// Send one encapsulated request as it is (the same bytes twice = a replay).
     async fn post_sealed(state: &Arc<AppState>, sealed: Vec<u8>) -> (StatusCode, Vec<u8>) {
+        post_sealed_traced(state, sealed, None).await
+    }
+
+    /// [`post_sealed`] with an `X-Client-Trace-Id` when `trace` is set, as a synthetic check
+    /// sends it.
+    async fn post_sealed_traced(
+        state: &Arc<AppState>,
+        sealed: Vec<u8>,
+        trace: Option<&str>,
+    ) -> (StatusCode, Vec<u8>) {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             "content-type",
             ohttp_chunked::CONTENT_TYPE_CHUNKED_REQ.parse().unwrap(),
         );
+        if let Some(trace) = trace {
+            headers.insert("x-client-trace-id", trace.parse().unwrap());
+        }
         let response = gateway_handler(
             State(state.clone()),
             axum::extract::ConnectInfo("127.0.0.1:9".parse().unwrap()),
@@ -5503,6 +5527,329 @@ mod handler_tests {
                 let h = m.get_histogram();
                 (c + h.get_sample_count(), s + h.get_sample_sum())
             })
+    }
+
+    /// The count of the counter or histogram `name` over the series whose labels include all of
+    /// `labels`.
+    fn samples(name: &str, labels: &[(&str, &str)]) -> u64 {
+        health::REGISTRY
+            .gather()
+            .iter()
+            .filter(|f| f.get_name() == name)
+            .flat_map(|f| f.get_metric().iter())
+            .filter(|m| {
+                labels
+                    .iter()
+                    .all(|(k, v)| health::label_value(m, k).as_deref() == Some(*v))
+            })
+            .map(|m| {
+                if m.has_histogram() {
+                    m.get_histogram().get_sample_count()
+                } else {
+                    m.get_counter().get_value() as u64
+                }
+            })
+            .sum()
+    }
+
+    /// A request whose outer request carries a valid client trace id is `traffic="synthetic"`
+    /// in the request counter and the three request histograms (request and processing
+    /// durations, body read), and still in the deprecated traced copy; one without is `user`,
+    /// and an invalid trace id is no trace id. A refusal before decapsulation carries the class
+    /// too.
+    #[tokio::test]
+    async fn synthetic_requests_are_labelled_apart_from_user_requests() {
+        if !store_up("redis://127.0.0.1:6379", "the test Redis").await {
+            return;
+        }
+        health::init_metrics();
+        let net = "testnet-handler-traffic";
+        let mut config = config(
+            net,
+            "redis://127.0.0.1:6379/1",
+            "127.0.0.1:1",
+            "http://127.0.0.1:1",
+        );
+        config.host_list = host_list::HostListSettings {
+            mode: host_list::PublishMode::All,
+            max_age_secs: 300,
+        };
+        let origin = origin_env("sync", true);
+        let cache = base_cache(&config, &origin, PEER_WAIT).await;
+        let state = app_state(config, origin, cache);
+        let keys = state.hpke.as_ref().unwrap();
+        let list = || {
+            bhttp(
+                "GET",
+                "lwd.example.com",
+                host_list::HOST_LIST_PATH,
+                "application/json",
+                b"",
+            )
+        };
+        for trace in [Some("synthetic-check-1"), None, Some("not a trace id")] {
+            let (sealed, _, _) = seal(&keys.public_config(), &list());
+            assert_eq!(
+                post_sealed_traced(&state, sealed, trace).await.0,
+                StatusCode::OK
+            );
+        }
+        // Refused before decapsulation (does not open), with a trace id.
+        let (mut broken, _, _) = seal(&keys.public_config(), &list());
+        *broken.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            post_sealed_traced(&state, broken, Some("synthetic-check-2"))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let of =
+            |name: &str, traffic: &str| samples(name, &[("network", net), ("traffic", traffic)]);
+        for name in [
+            "ohttp_request_duration_seconds",
+            "ohttp_request_processing_duration_seconds",
+        ] {
+            assert_eq!(of(name, "synthetic"), 1, "{name}");
+            assert_eq!(of(name, "user"), 2, "{name}");
+        }
+        assert_eq!(
+            of("ohttp_request_body_read_duration_seconds", "synthetic"),
+            2
+        );
+        assert_eq!(of("ohttp_request_body_read_duration_seconds", "user"), 2);
+        assert_eq!(of("ohttp_requests_total", "synthetic"), 2);
+        assert_eq!(of("ohttp_requests_total", "user"), 2);
+        assert_eq!(
+            samples(
+                "ohttp_requests_total",
+                &[
+                    ("network", net),
+                    ("traffic", "synthetic"),
+                    ("status", "decrypt_error")
+                ]
+            ),
+            1
+        );
+        // The deprecated copy: the synthetic observations, without the label.
+        assert_eq!(
+            samples("ohttp_traced_request_duration_seconds", &[("network", net)]),
+            1
+        );
+    }
+
+    /// A read origin marks a synthetic WRITE as such on the forwarded request
+    /// (`write_forward::TRAFFIC_HEADER`), so the receiving gateway labels it `synthetic` as well;
+    /// a user WRITE is `user` at both.
+    #[tokio::test]
+    async fn a_forwarded_synthetic_write_is_synthetic_at_both_gateways() {
+        if !store_up("redis://127.0.0.1:6379", "the test Redis").await {
+            return;
+        }
+        health::init_metrics();
+        let net = "testnet-forward-traffic";
+        let p = pair(net, "forward-secret", None).await;
+        let key_config = p.read.hpke.as_ref().unwrap().public_config();
+        for trace in [Some("synthetic-write-1"), None] {
+            let (sealed, enc, secret) =
+                seal(&key_config, &third_party_write(&Uuid::new_v4().to_string()));
+            let (status, wire) = post_sealed_traced(&p.read, sealed, trace).await;
+            assert_eq!(status, StatusCode::OK);
+            let (inner, _, body) = open(&enc, &secret, &wire);
+            assert_eq!((inner, body.as_slice()), (200, &b"ok"[..]));
+        }
+        assert_eq!(p.hub_tp.load(Ordering::SeqCst), 2, "both run at the hub");
+        for traffic in ["synthetic", "user"] {
+            // The receiving gateway: its count of the forwarded WRITE and its body read (under
+            // the forwarding secret's name).
+            assert_eq!(
+                samples(
+                    "ohttp_requests_total",
+                    &[
+                        ("network", net),
+                        ("mode", "forwarded"),
+                        ("traffic", traffic)
+                    ]
+                ),
+                1,
+                "{traffic}"
+            );
+            assert_eq!(
+                samples(
+                    "ohttp_request_body_read_duration_seconds",
+                    &[
+                        ("network", net),
+                        ("relay", "origin-a"),
+                        ("traffic", traffic)
+                    ]
+                ),
+                1,
+                "{traffic}"
+            );
+            // The read origin: the duration the client saw.
+            assert_eq!(
+                samples(
+                    "ohttp_request_duration_seconds",
+                    &[("network", net), ("traffic", traffic)]
+                ),
+                1,
+                "{traffic}"
+            );
+        }
+    }
+
+    /// Without a store: requests refused after their body was read carry their class (a valid
+    /// client trace id: `synthetic`; none or an invalid one: `user`), and the forwarding mark
+    /// means nothing on a request from a relay.
+    #[tokio::test]
+    async fn refusals_carry_the_traffic_class_without_a_store() {
+        health::init_metrics();
+        let net = "testnet-handler-traffic-refused";
+        let state = app_state_with(hybrid_config(net), origin_env("sync", true), None);
+        let keys = state.hpke.as_ref().unwrap();
+        let send = |trace: Option<&'static str>, mark: bool| {
+            let (mut sealed, _, _) = seal_hybrid(&keys.public_config_all(), b"a request");
+            // Its last chunk no longer opens: refused after the body read, before any store.
+            *sealed.last_mut().unwrap() ^= 1;
+            let state = state.clone();
+            async move {
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(
+                    "content-type",
+                    ohttp_chunked::CONTENT_TYPE_CHUNKED_REQ.parse().unwrap(),
+                );
+                if let Some(trace) = trace {
+                    headers.insert("x-client-trace-id", trace.parse().unwrap());
+                }
+                if mark {
+                    headers.insert(write_forward::TRAFFIC_HEADER, "synthetic".parse().unwrap());
+                }
+                let response = gateway_handler(
+                    State(state),
+                    axum::extract::ConnectInfo("127.0.0.1:9".parse().unwrap()),
+                    headers,
+                    Body::from(sealed),
+                )
+                .await
+                .into_response();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            }
+        };
+        send(Some("synthetic-check-3"), false).await;
+        send(None, false).await;
+        send(Some("not a trace id"), false).await;
+        send(None, true).await;
+        let refused = |traffic: &str| {
+            samples(
+                "ohttp_requests_total",
+                &[
+                    ("network", net),
+                    ("status", "decrypt_error"),
+                    ("traffic", traffic),
+                ],
+            )
+        };
+        assert_eq!((refused("synthetic"), refused("user")), (1, 3));
+        let read = |traffic: &str| {
+            samples(
+                "ohttp_request_body_read_duration_seconds",
+                &[("network", net), ("traffic", traffic)],
+            )
+        };
+        assert_eq!((read("synthetic"), read("user")), (1, 3));
+    }
+
+    /// The forwarding client marks a synthetic WRITE with `write_forward::TRAFFIC_HEADER` and a
+    /// user WRITE not at all, and never sends the client trace id on; the receiving gateway's
+    /// declines (here a wrong forwarding secret) carry the class the WRITE would have once handled:
+    /// the mark, or a valid client trace id. No store is involved.
+    #[tokio::test]
+    async fn the_traffic_class_crosses_the_forwarding_link_as_one_bit() {
+        health::init_metrics();
+        let net = "testnet-forward-traffic-mark";
+        // A receiving end that keeps the head of every request it gets.
+        let heads = Arc::new(std::sync::Mutex::new(Vec::<axum::http::HeaderMap>::new()));
+        let seen = heads.clone();
+        let app = Router::new().route(
+            write_forward::FORWARD_PATH,
+            axum::routing::post(move |headers: axum::http::HeaderMap| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(headers);
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(server::serve_http2(listener, app.into_make_service(), None));
+        let config = write_forward::ForwardConfig::parse(
+            Some(&url),
+            Some("forward-secret"),
+            Some("3000"),
+            Some("2"),
+            Some("1"),
+        )
+        .unwrap()
+        .unwrap();
+        let forwarder = write_forward::Forwarder::new(config, net.to_string()).unwrap();
+        let kind = write_forward::RequestKind {
+            backend: "lwd",
+            rpc: "SendTransaction",
+        };
+        for synthetic in [true, false] {
+            forwarder
+                .forward(bytes::Bytes::from_static(b"sealed"), &[], kind, synthetic)
+                .await;
+            // Past the backoff after the decline.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let heads = heads.lock().unwrap().clone();
+        assert_eq!(heads.len(), 2);
+        assert!(write_forward::is_synthetic(&heads[0]));
+        assert!(heads[1].get(write_forward::TRAFFIC_HEADER).is_none());
+        assert!(heads.iter().all(|h| h.get("x-client-trace-id").is_none()));
+
+        // The receiving gateway: a decline before the WRITE is handled carries the class it would
+        // have once handled: the mark, or a valid client trace id.
+        let state = Arc::new(ForwardState {
+            app: app_state_with(hybrid_config(net), origin_env("sync", true), None),
+            secrets: config::parse_relay_secrets("origin-a=forward-secret").unwrap(),
+            require_tls: false,
+        });
+        let cases = [
+            (Some("synthetic"), None, None),
+            (None, None, None),
+            (Some("user"), Some("synthetic"), None),
+            (None, None, Some("synthetic-write-2")),
+            (None, None, Some("not a trace id")),
+        ];
+        for (mark, other, trace) in cases {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(write_forward::SECRET_HEADER, "wrong".parse().unwrap());
+            for v in [mark, other].into_iter().flatten() {
+                headers.append(write_forward::TRAFFIC_HEADER, v.parse().unwrap());
+            }
+            if let Some(trace) = trace {
+                headers.insert("x-client-trace-id", trace.parse().unwrap());
+            }
+            let response =
+                write_forward_handler(State(state.clone()), None, headers, Body::empty()).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let declined = |traffic: &str| {
+            samples(
+                "ohttp_requests_total",
+                &[
+                    ("network", net),
+                    ("status", "unauthorized"),
+                    ("mode", "forwarded"),
+                    ("traffic", traffic),
+                ],
+            )
+        };
+        // Exactly one `synthetic` mark, or a valid trace id.
+        assert_eq!((declined("synthetic"), declined("user")), (2, 3));
     }
 
     /// The body read is observed for every request whose body was read in full, refusals after

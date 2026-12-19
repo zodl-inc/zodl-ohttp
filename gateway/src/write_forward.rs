@@ -108,6 +108,16 @@ pub const RECEIVER_KEY_SETTING: &str = "WRITE_FORWARD_TLS_KEY";
 pub const FORWARD_PATH: &str = "/ohttp-gateway/internal/v1/write";
 /// The header carrying the forwarding secret.
 pub const SECRET_HEADER: &str = "x-write-forward-secret";
+/// Marks a forwarded WRITE whose request was synthetic traffic (`traffic="synthetic"`, see
+/// `Forwarder::forward`), with the value `synthetic`: one bit, never the request's client trace
+/// id, which stays at the read origin. A receiving gateway that predates it ignores it.
+pub const TRAFFIC_HEADER: &str = "x-write-forward-traffic";
+
+/// The forwarded request is marked synthetic: exactly one `TRAFFIC_HEADER`, `synthetic`.
+pub fn is_synthetic(headers: &hyper::HeaderMap) -> bool {
+    let mut values = headers.get_all(TRAFFIC_HEADER).iter();
+    matches!((values.next(), values.next()), (Some(v), None) if v == "synthetic")
+}
 /// Set by the receiving gateway on some of its non-sealed answers (`classify`).
 pub const DECLINE_HEADER: &str = "ohttp-write-forward-decline";
 /// Its replay store gave no verdict after the nonce may have been stored there: the read
@@ -490,15 +500,18 @@ impl Forwarder {
     /// Forward the Encapsulated Request `body` of a WRITE (`ohttp_write_forward_total`,
     /// `ohttp_write_stage_duration_seconds{stage="forward"}`, until the answer's head);
     /// `requires`: what this origin's own decision of a WRITE requires (`REQUIRES_HEADER`);
-    /// `kind`: the request's bounded labels for the stage histogram.
+    /// `kind`: the request's bounded labels for the stage histogram; `synthetic`: the WRITE is
+    /// synthetic traffic, marked with `TRAFFIC_HEADER` so that the receiving gateway labels it
+    /// the same (`traffic="synthetic"`).
     pub async fn forward(
         &self,
         body: Bytes,
         requires: &[Requirement],
         kind: RequestKind<'_>,
+        synthetic: bool,
     ) -> Forwarded {
         let started = Instant::now();
-        let outcome = self.send(body, requires).await;
+        let outcome = self.send(body, requires, synthetic).await;
         crate::health::record_write_forward(&self.network, outcome.label());
         crate::health::observe_forward_stage(
             &self.network,
@@ -510,7 +523,7 @@ impl Forwarder {
         outcome
     }
 
-    async fn send(&self, body: Bytes, requires: &[Requirement]) -> Forwarded {
+    async fn send(&self, body: Bytes, requires: &[Requirement], synthetic: bool) -> Forwarded {
         if self.now_ms() < self.skip_until_ms.load(Ordering::Relaxed) {
             return Forwarded::Declined("skipped");
         }
@@ -523,6 +536,9 @@ impl Forwarder {
         if !requires.is_empty() {
             let list: Vec<String> = requires.iter().map(|r| r.render()).collect();
             request = request.header(REQUIRES_HEADER, list.join(","));
+        }
+        if synthetic {
+            request = request.header(TRAFFIC_HEADER, "synthetic");
         }
         let (body, sent) = TrackedBody::new(body);
         let request = match request.body(body) {

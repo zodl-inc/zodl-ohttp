@@ -163,18 +163,46 @@ exact label set needs `relay` added.
 
 `ohttp_request_duration_seconds` counts from the start of the handling of a request until the
 answer is dispatched, so it includes the time the request's body took to arrive.
-`ohttp_request_body_read_duration_seconds{network,relay,kem}` is that time, until the body was read
-in full, and `ohttp_request_processing_duration_seconds` each request duration less its own body
-read, with the labels and buckets of `ohttp_request_duration_seconds` (upstream and forwarding
-time are still in it; traced requests too, with no traced copy). The two new histograms cover
-different requests and labels, so neither is the difference of the other two. A relay that
-streams the request body as it arrives from the client shows in the body read of its `relay`
+`ohttp_request_body_read_duration_seconds{network,relay,kem,traffic}` is that time, until the
+body was read in full, and `ohttp_request_processing_duration_seconds` each request duration
+less its own body read, with the labels and buckets of `ohttp_request_duration_seconds` (upstream
+and forwarding time are still in it). The two new histograms cover different requests and
+labels, so neither is the difference of the other two. A relay that streams the request body as
+it arrives from the client shows in the body read of its `relay`
 (`histogram_quantile(0.95, sum by (le, relay, kem) (rate(ohttp_request_body_read_duration_seconds_bucket[5m])))`),
 not in the processing duration. On a gateway that receives forwarded WRITEs, `relay` also holds
 the forwarding secret's name for those (a forwarded WRITE is observed at each gateway that read
 its body in full: not at a receiving gateway that declined it before the read).
 Latency objectives of the gateway read the processing duration; the time from the arrival of the
 outer request's head to the dispatch of the answer is the request duration.
+
+**Synthetic and user traffic.** A request whose outer request carries a valid `X-Client-Trace-Id`
+(synthetic checks, test tools and debug builds send one; release clients do not) is
+`traffic="synthetic"` on `ohttp_requests_total`, `ohttp_request_duration_seconds`,
+`ohttp_request_processing_duration_seconds` and `ohttp_request_body_read_duration_seconds`; every
+other request is `traffic="user"`. The class is taken when the request arrives, so refusals carry
+it too, and it is carried into a response streamed after the handler. A read origin marks a
+forwarded synthetic WRITE with one header bit on the forwarding link (`x-write-forward-traffic:
+synthetic`; the client trace id itself stays at the read origin), and the receiving gateway labels
+the WRITE, its declines included, by that mark (or a valid client trace id on the forwarded
+request, as at a relay entry). Real-user latency is
+`histogram_quantile(0.95, sum by (le) (rate(ohttp_request_processing_duration_seconds_bucket{traffic="user"}[5m])))`.
+
+The class is asserted by the sender: it relies on relays forwarding `X-Client-Trace-Id`
+(synthetic traffic through a relay that strips it is `user`), and any sender can label its
+requests `synthetic`, refusals and floods included. Error, abuse and saturation alerts should
+therefore aggregate over `traffic`; latency and user-facing objectives can select
+`traffic="user"`. Other per-request metrics are not split: the upstream, decapsulation, write
+stage, cache, relay and admission metrics hold both classes.
+
+Mixed versions: a gateway that predates the label exports these metrics without `traffic`, and
+`{traffic="user"}` selects none of its series (`{traffic!="synthetic"}` covers both while a
+rollout runs); a read origin that predates the mark sends none, so an upgraded receiving gateway
+counts that read origin's forwarded synthetic WRITEs as `user`.
+`ohttp_traced_request_duration_seconds` (the same observations as
+`ohttp_request_duration_seconds{traffic="synthetic"}`, without the label) is deprecated and kept
+for one release. The label adds one binary dimension; queries that `sum` keep working, one that
+matches an exact label set needs `traffic` added.
 
 Each suite has its own decapsulation slots and its own wait queue, so a flood of one suite never
 refuses a request of the other: per suite, at most one decapsulation per core runs at once in a
