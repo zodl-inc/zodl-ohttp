@@ -2302,8 +2302,12 @@ async fn handle_ohttp(
     body: Body,
     entry: Entry<'_>,
 ) -> axum::response::Response {
-    // Every request counter of this request carries the suite of its key once it is opened.
-    health::with_request_kem(handle_ohttp_request(state, headers, body, entry)).await
+    // Every request counter of this request carries the suite of its key once it is opened, and
+    // its durations are also observed without the time its body took to arrive.
+    health::with_request_kem(health::with_request_body_read(handle_ohttp_request(
+        state, headers, body, entry,
+    )))
+    .await
 }
 
 async fn handle_ohttp_request(
@@ -2632,6 +2636,17 @@ async fn handle_ohttp_request(
     };
     let body = charged.bytes().clone();
 
+    // How long the body took to arrive, from the start of the handling: a relay that streams the
+    // request body as it arrives from the client puts the client's upload time here. Every
+    // request duration observed from now on is also observed without it
+    // (`ohttp_request_processing_duration_seconds`). The body read is observed when the handler
+    // ends, under the request's suite once it is decapsulated (`-` if it never is).
+    let body_read = start.elapsed();
+    health::set_request_body_read(body_read);
+    let _body_read_observed = scopeguard::guard((), |_| {
+        health::observe_body_read(&network, relay_name, body_read);
+    });
+
     // Privacy audit (LOG_OUTER_HEADER_NAMES=1): which outer headers does the relay let through?
     // Names only, sorted, lowercase; values are never logged.
     if state.config.log_outer_header_names {
@@ -2654,6 +2669,7 @@ async fn handle_ohttp_request(
             relay = relay_name,
             client_trace_id = %trace_id,
             bytes_in = body.len(),
+            body_read_ms = body_read.as_millis() as u64,
             network = %network,
             origin = state.origin.label(),
             kem = health::request_kem(),
@@ -2667,6 +2683,7 @@ async fn handle_ohttp_request(
             relay_request_id_source = relay_request_id_source,
             relay = relay_name,
             bytes_in = body.len(),
+            body_read_ms = body_read.as_millis() as u64,
             network = %network,
             origin = state.origin.label(),
             kem = health::request_kem(),
@@ -5312,6 +5329,262 @@ mod handler_tests {
                 "the same suite as ohttp_requests_total: {kem}"
             );
         }
+    }
+
+    /// A client whose body arrives slowly (half of it, a pause, the rest, as a relay that streams
+    /// the request body forwards it) is seen in the body read, not in the processing duration:
+    /// the request duration still counts from the start of the handling, the processing
+    /// duration from the moment the body was read in full, and the arrival log line carries the
+    /// body read. A request whose body arrives at once is observed in both too.
+    #[tokio::test]
+    async fn a_slow_request_body_counts_in_the_body_read_not_in_processing() {
+        use futures_util::StreamExt;
+        if !store_up("redis://127.0.0.1:6379", "the test Redis").await {
+            return;
+        }
+        health::init_metrics();
+        let net = "testnet-handler-body-read";
+        let mut config = config(
+            net,
+            "redis://127.0.0.1:6379/1",
+            "127.0.0.1:1",
+            "http://127.0.0.1:1",
+        );
+        config.hpke_keys = hybrid_config(net).hpke_keys;
+        config.host_list = host_list::HostListSettings {
+            mode: host_list::PublishMode::All,
+            max_age_secs: 300,
+        };
+        let origin = origin_env("sync", true);
+        let cache = base_cache(&config, &origin, PEER_WAIT).await;
+        let state = app_state(config, origin, cache);
+        let list = || {
+            bhttp(
+                "GET",
+                "lwd.example.com",
+                host_list::HOST_LIST_PATH,
+                "application/json",
+                b"",
+            )
+        };
+        let keys = state.hpke.as_ref().unwrap();
+        let (slow, _, _) = seal_hybrid(&keys.public_config_all(), &list());
+        let (fast, _, _) = seal_hybrid(&keys.public_config_all(), &list());
+
+        #[derive(Clone, Default)]
+        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = Captured::default();
+        let writer = out.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logs = tracing::subscriber::set_default(subscriber);
+        // Other tests register the handler's callsites on their threads at the same time; one
+        // that did so while this subscriber was being set may have cached that no subscriber
+        // wants them. A refused request on a state of its own (another network label) registers
+        // the arrival line's callsite here first, if no test has yet; then the interest of every
+        // registered callsite is recomputed with this subscriber in place.
+        let warmup = app_state_with(
+            hybrid_config("testnet-handler-body-read-warmup"),
+            origin_env("sync", true),
+            None,
+        );
+        let (mut refused, _, _) = seal_hybrid(
+            &warmup.hpke.as_ref().unwrap().public_config_all(),
+            b"a request",
+        );
+        *refused.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            post_sealed(&warmup, refused).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        tracing::callsite::rebuild_interest_cache();
+
+        const PAUSE: Duration = Duration::from_millis(500);
+        let half = slow.len() / 2;
+        let parts = vec![
+            bytes::Bytes::copy_from_slice(&slow[..half]),
+            bytes::Bytes::copy_from_slice(&slow[half..]),
+        ];
+        let body = futures_util::stream::iter(parts.into_iter().enumerate()).then(
+            |(i, part)| async move {
+                if i == 1 {
+                    tokio::time::sleep(PAUSE).await;
+                }
+                Ok::<_, std::io::Error>(part)
+            },
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "content-type",
+            ohttp_chunked::CONTENT_TYPE_CHUNKED_REQ.parse().unwrap(),
+        );
+        let response = gateway_handler(
+            State(state.clone()),
+            axum::extract::ConnectInfo("127.0.0.1:9".parse().unwrap()),
+            headers,
+            Body::from_stream(body),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 1 << 24)
+            .await
+            .unwrap();
+        assert_eq!(post_sealed(&state, fast).await.0, StatusCode::OK);
+
+        // Both bodies were read under the hybrid suite (observed after decapsulation); the slow
+        // one took the pause.
+        let name = "ohttp_request_body_read_duration_seconds";
+        let (count, read_sum) = histogram(name, net, None);
+        assert_eq!(count, 2);
+        assert_eq!(histogram(name, net, Some(("kem", "mlkem1024p384"))).0, 2);
+        assert!(read_sum >= PAUSE.as_secs_f64(), "{read_sum}");
+        // The request duration still holds the pause. The processing duration has the same
+        // requests, under the same suite, each one its request duration less its body read, so
+        // the pause is not in it.
+        let (count, total) = histogram("ohttp_request_duration_seconds", net, None);
+        assert_eq!(count, 2);
+        assert!(total >= PAUSE.as_secs_f64(), "{total}");
+        let name = "ohttp_request_processing_duration_seconds";
+        let (count, processing_sum) = histogram(name, net, None);
+        assert_eq!(count, 2);
+        assert_eq!(histogram(name, net, Some(("kem", "mlkem1024p384"))).0, 2);
+        assert!(
+            (total - read_sum - processing_sum).abs() < 1e-6,
+            "{total} = {read_sum} + {processing_sum}"
+        );
+
+        // The arrival lines carry the body reads, in whole milliseconds.
+        let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let body_read_ms: Vec<u64> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["fields"]["message"] == "Gateway received OHTTP request")
+            .filter(|v| v["fields"]["network"] == net)
+            .map(|v| v["fields"]["body_read_ms"].as_u64().expect("body_read_ms"))
+            .collect();
+        assert_eq!(body_read_ms.len(), 2, "{text}");
+        assert!(
+            body_read_ms
+                .iter()
+                .any(|&ms| ms >= PAUSE.as_millis() as u64),
+            "{body_read_ms:?}"
+        );
+        // Each line drops less than 1 ms of its body read.
+        let lost = read_sum * 1000.0 - body_read_ms.iter().sum::<u64>() as f64;
+        assert!(
+            (-1e-6..2.0 + 1e-6).contains(&lost),
+            "{body_read_ms:?} {read_sum}"
+        );
+    }
+
+    /// (count, sum) of the histogram `name` over the series whose `network` is `net` and whose
+    /// label `label` (when given) has the value.
+    fn histogram(name: &str, net: &str, label: Option<(&str, &str)>) -> (u64, f64) {
+        health::REGISTRY
+            .gather()
+            .iter()
+            .filter(|f| f.get_name() == name)
+            .flat_map(|f| f.get_metric().iter())
+            .filter(|m| health::label_value(m, "network").as_deref() == Some(net))
+            .filter(|m| label.is_none_or(|(k, v)| health::label_value(m, k).as_deref() == Some(v)))
+            .fold((0, 0.0), |(c, s), m| {
+                let h = m.get_histogram();
+                (c + h.get_sample_count(), s + h.get_sample_sum())
+            })
+    }
+
+    /// The body read is observed for every request whose body was read in full, refusals after
+    /// it included (under `-`: never decapsulated), with no processing duration; a request
+    /// refused before its body was read in full is not observed. A forwarded WRITE is observed at
+    /// the receiving gateway under the forwarding secret's name. No store is involved: every
+    /// request here is refused before the replay check.
+    #[tokio::test]
+    async fn the_body_read_is_observed_once_the_body_was_read_in_full() {
+        health::init_metrics();
+        let net = "testnet-handler-body-read-refused";
+        let state = app_state_with(hybrid_config(net), origin_env("sync", true), None);
+        let keys = state.hpke.as_ref().unwrap();
+        let (mut sealed, _, _) = seal_hybrid(&keys.public_config_all(), b"a request");
+        // Its last chunk no longer opens.
+        *sealed.last_mut().unwrap() ^= 1;
+        let headers = || {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                "content-type",
+                ohttp_chunked::CONTENT_TYPE_CHUNKED_REQ.parse().unwrap(),
+            );
+            headers
+        };
+        let read = "ohttp_request_body_read_duration_seconds";
+        let processing = "ohttp_request_processing_duration_seconds";
+
+        // Refused after the body read: observed, under `-`.
+        assert_eq!(
+            post_sealed(&state, sealed.clone()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(histogram(read, net, None).0, 1);
+        assert_eq!(histogram(read, net, Some(("kem", "-"))).0, 1);
+        assert_eq!(histogram(read, net, Some(("relay", "-"))).0, 1);
+
+        // At the receiving gateway of a forwarded WRITE: under the forwarding secret's name.
+        let response = health::as_forwarded(handle_ohttp(
+            state.clone(),
+            headers(),
+            Body::from(sealed.clone()),
+            Entry::Forwarded { name: "forwarder" },
+        ))
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(histogram(read, net, None).0, 2);
+        assert_eq!(histogram(read, net, Some(("relay", "forwarder"))).0, 1);
+
+        // Refused before the body was read in full: not observed. A declared length over the
+        // cap, and a body whose stream fails.
+        let mut too_large = headers();
+        too_large.insert(
+            axum::http::header::CONTENT_LENGTH,
+            (MAX_ENCAPSULATED_REQUEST_BYTES + 1).into(),
+        );
+        let response = gateway_handler(
+            State(state.clone()),
+            axum::extract::ConnectInfo("127.0.0.1:9".parse().unwrap()),
+            too_large,
+            Body::from(sealed.clone()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let failing = futures_util::stream::iter(vec![
+            Ok(bytes::Bytes::copy_from_slice(&sealed[..8])),
+            Err(std::io::Error::other("the sender went away")),
+        ]);
+        let response = gateway_handler(
+            State(state.clone()),
+            axum::extract::ConnectInfo("127.0.0.1:9".parse().unwrap()),
+            headers(),
+            Body::from_stream(failing),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(histogram(read, net, None).0, 2);
+
+        // None of these observed a request duration.
+        assert_eq!(histogram("ohttp_request_duration_seconds", net, None).0, 0);
+        assert_eq!(histogram(processing, net, None).0, 0);
     }
 
     /// The third-party host list (THIRD_PARTY_HOSTS_PUBLISH) through the OHTTP handler: answered
