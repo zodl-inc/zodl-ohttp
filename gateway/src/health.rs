@@ -43,7 +43,7 @@ lazy_static::lazy_static! {
     static ref OHTTP_TRACED_REQUEST_DURATION_SECONDS: HistogramVec = HistogramVec::new(
         prometheus::HistogramOpts::new(
             "ohttp_traced_request_duration_seconds",
-            "OHTTP request duration in seconds, requests with a client trace id only; the labels of ohttp_request_duration_seconds (kem: the HPKE suite of the request's key, x25519 or mlkem1024p384; - only outside the handling of a request)"
+            "OHTTP request duration in seconds, requests with a client trace id only (deprecated: the same observations are ohttp_request_duration_seconds{traffic=\"synthetic\"}); the labels of ohttp_request_duration_seconds without traffic (kem: the HPKE suite of the request's key, x25519 or mlkem1024p384)"
         )
         .buckets(DURATION_BUCKETS.to_vec()),
         &["network", "hop", "backend", "rpc", "kem"]
@@ -54,10 +54,10 @@ lazy_static::lazy_static! {
     static ref OHTTP_REQUEST_BODY_READ_DURATION_SECONDS: HistogramVec = HistogramVec::new(
         prometheus::HistogramOpts::new(
             "ohttp_request_body_read_duration_seconds",
-            "Time from the start of the handling of an Encapsulated Request until its body was read in full, in seconds, by the relay that sent it (relay, as in ohttp_requests_total) and the suite of its key (kem: x25519, mlkem1024p384; - for a request that was not decapsulated). It holds the checks before the read and the transfer of the body to the gateway; a relay that streams the request body as it arrives from the client adds the client's upload time. Requests whose body was not read in full (refused before, too large, unreadable, over the body budget) are not observed"
+            "Time from the start of the handling of an Encapsulated Request until its body was read in full, in seconds, by the relay that sent it (relay, as in ohttp_requests_total) and the suite of its key (kem: x25519, mlkem1024p384; - for a request that was not decapsulated) and traffic (synthetic or user, as in ohttp_requests_total). It holds the checks before the read and the transfer of the body to the gateway; a relay that streams the request body as it arrives from the client adds the client's upload time. Requests whose body was not read in full (refused before, too large, unreadable, over the body budget) are not observed"
         )
         .buckets(BODY_READ_BUCKETS.to_vec()),
-        &["network", "relay", "kem"]
+        &["network", "relay", "kem", "traffic"]
     )
     .unwrap();
 
@@ -66,10 +66,10 @@ lazy_static::lazy_static! {
     static ref OHTTP_REQUEST_PROCESSING_DURATION_SECONDS: HistogramVec = HistogramVec::new(
         prometheus::HistogramOpts::new(
             "ohttp_request_processing_duration_seconds",
-            "OHTTP request duration in seconds from the moment the request's body was read in full until the duration is recorded (upstream and forwarding time included): each observation of ohttp_request_duration_seconds less its request's body read, with the same labels and buckets (kem: the HPKE suite of the request's key, x25519 or mlkem1024p384)"
+            "OHTTP request duration in seconds from the moment the request's body was read in full until the duration is recorded (upstream and forwarding time included): each observation of ohttp_request_duration_seconds less its request's body read, with the same labels and buckets (kem: the HPKE suite of the request's key, x25519 or mlkem1024p384; traffic: synthetic or user, as in ohttp_requests_total)"
         )
         .buckets(DURATION_BUCKETS.to_vec()),
-        &["network", "hop", "backend", "rpc", "kem"]
+        &["network", "hop", "backend", "rpc", "kem", "traffic"]
     )
     .unwrap();
 
@@ -430,15 +430,15 @@ lazy_static::lazy_static! {
     pub static ref REGISTRY: Registry = Registry::new();
 
     static ref OHTTP_REQUESTS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_requests_total", "Total OHTTP requests by status and labels; relay = the RELAY_SECRETS entry that authenticated the request (for a forwarded WRITE the WRITE_FORWARD_SECRETS entry), - when relay authentication is off or the request was refused before it; kem = the HPKE suite of the request's key (x25519, mlkem1024p384), - before the request was decapsulated"),
-        &["status", "mode", "network", "hop", "method", "http_status", "grpc_status", "backend", "route_class", "relay", "kem"]
+        Opts::new("ohttp_requests_total", "Total OHTTP requests by status and labels; relay = the RELAY_SECRETS entry that authenticated the request (for a forwarded WRITE the WRITE_FORWARD_SECRETS entry), - when relay authentication is off or the request was refused before it; kem = the HPKE suite of the request's key (x25519, mlkem1024p384), - before the request was decapsulated; traffic = synthetic for a request whose outer request carried a valid client trace id (synthetic checks, test tools, debug builds; a forwarded WRITE also when marked so by the read origin), else user"),
+        &["status", "mode", "network", "hop", "method", "http_status", "grpc_status", "backend", "route_class", "relay", "kem", "traffic"]
     )
     .unwrap();
 
     static ref OHTTP_REQUEST_DURATION_SECONDS: HistogramVec = HistogramVec::new(
-        prometheus::HistogramOpts::new("ohttp_request_duration_seconds", "OHTTP request duration in seconds; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - only when recorded outside the handling of a request, never for an answered OHTTP request")
+        prometheus::HistogramOpts::new("ohttp_request_duration_seconds", "OHTTP request duration in seconds; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - only when recorded outside the handling of a request, never for an answered OHTTP request; traffic: synthetic or user, as in ohttp_requests_total")
             .buckets(DURATION_BUCKETS.to_vec()),
-        &["network", "hop", "backend", "rpc", "kem"]
+        &["network", "hop", "backend", "rpc", "kem", "traffic"]
     )
     .unwrap();
 
@@ -1506,7 +1506,18 @@ pub fn normalize_backend(
 pub fn record_request(status: &str, mode: &str) {
     OHTTP_REQUESTS_TOTAL
         .with_label_values(&[
-            status, mode, "unknown", "-", "-", "-", "-", "-", "-", "-", "-",
+            status,
+            mode,
+            "unknown",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            request_traffic(),
         ])
         .inc();
 }
@@ -1531,25 +1542,87 @@ fn forwarded() -> bool {
     FORWARDED.try_with(|_| ()).is_ok()
 }
 
+/// The per-request labels of the request being handled: the suite of its key once it is
+/// decapsulated (`kem`, [`set_request_kem`]) and whether it is synthetic traffic (`traffic`,
+/// [`set_request_synthetic`]).
+#[derive(Clone, Copy)]
+struct RequestLabels {
+    kem: &'static str,
+    synthetic: bool,
+}
+
+const NO_REQUEST_LABELS: RequestLabels = RequestLabels {
+    kem: "-",
+    synthetic: false,
+};
+
 tokio::task_local! {
-    /// The suite of the request being handled, once it is decapsulated (`set_request_kem`).
-    static REQUEST_KEM: std::cell::Cell<&'static str>;
+    /// The labels of the request being handled (`RequestLabels`).
+    static REQUEST_KEM: std::cell::Cell<RequestLabels>;
 }
 
 /// Run `f`, the handling of one Encapsulated Request, so that the metrics it records carry the
-/// `kem` label: `-` until [`set_request_kem`] names the suite. It covers the handler future,
-/// also while it is dropped (tokio drops a scoped future inside its scope). The response body,
-/// polled after the handler, carries the label with [`carry_request_kem`]. Work the handler
-/// hands to a task of its own (`tokio::spawn`) is not covered: what that task records carries
-/// `-`.
+/// `kem` label (`-` until [`set_request_kem`] names the suite) and the `traffic` label (`user`
+/// unless [`set_request_synthetic`] was called). It covers the handler future, also while it is
+/// dropped (tokio drops a scoped future inside its scope). The response body, polled after the
+/// handler, carries both with [`carry_request_kem`]. Work the handler hands to a task of its own
+/// (`tokio::spawn`) is not covered: what that task records carries `-` and `user`.
 pub async fn with_request_kem<F: std::future::Future>(f: F) -> F::Output {
-    REQUEST_KEM.scope(std::cell::Cell::new("-"), f).await
+    REQUEST_KEM
+        .scope(std::cell::Cell::new(NO_REQUEST_LABELS), f)
+        .await
 }
 
 /// The request being handled was decapsulated under the suite `kem` (its metric label).
 pub fn set_request_kem(kem: &'static str) {
     let kem = kem_label(kem);
-    let _ = REQUEST_KEM.try_with(|cell| cell.set(kem));
+    let _ = REQUEST_KEM.try_with(|cell| cell.set(RequestLabels { kem, ..cell.get() }));
+}
+
+/// The request being handled is synthetic traffic: its outer request carried a valid client
+/// trace id (`X-Client-Trace-Id`), which synthetic checks, test tools and debug builds send and
+/// release clients do not (a forwarded WRITE also when the read origin marked it). Its request
+/// metrics carry `traffic="synthetic"`.
+pub fn set_request_synthetic() {
+    let _ = REQUEST_KEM.try_with(|cell| {
+        cell.set(RequestLabels {
+            synthetic: true,
+            ..cell.get()
+        })
+    });
+}
+
+/// Whether the request being handled is synthetic traffic ([`set_request_synthetic`]); false
+/// outside a request.
+fn request_synthetic() -> bool {
+    REQUEST_KEM
+        .try_with(|cell| cell.get().synthetic)
+        .unwrap_or(false)
+}
+
+/// The `traffic` label of the request being handled: `synthetic` once
+/// [`set_request_synthetic`] was called for it, else `user` (also outside a request). Two
+/// values only.
+pub fn request_traffic() -> &'static str {
+    if request_synthetic() {
+        "synthetic"
+    } else {
+        "user"
+    }
+}
+
+/// Run `f` with the labels of a request that is not decapsulated (`kem` `-`) and the traffic
+/// class given by `synthetic` (`synthetic` or `user`): what a receiving gateway records about a
+/// forwarded WRITE before it handles it (a decline) carries the class the WRITE would have once
+/// handled.
+pub fn with_request_traffic<R>(synthetic: bool, f: impl FnOnce() -> R) -> R {
+    REQUEST_KEM.sync_scope(
+        std::cell::Cell::new(RequestLabels {
+            kem: "-",
+            synthetic,
+        }),
+        f,
+    )
 }
 
 /// `kem` as a label value: one of the gateway's suites, anything else `-`, so the label holds
@@ -1564,7 +1637,7 @@ fn kem_label(kem: &'static str) -> &'static str {
 /// The suite of the request being handled (`x25519`, `mlkem1024p384`), `-` before it is
 /// decapsulated or outside a request: the `kem` label of its metrics and its log lines.
 pub fn request_kem() -> &'static str {
-    REQUEST_KEM.try_with(|cell| cell.get()).unwrap_or("-")
+    REQUEST_KEM.try_with(|cell| cell.get().kem).unwrap_or("-")
 }
 
 tokio::task_local! {
@@ -1596,29 +1669,32 @@ pub fn set_request_body_read(elapsed: std::time::Duration) {
 /// the forwarding secret's name).
 pub fn observe_body_read(network: &str, relay: &str, elapsed: std::time::Duration) {
     OHTTP_REQUEST_BODY_READ_DURATION_SECONDS
-        .with_label_values(&[network, relay, request_kem()])
+        .with_label_values(&[network, relay, request_kem(), request_traffic()])
         .observe(elapsed.as_secs_f64());
 }
 
-/// `stream` with the `kem` label of the request being handled carried into it: the response
-/// body is polled after the handler has returned (outside [`with_request_kem`]), so every
-/// metric recorded while it streams, or while it is dropped (a client that went away), would
-/// otherwise carry `-`. The suite is taken when this is called, after decapsulation: the stream
-/// itself does not name it.
+/// `stream` with the `kem` and `traffic` labels of the request being handled carried into it:
+/// the response body is polled after the handler has returned (outside [`with_request_kem`]),
+/// so every metric recorded while it streams, or while it is dropped (a client that went away),
+/// would otherwise carry `-` and `user`. The labels are taken when this is called, after
+/// decapsulation: the stream itself does not name them.
 pub fn carry_request_kem<S>(stream: S) -> impl futures_util::Stream<Item = S::Item> + Send
 where
     S: futures_util::Stream + Send + 'static,
     S::Item: Send,
 {
     CarryKem {
-        kem: request_kem(),
+        labels: REQUEST_KEM
+            .try_with(|cell| cell.get())
+            .unwrap_or(NO_REQUEST_LABELS),
         inner: Some(Box::pin(stream)),
     }
 }
 
-/// See [`carry_request_kem`]: every poll of `inner`, and its drop, run with `kem` set.
+/// See [`carry_request_kem`]: every poll of `inner`, and its drop, run with the request's labels
+/// set.
 struct CarryKem<S> {
-    kem: &'static str,
+    labels: RequestLabels,
     inner: Option<std::pin::Pin<Box<S>>>,
 }
 
@@ -1631,16 +1707,17 @@ impl<S: futures_util::Stream> futures_util::Stream for CarryKem<S> {
     ) -> std::task::Poll<Option<S::Item>> {
         // Unpin: the stream itself is boxed.
         let this = self.get_mut();
-        let kem = this.kem;
+        let labels = this.labels;
         let Some(inner) = this.inner.as_mut() else {
             return std::task::Poll::Ready(None);
         };
-        let next =
-            REQUEST_KEM.sync_scope(std::cell::Cell::new(kem), || inner.as_mut().poll_next(cx));
+        let next = REQUEST_KEM.sync_scope(std::cell::Cell::new(labels), || {
+            inner.as_mut().poll_next(cx)
+        });
         if let std::task::Poll::Ready(None) = next {
             // Ended: dropped now, inside the scope, and never polled again.
             if let Some(inner) = this.inner.take() {
-                REQUEST_KEM.sync_scope(std::cell::Cell::new(kem), move || drop(inner));
+                REQUEST_KEM.sync_scope(std::cell::Cell::new(labels), move || drop(inner));
             }
         }
         next
@@ -1650,7 +1727,7 @@ impl<S: futures_util::Stream> futures_util::Stream for CarryKem<S> {
 impl<S> Drop for CarryKem<S> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            REQUEST_KEM.sync_scope(std::cell::Cell::new(self.kem), move || drop(inner));
+            REQUEST_KEM.sync_scope(std::cell::Cell::new(self.labels), move || drop(inner));
         }
     }
 }
@@ -1757,28 +1834,25 @@ pub fn record_request_detailed(
             route_class,
             relay,
             request_kem(),
+            request_traffic(),
         ])
         .inc();
 }
 
 /// Observes a request duration, labelled with the suite of the request's key (`kem`, as in
-/// `ohttp_requests_total`). `traced`: the outer request carried a valid client trace id; the
-/// duration then also goes into `ohttp_traced_request_duration_seconds`. `duration_secs` counts
+/// `ohttp_requests_total`) and its traffic class (`traffic`, [`request_traffic`]). A synthetic
+/// request's duration also goes into `ohttp_traced_request_duration_seconds` (deprecated; the
+/// same observations as `traffic="synthetic"`, kept without the label). `duration_secs` counts
 /// from the start of the request's handling; once its body was read in full
 /// ([`set_request_body_read`]), the duration less that body read also goes into
 /// `ohttp_request_processing_duration_seconds` (never below 0).
-pub fn record_duration(
-    network: &str,
-    hop: &str,
-    backend: &str,
-    rpc: &str,
-    duration_secs: f64,
-    traced: bool,
-) {
+pub fn record_duration(network: &str, hop: &str, backend: &str, rpc: &str, duration_secs: f64) {
     if forwarded() {
         return;
     }
-    let labels = [network, hop, backend, rpc, request_kem()];
+    let kem = request_kem();
+    let synthetic = request_synthetic();
+    let labels = [network, hop, backend, rpc, kem, request_traffic()];
     OHTTP_REQUEST_DURATION_SECONDS
         .with_label_values(&labels)
         .observe(duration_secs);
@@ -1788,9 +1862,10 @@ pub fn record_duration(
             .with_label_values(&labels)
             .observe((duration_secs - body_read.as_secs_f64()).max(0.0));
     }
-    if traced {
+    if synthetic {
+        // The deprecated copy keeps its own labels, without `traffic`.
         OHTTP_TRACED_REQUEST_DURATION_SECONDS
-            .with_label_values(&labels)
+            .with_label_values(&[network, hop, backend, rpc, kem])
             .observe(duration_secs);
     }
 }
@@ -3528,7 +3603,7 @@ mod tests {
         let count = |kem: &str| {
             super::OHTTP_REQUESTS_TOTAL
                 .with_label_values(&[
-                    "ok", "ohttp", net, "ohttp", "POST", "200", "0", "-", "lwd", "-", kem,
+                    "ok", "ohttp", net, "ohttp", "POST", "200", "0", "-", "lwd", "-", kem, "user",
                 ])
                 .get()
         };
@@ -4093,19 +4168,19 @@ mod tests {
         init_metrics();
         let net = "testnet-processing-duration";
         with_request_body_read(async {
-            record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.4, false);
+            record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.4);
             set_request_body_read(std::time::Duration::from_millis(150));
-            record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.2, false);
-            record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.1, false);
+            record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.2);
+            record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.1);
             as_forwarded(async {
-                record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.2, false);
+                record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.2);
             })
             .await;
         })
         .await;
-        record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.3, false);
+        record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.3);
         set_request_body_read(std::time::Duration::from_millis(100));
-        record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.3, false);
+        record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.3);
 
         let (count, sum) = histogram_of("ohttp_request_duration_seconds", net, None);
         assert_eq!(count, 5);
@@ -4158,10 +4233,10 @@ mod tests {
     fn test_record_duration_with_rpc_label() {
         init_metrics();
         // Record durations with different RPC methods
-        record_duration("testnet", "ohttp", "lwd", "GetLatestBlock", 0.15, false);
-        record_duration("testnet", "ohttp", "lwd", "SendTransaction", 0.25, false);
-        record_duration("testnet", "ohttp", "lwd", "GetBlockRange", 0.10, false);
-        record_duration("testnet", "ohttp", "lwd", "other", 0.05, false);
+        record_duration("testnet", "ohttp", "lwd", "GetLatestBlock", 0.15);
+        record_duration("testnet", "ohttp", "lwd", "SendTransaction", 0.25);
+        record_duration("testnet", "ohttp", "lwd", "GetBlockRange", 0.10);
+        record_duration("testnet", "ohttp", "lwd", "other", 0.05);
 
         let families = REGISTRY.gather();
         let histogram = families
@@ -4212,14 +4287,7 @@ mod tests {
     fn duration_histograms_use_the_fine_buckets_and_keep_the_old_bounds() {
         init_metrics();
         // A network label of its own: the registry is shared with the other tests.
-        record_duration(
-            "buckets-test",
-            "ohttp",
-            "lwd",
-            "SendTransaction",
-            0.4,
-            false,
-        );
+        record_duration("buckets-test", "ohttp", "lwd", "SendTransaction", 0.4);
         OHTTP_UPSTREAM_REQUEST_DURATION_SECONDS
             .with_label_values(&["buckets-test", "lwd", "SendTransaction", "-"])
             .observe(0.4);
@@ -4274,12 +4342,19 @@ mod tests {
         assert!(at(0.5) > at(0.35));
     }
 
-    #[test]
-    fn traced_durations_go_into_both_histograms_untraced_only_into_the_main_one() {
+    #[tokio::test]
+    async fn traced_durations_go_into_both_histograms_untraced_only_into_the_main_one() {
         init_metrics();
         // Network labels of their own: the registry is shared with the other tests.
-        record_duration("traced", "ohttp", "lwd", "GetLatestBlock", 0.2, true);
-        record_duration("untraced", "ohttp", "lwd", "GetLatestBlock", 0.2, false);
+        with_request_kem(async {
+            set_request_synthetic();
+            record_duration("traced", "ohttp", "lwd", "GetLatestBlock", 0.2);
+        })
+        .await;
+        with_request_kem(async {
+            record_duration("untraced", "ohttp", "lwd", "GetLatestBlock", 0.2);
+        })
+        .await;
 
         let families = REGISTRY.gather();
         let series = |name: &str, network: &str| {
@@ -4310,8 +4385,11 @@ mod tests {
                 })
         };
 
-        let main = series("ohttp_request_duration_seconds", "traced").unwrap();
+        let mut main = series("ohttp_request_duration_seconds", "traced").unwrap();
         let traced = series("ohttp_traced_request_duration_seconds", "traced").unwrap();
+        // The main histogram has `traffic` in addition, `synthetic` for a traced request.
+        let at = main.0.iter().position(|(k, _)| k == "traffic").unwrap();
+        assert_eq!(main.0.remove(at).1, "synthetic");
         assert_eq!(main, traced, "same labels, buckets and counts");
         assert_eq!(traced.2, 1);
         let bounds: Vec<f64> = traced.1.iter().map(|b| b.0).collect();
@@ -4363,7 +4441,7 @@ mod tests {
             record_response_truncated(net);
             record_chunk_sent(net, "full");
             record_send_tx_result(net, "relay-a", request_kem(), "accepted");
-            record_duration(net, "ohttp", "lwd", "SendTransaction", 0.01, true);
+            record_duration(net, "ohttp", "lwd", "SendTransaction", 0.01);
             record_hub_check_path(net, "main");
             observe_replay_write_wait(net, true, std::time::Duration::from_millis(1));
             observe_replay_local_aof(net, true, std::time::Duration::from_millis(1));
@@ -4402,7 +4480,7 @@ mod tests {
         }
         record();
         // (name, labels identifying this test's series)
-        let cases: [(&str, (&str, &str)); 52] = [
+        let cases: [(&str, (&str, &str)); 51] = [
             ("ohttp_upstream_requests_total", ("network", net)),
             ("ohttp_upstream_request_duration_seconds", ("network", net)),
             ("ohttp_upstream_errors_total", ("network", net)),
@@ -4438,7 +4516,6 @@ mod tests {
             ("ohttp_cache_tip_mismatch_total", ("network", net)),
             ("ohttp_send_tx_results_total", ("network", net)),
             ("ohttp_request_duration_seconds", ("network", net)),
-            ("ohttp_traced_request_duration_seconds", ("network", net)),
             ("ohttp_replay_peer_total", ("network", net)),
             ("ohttp_replay_write_fallback_total", ("network", net)),
             ("ohttp_replay_read_fallback_total", ("network", net)),
@@ -4523,6 +4600,46 @@ mod tests {
         }
     }
 
+    /// The traffic class of a request: `user` unless it was marked synthetic, also outside a
+    /// request, and carried with the suite into a response stream polled after the handler.
+    #[tokio::test]
+    async fn the_traffic_class_is_carried_like_the_suite() {
+        use futures_util::StreamExt;
+        init_metrics();
+        let net = "traffic-carry-test";
+        let record = || {
+            record_request_detailed(
+                "ok", "ohttp", net, "ohttp", "POST", 200, "0", "-", "lwd", "-",
+            )
+        };
+        assert_eq!(request_traffic(), "user");
+        let stream = with_request_kem(async {
+            assert_eq!(request_traffic(), "user");
+            set_request_kem("x25519");
+            set_request_synthetic();
+            assert_eq!((request_kem(), request_traffic()), ("x25519", "synthetic"));
+            record();
+            carry_request_kem(futures_util::stream::iter([0]).map(move |i| {
+                record();
+                i
+            }))
+        })
+        .await;
+        assert_eq!(request_traffic(), "user");
+        assert_eq!(stream.collect::<Vec<_>>().await, vec![0]);
+        record();
+        let count = |kem: &str, traffic: &str| {
+            OHTTP_REQUESTS_TOTAL
+                .with_label_values(&[
+                    "ok", "ohttp", net, "ohttp", "POST", "200", "0", "-", "lwd", "-", kem, traffic,
+                ])
+                .get()
+        };
+        assert_eq!(count("x25519", "synthetic"), 2);
+        assert_eq!(count("-", "user"), 1);
+        assert_eq!(count("x25519", "user") + count("-", "synthetic"), 0);
+    }
+
     /// A request duration carries the suite of the request's key, in both histograms; outside a
     /// request (or before decapsulation) it is `-`.
     #[tokio::test]
@@ -4532,11 +4649,12 @@ mod tests {
         for kem in ["x25519", "mlkem1024p384"] {
             with_request_kem(async {
                 set_request_kem(kem);
-                record_duration(net, "ohttp", "lwd", "SendTransaction", 0.2, true);
+                set_request_synthetic();
+                record_duration(net, "ohttp", "lwd", "SendTransaction", 0.2);
             })
             .await;
         }
-        record_duration(net, "ohttp", "lwd", "SendTransaction", 0.2, false);
+        record_duration(net, "ohttp", "lwd", "SendTransaction", 0.2);
         let families = REGISTRY.gather();
         for (name, expected) in [
             (
