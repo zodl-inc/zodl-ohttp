@@ -318,7 +318,7 @@ const KIND: RequestKind<'static> = RequestKind {
 };
 
 async fn forward(f: &Forwarder) -> Forwarded {
-    f.forward(Bytes::from_static(b"encapsulated"), &[], KIND)
+    f.forward(Bytes::from_static(b"encapsulated"), &[], KIND, false)
         .await
 }
 
@@ -932,7 +932,9 @@ async fn a_write_given_up_before_its_connection_is_ready_never_arrives() {
     .unwrap()
     .unwrap();
     let f = Forwarder::new(config, net.to_string()).unwrap();
-    let outcome = f.forward(Bytes::from_static(b"first"), &[], KIND).await;
+    let outcome = f
+        .forward(Bytes::from_static(b"first"), &[], KIND, false)
+        .await;
     assert!(
         matches!(outcome, Forwarded::Declined("unsent")),
         "{outcome:?}"
@@ -945,7 +947,9 @@ async fn a_write_given_up_before_its_connection_is_ready_never_arrives() {
         bodies.lock().unwrap().is_empty(),
         "the unsent WRITE arrived"
     );
-    let outcome = f.forward(Bytes::from_static(b"second"), &[], KIND).await;
+    let outcome = f
+        .forward(Bytes::from_static(b"second"), &[], KIND, false)
+        .await;
     assert!(matches!(outcome, Forwarded::Answer(_)), "{outcome:?}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
