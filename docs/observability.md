@@ -35,13 +35,29 @@ with the client address) on the relay id after the fact.
 
 | Message | Fields beyond the ids |
 |---|---|
-| `Gateway received OHTTP request` | `bytes_in`, `kem` (always `-`: it precedes decapsulation) |
+| `Gateway received OHTTP request` | `bytes_in`, `body_read_ms` (from the start of the handling until the body was read in full), `kem` (always `-`: it precedes decapsulation) |
 | `Serving lightwalletd request` | `method`, `path`, `route`, `grpc_status`, `bytes_out`, `duration_ms`, `kem` |
 | `Streaming lightwalletd request` / `Lightwalletd response ended` | `route`, `grpc_status`, `outcome`, `bytes_out`, `duration_ms`, `kem` |
 | `Serving third-party request` | `method`, `path` (the policy pattern that admitted it, not the concrete path or query), `status`, `bytes_out`, `duration_ms`, `kem` |
 | `Serving gateway request` | `method`, `path`, `route`, `status`, `bytes_out`, `duration_ms`, `kem` |
 | `Forwarding to backend (streaming)` | `backend`, `method`, `path` (third-party: the policy pattern), `kem` |
 | `Forwarding to backend` | `backend`, `method`, `uri`, `kem` |
+
+The `duration_ms` of the later lines counts from the start of the handling, before the body was
+read, so it includes `body_read_ms`: the checks before the read and the transfer of the body to
+the gateway, small for a small body that a relay or load balancer buffered, plus the client's
+upload time behind a relay that streams the request body as it arrives from the client. On a
+`Serving ...` line, `duration_ms` less `body_read_ms` (lines joined on `request_id`) is the time
+after the read until the answer was dispatched, upstream calls included; on `Lightwalletd response
+ended` it also holds the time the streamed answer took to send. For a request with a later line
+that carries `duration_ms`, `body_read_ms` adds nothing the log did not carry before (to the
+millisecond): the arrival line was already logged once the body had been read, and the handling
+started `duration_ms` before the later line. For any other request whose body was read (a refusal
+after the read, such as a request that does not open, a replay, a parse or freshness refusal or a
+full decapsulation queue, or a request abandoned after the read), it is new: the time from the
+start of the handling to the end of the body, that is the gateway's checks before the read plus
+the transfer of the body, over the relay's link, plus, behind a relay that streams the request
+body, the client's upload. It carries nothing of the request's content beyond what `bytes_in` gives.
 
 `kem` is the HPKE suite of the request's key (`x25519`, `mlkem1024p384`; `-` before the request was
 decapsulated): the same value as the `kem` label of the metrics recorded while the request is
@@ -144,6 +160,21 @@ forwarding secret's name), so a sum over every relay counts it twice. The suites
 suite's decapsulation time per relay is the same histogram's `histogram_quantile` by
 `(le, relay)` over `kem="mlkem1024p384"`. Queries that `sum` keep working; one that matches an
 exact label set needs `relay` added.
+
+`ohttp_request_duration_seconds` counts from the start of the handling of a request until the
+answer is dispatched, so it includes the time the request's body took to arrive.
+`ohttp_request_body_read_duration_seconds{network,relay,kem}` is that time, until the body was read
+in full, and `ohttp_request_processing_duration_seconds` each request duration less its own body
+read, with the labels and buckets of `ohttp_request_duration_seconds` (upstream and forwarding
+time are still in it; traced requests too, with no traced copy). The two new histograms cover
+different requests and labels, so neither is the difference of the other two. A relay that
+streams the request body as it arrives from the client shows in the body read of its `relay`
+(`histogram_quantile(0.95, sum by (le, relay, kem) (rate(ohttp_request_body_read_duration_seconds_bucket[5m])))`),
+not in the processing duration. On a gateway that receives forwarded WRITEs, `relay` also holds
+the forwarding secret's name for those (a forwarded WRITE is observed at each gateway that read
+its body in full: not at a receiving gateway that declined it before the read).
+Latency objectives of the gateway read the processing duration; the time from the arrival of the
+outer request's head to the dispatch of the answer is the request duration.
 
 Each suite has its own decapsulation slots and its own wait queue, so a flood of one suite never
 refuses a request of the other: per suite, at most one decapsulation per core runs at once in a

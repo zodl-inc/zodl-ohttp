@@ -21,6 +21,16 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- Two new histograms split the request duration at the moment the request's body was read in
+  full. `ohttp_request_body_read_duration_seconds{network,relay,kem}` (buckets 0.5 ms to 30 s) is
+  the time from the start of the handling until then: the checks before the read and the transfer
+  of the body, small for a small buffered body, plus the client's upload time behind a relay that
+  streams the request body as it arrives. `ohttp_request_processing_duration_seconds` has the
+  labels and buckets of `ohttp_request_duration_seconds`, each of its observations less that
+  request's body read (upstream and forwarding time are still in it).
+  `ohttp_request_duration_seconds` is unchanged (it still counts from the start of the handling).
+  The `Gateway received OHTTP request` log line has a new field, `body_read_ms`; `duration_ms` of
+  the later lines is unchanged and includes it.
 - Every per-request counter and histogram recorded after decapsulation has one more label, `kem`,
   with the same value as the `kem` label of `ohttp_requests_total` for the same request: the HPKE
   suite of the request's key (`x25519`, `mlkem1024p384`). The metrics:

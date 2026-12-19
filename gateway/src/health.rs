@@ -28,6 +28,14 @@ const DURATION_BUCKETS: [f64; 16] = [
     0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.25, 0.35, 0.5, 0.75, 1.0, 1.5, 2.5, 5.0, 10.0,
 ];
 
+/// Buckets of `ohttp_request_body_read_duration_seconds`: from a body that was already buffered
+/// in front of the gateway (well under a millisecond) to one that trickles in up to the 30 s
+/// body read deadline.
+const BODY_READ_BUCKETS: [f64; 17] = [
+    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1.0, 2.5, 5.0,
+    10.0, 30.0,
+];
+
 // A block of its own: the main one below is at the macro recursion limit.
 lazy_static::lazy_static! {
     /// The same observations as `ohttp_request_duration_seconds`, for requests that carried a
@@ -36,6 +44,29 @@ lazy_static::lazy_static! {
         prometheus::HistogramOpts::new(
             "ohttp_traced_request_duration_seconds",
             "OHTTP request duration in seconds, requests with a client trace id only; the labels of ohttp_request_duration_seconds (kem: the HPKE suite of the request's key, x25519 or mlkem1024p384; - only outside the handling of a request)"
+        )
+        .buckets(DURATION_BUCKETS.to_vec()),
+        &["network", "hop", "backend", "rpc", "kem"]
+    )
+    .unwrap();
+
+    /// `ohttp_request_body_read_duration_seconds`: see `observe_body_read`.
+    static ref OHTTP_REQUEST_BODY_READ_DURATION_SECONDS: HistogramVec = HistogramVec::new(
+        prometheus::HistogramOpts::new(
+            "ohttp_request_body_read_duration_seconds",
+            "Time from the start of the handling of an Encapsulated Request until its body was read in full, in seconds, by the relay that sent it (relay, as in ohttp_requests_total) and the suite of its key (kem: x25519, mlkem1024p384; - for a request that was not decapsulated). It holds the checks before the read and the transfer of the body to the gateway; a relay that streams the request body as it arrives from the client adds the client's upload time. Requests whose body was not read in full (refused before, too large, unreadable, over the body budget) are not observed"
+        )
+        .buckets(BODY_READ_BUCKETS.to_vec()),
+        &["network", "relay", "kem"]
+    )
+    .unwrap();
+
+    /// The observations of `ohttp_request_duration_seconds`, each less the time its request's
+    /// body took to arrive (`ohttp_request_body_read_duration_seconds`).
+    static ref OHTTP_REQUEST_PROCESSING_DURATION_SECONDS: HistogramVec = HistogramVec::new(
+        prometheus::HistogramOpts::new(
+            "ohttp_request_processing_duration_seconds",
+            "OHTTP request duration in seconds from the moment the request's body was read in full until the duration is recorded (upstream and forwarding time included): each observation of ohttp_request_duration_seconds less its request's body read, with the same labels and buckets (kem: the HPKE suite of the request's key, x25519 or mlkem1024p384)"
         )
         .buckets(DURATION_BUCKETS.to_vec()),
         &["network", "hop", "backend", "rpc", "kem"]
@@ -1164,6 +1195,12 @@ pub fn init_metrics() {
         .register(Box::new(OHTTP_TRACED_REQUEST_DURATION_SECONDS.clone()))
         .ok();
     REGISTRY
+        .register(Box::new(OHTTP_REQUEST_PROCESSING_DURATION_SECONDS.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_REQUEST_BODY_READ_DURATION_SECONDS.clone()))
+        .ok();
+    REGISTRY
         .register(Box::new(OHTTP_WRITE_STAGE_DURATION_SECONDS.clone()))
         .ok();
     REGISTRY
@@ -1530,6 +1567,39 @@ pub fn request_kem() -> &'static str {
     REQUEST_KEM.try_with(|cell| cell.get()).unwrap_or("-")
 }
 
+tokio::task_local! {
+    /// How long the body of the request being handled took to arrive, counted from the start of
+    /// its handling, once it was read in full (`set_request_body_read`).
+    static REQUEST_BODY_READ: std::cell::Cell<Option<std::time::Duration>>;
+}
+
+/// Run `f`, the handling of one Encapsulated Request, so that its request durations are also
+/// observed without the time its body took to arrive
+/// (`ohttp_request_processing_duration_seconds`, see [`record_duration`]). Like
+/// [`with_request_kem`] it covers the handler future only.
+pub async fn with_request_body_read<F: std::future::Future>(f: F) -> F::Output {
+    REQUEST_BODY_READ.scope(std::cell::Cell::new(None), f).await
+}
+
+/// The body of the request being handled was read in full `elapsed` after its handling started.
+pub fn set_request_body_read(elapsed: std::time::Duration) {
+    let _ = REQUEST_BODY_READ.try_with(|cell| cell.set(Some(elapsed)));
+}
+
+/// The body of an Encapsulated Request sent by `relay` was read in full `elapsed` after its
+/// handling started (`ohttp_request_body_read_duration_seconds`). `relay`: the `relay` label of
+/// `ohttp_requests_total` for the same request (a configured `RELAY_SECRETS` or
+/// `WRITE_FORWARD_SECRETS` name, `-` when relay authentication is off), so the label stays as
+/// bounded as there; `kem`: the suite of the request being handled when this is called. Like
+/// `ohttp_decapsulate_duration_seconds`, a forwarded WRITE is observed at the read origin (under
+/// the relay that sent it) and, when the receiving gateway read its body in full, there too (under
+/// the forwarding secret's name).
+pub fn observe_body_read(network: &str, relay: &str, elapsed: std::time::Duration) {
+    OHTTP_REQUEST_BODY_READ_DURATION_SECONDS
+        .with_label_values(&[network, relay, request_kem()])
+        .observe(elapsed.as_secs_f64());
+}
+
 /// `stream` with the `kem` label of the request being handled carried into it: the response
 /// body is polled after the handler has returned (outside [`with_request_kem`]), so every
 /// metric recorded while it streams, or while it is dropped (a client that went away), would
@@ -1693,7 +1763,10 @@ pub fn record_request_detailed(
 
 /// Observes a request duration, labelled with the suite of the request's key (`kem`, as in
 /// `ohttp_requests_total`). `traced`: the outer request carried a valid client trace id; the
-/// duration then also goes into `ohttp_traced_request_duration_seconds`.
+/// duration then also goes into `ohttp_traced_request_duration_seconds`. `duration_secs` counts
+/// from the start of the request's handling; once its body was read in full
+/// ([`set_request_body_read`]), the duration less that body read also goes into
+/// `ohttp_request_processing_duration_seconds` (never below 0).
 pub fn record_duration(
     network: &str,
     hop: &str,
@@ -1709,6 +1782,12 @@ pub fn record_duration(
     OHTTP_REQUEST_DURATION_SECONDS
         .with_label_values(&labels)
         .observe(duration_secs);
+    // `duration_secs` counts from the start of the request's handling, as the body read does.
+    if let Some(body_read) = REQUEST_BODY_READ.try_with(|cell| cell.get()).ok().flatten() {
+        OHTTP_REQUEST_PROCESSING_DURATION_SECONDS
+            .with_label_values(&labels)
+            .observe((duration_secs - body_read.as_secs_f64()).max(0.0));
+    }
     if traced {
         OHTTP_TRACED_REQUEST_DURATION_SECONDS
             .with_label_values(&labels)
@@ -3988,6 +4067,91 @@ mod tests {
                 "other"
             );
         }
+    }
+
+    /// (count, sum) of the histogram `name` over the series whose `network` is `net`, and
+    /// whose label `label` (when given) has the value.
+    fn histogram_of(name: &str, net: &str, label: Option<(&str, &str)>) -> (u64, f64) {
+        REGISTRY
+            .gather()
+            .iter()
+            .filter(|f| f.get_name() == name)
+            .flat_map(|f| f.get_metric().iter())
+            .filter(|m| label_value(m, "network").as_deref() == Some(net))
+            .filter(|m| label.is_none_or(|(k, v)| label_value(m, k).as_deref() == Some(v)))
+            .fold((0, 0.0), |(c, s), m| {
+                let h = m.get_histogram();
+                (c + h.get_sample_count(), s + h.get_sample_sum())
+            })
+    }
+
+    /// A request duration is also observed less its request's body read, once the body was read
+    /// in full inside the handling of a request: not before, not outside one, never below 0, and
+    /// not for a forwarded WRITE (which observes no request duration at all).
+    #[tokio::test]
+    async fn the_processing_duration_is_the_duration_less_the_body_read() {
+        init_metrics();
+        let net = "testnet-processing-duration";
+        with_request_body_read(async {
+            record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.4, false);
+            set_request_body_read(std::time::Duration::from_millis(150));
+            record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.2, false);
+            record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.1, false);
+            as_forwarded(async {
+                record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.2, false);
+            })
+            .await;
+        })
+        .await;
+        record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.3, false);
+        set_request_body_read(std::time::Duration::from_millis(100));
+        record_duration(net, "ohttp", "lwd", "GetLatestBlock", 0.3, false);
+
+        let (count, sum) = histogram_of("ohttp_request_duration_seconds", net, None);
+        assert_eq!(count, 5);
+        assert!((sum - 1.3).abs() < 1e-9, "{sum}");
+        // 0.2 - 0.15, and 0.1 - 0.15 counted as 0.
+        let (count, sum) = histogram_of("ohttp_request_processing_duration_seconds", net, None);
+        assert_eq!(count, 2);
+        assert!((sum - 0.05).abs() < 1e-9, "{sum}");
+        // The same labels as the request duration.
+        assert_eq!(
+            histogram_of(
+                "ohttp_request_processing_duration_seconds",
+                net,
+                Some(("rpc", "GetLatestBlock"))
+            )
+            .0,
+            2
+        );
+    }
+
+    /// A body read is observed by relay under the suite of the request being handled when it is
+    /// observed: `-` before decapsulation and outside a request.
+    #[tokio::test]
+    async fn a_body_read_is_observed_by_relay_and_suite() {
+        init_metrics();
+        let net = "testnet-body-read";
+        let read = std::time::Duration::from_millis(40);
+        observe_body_read(net, "relay-a", read);
+        with_request_kem(async {
+            observe_body_read(net, "relay-a", read);
+            set_request_kem("mlkem1024p384");
+            observe_body_read(net, "relay-b", read);
+        })
+        .await;
+        let name = "ohttp_request_body_read_duration_seconds";
+        assert_eq!(histogram_of(name, net, None).0, 3);
+        assert_eq!(histogram_of(name, net, Some(("kem", "-"))).0, 2);
+        assert_eq!(histogram_of(name, net, Some(("relay", "relay-a"))).0, 2);
+        let (count, sum) = histogram_of(name, net, Some(("kem", "mlkem1024p384")));
+        assert_eq!(count, 1);
+        assert!((sum - 0.04).abs() < 1e-9, "{sum}");
+        assert_eq!(
+            histogram_of(name, net, Some(("relay", "relay-b"))).0,
+            1,
+            "the suite's observation is the second relay's"
+        );
     }
 
     #[test]
