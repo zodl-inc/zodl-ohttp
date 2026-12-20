@@ -820,6 +820,14 @@ fn main() -> Result<()> {
             request = request.header("content-type", "application/json");
         }
     }
+    // A run with a trace id (any non-empty one) is a synthetic check: it also marks itself inside
+    // the encapsulated request (`x-ohttp-synthetic: 1`), which reaches the gateway whatever the
+    // relay passes on of the outer headers. One bit; the gateway removes it before any backend
+    // sees the request. Unlike the rest of the header set it is not what a wallet sends: the
+    // request is about 20 bytes longer.
+    if trace.is_some() {
+        request = request.header("x-ohttp-synthetic", "1");
+    }
     let request = request.body(body.clone());
 
     // 3. HPKE seal as a chunked request (draft-ietf-ohai-chunked-ohttp-08 §6.1). The classic
