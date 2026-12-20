@@ -188,9 +188,25 @@ the WRITE, its declines included, by that mark (or a valid client trace id on th
 request, as at a relay entry). Real-user latency is
 `histogram_quantile(0.95, sum by (le) (rate(ohttp_request_processing_duration_seconds_bucket{traffic="user"}[5m])))`.
 
-The class is asserted by the sender: it relies on relays forwarding `X-Client-Trace-Id`
-(synthetic traffic through a relay that strips it is `user`), and any sender can label its
-requests `synthetic`, refusals and floods included. Error, abuse and saturation alerts should
+A relay may drop `X-Client-Trace-Id`, so a synthetic client also marks itself inside the
+Encapsulated Request: the inner header field `x-ohttp-synthetic: 1`, which no relay can read,
+add or drop. A decapsulated request with exactly one such field, of value `1`, is synthetic as
+well. The gateway removes every such field right after the request is parsed, before any other
+part of it is read, so no backend ever receives it. It is one bit, never an identifier: it
+links nothing, and tells the gateway only that the sender says it is a synthetic check. Release
+clients send neither; the e2e tool sends both whenever it is given a trace id, while a sender
+that sets only the trace id (a debug build, another tool) is still `user` through a relay that
+drops it. The inner mark is
+read when the request is parsed: what is recorded before (relay authentication, admission, the
+body read's refusals, a request that does not open, a replay, an unavailable replay store, a
+BHTTP parse error) carries only the outer signal, so a marked request refused there is `user`
+unless its trace id arrived. The body read itself is observed when the handler ends, so it
+carries the inner mark too. The e2e tool adds the mark for any non-empty trace id argument, also
+one the gateway would not accept as a trace id; it makes the tool's request about 20 bytes
+longer than a wallet's, which can move it to another padding size class.
+
+The class is asserted by the sender: any sender can label its requests `synthetic`, refusals
+and floods included. Error, abuse and saturation alerts should
 therefore aggregate over `traffic`; latency and user-facing objectives can select
 `traffic="user"`. Other per-request metrics are not split: the upstream, decapsulation, write
 stage, cache, relay and admission metrics hold both classes.

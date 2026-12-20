@@ -43,7 +43,7 @@ lazy_static::lazy_static! {
     static ref OHTTP_TRACED_REQUEST_DURATION_SECONDS: HistogramVec = HistogramVec::new(
         prometheus::HistogramOpts::new(
             "ohttp_traced_request_duration_seconds",
-            "OHTTP request duration in seconds, requests with a client trace id only (deprecated: the same observations are ohttp_request_duration_seconds{traffic=\"synthetic\"}); the labels of ohttp_request_duration_seconds without traffic (kem: the HPKE suite of the request's key, x25519 or mlkem1024p384)"
+            "OHTTP request duration in seconds, synthetic requests only (an outer client trace id or the inner synthetic marker; deprecated: the same observations are ohttp_request_duration_seconds{traffic=\"synthetic\"}); the labels of ohttp_request_duration_seconds without traffic (kem: the HPKE suite of the request's key, x25519 or mlkem1024p384)"
         )
         .buckets(DURATION_BUCKETS.to_vec()),
         &["network", "hop", "backend", "rpc", "kem"]
@@ -430,7 +430,7 @@ lazy_static::lazy_static! {
     pub static ref REGISTRY: Registry = Registry::new();
 
     static ref OHTTP_REQUESTS_TOTAL: IntCounterVec = IntCounterVec::new(
-        Opts::new("ohttp_requests_total", "Total OHTTP requests by status and labels; relay = the RELAY_SECRETS entry that authenticated the request (for a forwarded WRITE the WRITE_FORWARD_SECRETS entry), - when relay authentication is off or the request was refused before it; kem = the HPKE suite of the request's key (x25519, mlkem1024p384), - before the request was decapsulated; traffic = synthetic for a request whose outer request carried a valid client trace id (synthetic checks, test tools, debug builds; a forwarded WRITE also when marked so by the read origin), else user"),
+        Opts::new("ohttp_requests_total", "Total OHTTP requests by status and labels; relay = the RELAY_SECRETS entry that authenticated the request (for a forwarded WRITE the WRITE_FORWARD_SECRETS entry), - when relay authentication is off or the request was refused before it; kem = the HPKE suite of the request's key (x25519, mlkem1024p384), - before the request was decapsulated; traffic = synthetic for a request whose outer request carried a valid client trace id (synthetic checks, test tools, debug builds) or whose decapsulated request carried exactly one inner field x-ohttp-synthetic: 1 (synthetic checks; counted from the BHTTP parse on); a forwarded WRITE also when marked so by the read origin; else user"),
         &["status", "mode", "network", "hop", "method", "http_status", "grpc_status", "backend", "route_class", "relay", "kem", "traffic"]
     )
     .unwrap();
@@ -1581,8 +1581,9 @@ pub fn set_request_kem(kem: &'static str) {
 
 /// The request being handled is synthetic traffic: its outer request carried a valid client
 /// trace id (`X-Client-Trace-Id`), which synthetic checks, test tools and debug builds send and
-/// release clients do not (a forwarded WRITE also when the read origin marked it). Its request
-/// metrics carry `traffic="synthetic"`.
+/// release clients do not, or its decapsulated request carried exactly one synthetic marker
+/// field (`crate::ohttp::SYNTHETIC_HEADER`, `1`); a forwarded WRITE also when the read origin
+/// marked it. Its request metrics carry `traffic="synthetic"` from then on.
 pub fn set_request_synthetic() {
     let _ = REQUEST_KEM.try_with(|cell| {
         cell.set(RequestLabels {

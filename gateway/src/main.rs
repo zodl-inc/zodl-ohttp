@@ -2838,7 +2838,7 @@ async fn handle_ohttp_request(
     let responder = ChunkedResponder::new(response_ctx, &state.config, inflight_permit);
 
     // Stage 2: BHTTP parse (failures here can be encrypted)
-    let inner_request = match ohttp::parse_inner_request(&plaintext) {
+    let (inner_request, inner_synthetic) = match ohttp::parse_inner_request_marked(&plaintext) {
         Ok(v) => v,
         Err(e) => {
             warn!(
@@ -2863,6 +2863,13 @@ async fn handle_ohttp_request(
             return responder.text(400, "Bad Request");
         }
     };
+    // The synthetic marker inside the request (`ohttp::SYNTHETIC_HEADER`) was removed by the
+    // parser, so nothing below (and no backend) sees it; with it the request is synthetic traffic
+    // from here on, also when a hop in front dropped its client trace id.
+    if inner_synthetic {
+        health::set_request_synthetic();
+    }
+    let synthetic = synthetic || inner_synthetic;
     let responder = responder.for_path(&inner_request.path);
 
     // Freshness (freshness.rs): refuse a request whose timestamp is outside the window before
@@ -4171,16 +4178,29 @@ mod handler_tests {
 
     /// A known-length Binary HTTP request (RFC 9292 §3.1).
     fn bhttp(method: &str, authority: &str, path: &str, ct: &str, body: &[u8]) -> Vec<u8> {
+        bhttp_with(method, authority, path, &[("content-type", ct)], body)
+    }
+
+    /// [`bhttp`] with the header fields `fields`, in order.
+    fn bhttp_with(
+        method: &str,
+        authority: &str,
+        path: &str,
+        fields: &[(&str, &str)],
+        body: &[u8],
+    ) -> Vec<u8> {
         let mut m = vec![0];
         for field in [method, "https", authority, path] {
             varint(field.len(), &mut m);
             m.extend_from_slice(field.as_bytes());
         }
         let mut header = Vec::new();
-        varint("content-type".len(), &mut header);
-        header.extend_from_slice(b"content-type");
-        varint(ct.len(), &mut header);
-        header.extend_from_slice(ct.as_bytes());
+        for (name, value) in fields {
+            varint(name.len(), &mut header);
+            header.extend_from_slice(name.as_bytes());
+            varint(value.len(), &mut header);
+            header.extend_from_slice(value.as_bytes());
+        }
         varint(header.len(), &mut m);
         m.extend_from_slice(&header);
         varint(body.len(), &mut m);
@@ -5696,6 +5716,159 @@ mod handler_tests {
                 "{traffic}"
             );
         }
+    }
+
+    /// A request marked synthetic inside the encapsulated request (`ohttp::SYNTHETIC_HEADER`)
+    /// and with no client trace id outside, as through a hop that drops it, is
+    /// `traffic="synthetic"` once parsed; the third-party backend it reaches gets no marker (the
+    /// parser removes it, `ohttp::tests::a_parsed_request_never_carries_the_synthetic_marker`; the
+    /// forwarded-header lists would not pass it either). An unmarked request is `user`; the
+    /// deprecated traced copy holds the marked one.
+    #[tokio::test]
+    async fn an_inner_marker_makes_a_request_synthetic() {
+        if !store_up("redis://127.0.0.1:6379", "the test Redis").await {
+            return;
+        }
+        health::init_metrics();
+        let net = "testnet-handler-inner-mark";
+        // A third-party backend that keeps the header names of every request it gets.
+        let names = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let seen = names.clone();
+        let app = Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            let seen = seen.clone();
+            async move {
+                seen.lock()
+                    .unwrap()
+                    .push(headers.keys().map(|k| k.as_str().to_string()).collect());
+                "ok"
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let config = config(net, "redis://127.0.0.1:6379/8", "127.0.0.1:1", &backend);
+        let cache = own_store_cache(&config).await;
+        let state = app_state(config, read_routes_origin(), cache);
+        let keys = state.hpke.as_ref().unwrap();
+        for marked in [true, false] {
+            let mut fields = vec![("accept", "application/json")];
+            if marked {
+                fields.push((ohttp::SYNTHETIC_HEADER, "1"));
+            }
+            let request = bhttp_with("GET", "api.example.com", "/v1/status", &fields, b"");
+            let (sealed, enc, secret) = seal(&keys.public_config(), &request);
+            let (status, wire) = post_sealed(&state, sealed).await;
+            assert_eq!(status, StatusCode::OK);
+            let (inner, _, body) = open(&enc, &secret, &wire);
+            assert_eq!((inner, body.as_slice()), (200, &b"ok"[..]));
+        }
+        let names = names.lock().unwrap().clone();
+        assert_eq!(names.len(), 2);
+        assert!(
+            names
+                .iter()
+                .flatten()
+                .all(|n| !n.eq_ignore_ascii_case(ohttp::SYNTHETIC_HEADER)),
+            "{names:?}"
+        );
+        for name in [
+            "ohttp_requests_total",
+            "ohttp_request_duration_seconds",
+            "ohttp_request_processing_duration_seconds",
+            "ohttp_request_body_read_duration_seconds",
+        ] {
+            for traffic in ["synthetic", "user"] {
+                assert_eq!(
+                    samples(name, &[("network", net), ("traffic", traffic)]),
+                    1,
+                    "{name} {traffic}"
+                );
+            }
+        }
+        assert_eq!(
+            samples("ohttp_traced_request_duration_seconds", &[("network", net)]),
+            1
+        );
+    }
+
+    /// The inner marker is read only once the request is parsed: a marked request refused before
+    /// (here at the replay check, with no store) carries only the outer signal, `user`.
+    #[tokio::test]
+    async fn a_marked_request_refused_before_the_parse_is_user() {
+        health::init_metrics();
+        let net = "testnet-handler-inner-mark-refused";
+        let state = app_state_with(hybrid_config(net), origin_env("sync", true), None);
+        let keys = state.hpke.as_ref().unwrap();
+        let request = bhttp_with(
+            "GET",
+            "lwd.example.com",
+            host_list::HOST_LIST_PATH,
+            &[
+                ("accept", "application/json"),
+                (ohttp::SYNTHETIC_HEADER, "1"),
+            ],
+            b"",
+        );
+        let (sealed, _, _) = seal(&keys.public_config(), &request);
+        assert_eq!(
+            post_sealed(&state, sealed).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let refused = |traffic: &str| {
+            samples(
+                "ohttp_requests_total",
+                &[
+                    ("network", net),
+                    ("status", "replay_unavailable"),
+                    ("traffic", traffic),
+                ],
+            )
+        };
+        assert_eq!((refused("user"), refused("synthetic")), (1, 0));
+    }
+
+    /// A read origin forwards a WRITE marked synthetic only inside the encapsulated request with
+    /// the forwarding mark (`write_forward::TRAFFIC_HEADER`), so the hub labels its declines too.
+    #[tokio::test]
+    async fn an_inner_marked_write_is_forwarded_with_the_mark() {
+        if !store_up("redis://127.0.0.1:6379", "the test Redis").await {
+            return;
+        }
+        health::init_metrics();
+        let net = "testnet-forward-inner-mark";
+        // A receiving end that keeps the head of every request it gets and declines it.
+        let heads = Arc::new(std::sync::Mutex::new(Vec::<axum::http::HeaderMap>::new()));
+        let seen = heads.clone();
+        let app = Router::new().route(
+            write_forward::FORWARD_PATH,
+            axum::routing::post(move |headers: axum::http::HeaderMap| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(headers);
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(server::serve_http2(listener, app.into_make_service(), None));
+        let p = pair(net, "forward-secret", Some(&url)).await;
+        let key_config = p.read.hpke.as_ref().unwrap().public_config();
+        let write = bhttp_with(
+            "POST",
+            "api.example.com",
+            "/v1/send",
+            &[
+                ("content-type", "application/json"),
+                (ohttp::SYNTHETIC_HEADER, "1"),
+            ],
+            format!("{{\"n\":\"{}\"}}", Uuid::new_v4()).as_bytes(),
+        );
+        let (sealed, _, _) = seal(&key_config, &write);
+        post_sealed(&p.read, sealed).await;
+        let heads = heads.lock().unwrap().clone();
+        assert_eq!(heads.len(), 1, "the WRITE was forwarded");
+        assert!(write_forward::is_synthetic(&heads[0]));
     }
 
     /// Without a store: requests refused after their body was read carry their class (a valid

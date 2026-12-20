@@ -21,6 +21,15 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- A request is also `traffic="synthetic"` when its decapsulated request carries exactly one inner
+  header field `x-ohttp-synthetic: 1`, so synthetic traffic stays apart through a relay that drops
+  `X-Client-Trace-Id`. The gateway's parser removes every such field, so no backend receives it; it
+  is one bit, not an identifier. It counts from the BHTTP parse on: what is recorded before (relay
+  authentication, admission, the body read's refusals, `decrypt_error`, `replay`,
+  `replay_unavailable`, `parse_error`) carries only the outer signal. The e2e tool sends it whenever
+  it is given a trace id; the client library never does. Upgrade every gateway, the hub included,
+  before the e2e tool: an older gateway does not remove the field (its forwarded-header lists still
+  keep it from backends).
 - Synthetic and user traffic are told apart on the request counter and the request histograms. A new
   label `traffic` is on `ohttp_requests_total`, `ohttp_request_duration_seconds`,
   `ohttp_request_processing_duration_seconds` and `ohttp_request_body_read_duration_seconds`:

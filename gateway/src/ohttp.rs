@@ -33,7 +33,29 @@ pub struct InnerRequest {
     pub body: Vec<u8>,
 }
 
+/// The inner header field a synthetic client (a synthetic check, a test tool) sets, with the
+/// value `1`, so that the gateway labels the request `traffic="synthetic"` whatever the hops in
+/// front of it pass on: it is inside the Encapsulated Request, which no relay can read or change.
+/// One bit, no identifier. The gateway removes it before anything else reads the request, so no
+/// backend ever receives it.
+pub const SYNTHETIC_HEADER: &str = "x-ohttp-synthetic";
+
 impl InnerRequest {
+    /// Removes every [`SYNTHETIC_HEADER`] field (any case); true when there was exactly one and
+    /// its value is `1`.
+    fn take_synthetic_marker(&mut self) -> bool {
+        let (mut fields, mut one) = (0usize, false);
+        self.headers.retain(|(name, value)| {
+            let marker = name.eq_ignore_ascii_case(SYNTHETIC_HEADER);
+            if marker {
+                fields += 1;
+                one = value == "1";
+            }
+            !marker
+        });
+        fields == 1 && one
+    }
+
     /// A gRPC call (`content-type: application/grpc...`).
     pub fn is_grpc(&self) -> bool {
         self.headers.iter().any(|(k, v)| {
@@ -59,11 +81,23 @@ impl InnerResponse {
     }
 }
 
+/// The inner request of `plaintext`, without any [`SYNTHETIC_HEADER`] field: see
+/// [`parse_inner_request_marked`], whose mark this drops.
+#[allow(dead_code)] // the library's users (fuzz targets, the client crate's tests); the binary reads the mark
+pub fn parse_inner_request(plaintext: &[u8]) -> Result<InnerRequest> {
+    parse_inner_request_marked(plaintext).map(|(request, _)| request)
+}
+
 /// Parse Binary HTTP request (RFC 9292) from plaintext.
 ///
 /// The message may be followed by zero padding (RFC 9292 §3.8), which clients add to hide the
 /// request size; any non-zero byte after the trailer section refuses the request.
-pub fn parse_inner_request(plaintext: &[u8]) -> Result<InnerRequest> {
+///
+/// Returns the inner request and whether it was marked synthetic (exactly one
+/// [`SYNTHETIC_HEADER`] field, `1`). Every such field is removed here, so no request this module
+/// parses carries one, and nothing that reads the request (routing, policies, forwarding) ever
+/// sees it.
+pub fn parse_inner_request_marked(plaintext: &[u8]) -> Result<(InnerRequest, bool)> {
     let mut cursor = Cursor::new(plaintext);
     let msg = Message::read_bhttp(&mut cursor)
         .map_err(|e| anyhow!("Binary HTTP parse error: {:?}", e))?;
@@ -108,18 +142,106 @@ pub fn parse_inner_request(plaintext: &[u8]) -> Result<InnerRequest> {
         })
         .collect::<Result<Vec<_>>>()?;
 
-    Ok(InnerRequest {
+    let mut request = InnerRequest {
         method,
         path,
         authority,
         headers,
         body: msg.content().to_vec(),
-    })
+    };
+    let synthetic = request.take_synthetic_marker();
+    Ok((request, synthetic))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parser removes the marker: a parsed request never carries it, and the mark is
+    /// reported only by `parse_inner_request_marked`.
+    #[test]
+    fn a_parsed_request_never_carries_the_synthetic_marker() {
+        let mut m = vec![0];
+        for field in [&b"GET"[..], b"https", b"api.example.com", b"/v1/status"] {
+            m.push(field.len() as u8);
+            m.extend_from_slice(field);
+        }
+        let header = [
+            &[6u8][..],
+            b"accept",
+            &[16],
+            b"application/json",
+            &[17],
+            b"x-ohttp-synthetic",
+            &[1],
+            b"1",
+        ]
+        .concat();
+        m.push(header.len() as u8);
+        m.extend_from_slice(&header);
+        m.extend_from_slice(&[0, 0]);
+        let (request, synthetic) = parse_inner_request_marked(&m).unwrap();
+        assert!(synthetic);
+        let accept = vec![("accept".to_string(), "application/json".to_string())];
+        assert_eq!(request.headers, accept);
+        assert_eq!(parse_inner_request(&m).unwrap().headers, accept);
+    }
+
+    /// The synthetic marker is removed in any case and with any value; only exactly one field
+    /// with the value `1` marks the request.
+    #[test]
+    fn the_synthetic_marker_is_taken_out_of_the_request() {
+        let request = |headers: &[(&str, &str)]| InnerRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            authority: "a.example".into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: vec![],
+        };
+        for (headers, synthetic) in [
+            (&[("content-type", "application/grpc")][..], false),
+            (
+                &[
+                    ("content-type", "application/grpc"),
+                    ("x-ohttp-synthetic", "1"),
+                ][..],
+                true,
+            ),
+            (&[("X-OHTTP-Synthetic", "1")][..], true),
+            (&[("x-ohttp-synthetic", "0")][..], false),
+            (
+                &[("x-ohttp-synthetic", "1"), ("x-ohttp-synthetic", "1")][..],
+                false,
+            ),
+            (
+                &[("x-ohttp-synthetic", "1"), ("X-OHTTP-Synthetic", "1")][..],
+                false,
+            ),
+            (
+                &[("x-ohttp-synthetic", "1"), ("x-ohttp-synthetic", "0")][..],
+                false,
+            ),
+        ] {
+            let mut r = request(headers);
+            assert_eq!(r.take_synthetic_marker(), synthetic, "{headers:?}");
+            assert!(
+                r.headers
+                    .iter()
+                    .all(|(k, _)| !k.eq_ignore_ascii_case(SYNTHETIC_HEADER)),
+                "{headers:?}"
+            );
+            assert_eq!(
+                r.headers.len(),
+                headers
+                    .iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case(SYNTHETIC_HEADER))
+                    .count()
+            );
+        }
+    }
 
     /// A known-length Binary HTTP request (RFC 9292 §3.1): `POST https://gw.example/p`, one
     /// header field, a body, an empty trailer section.

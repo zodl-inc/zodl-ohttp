@@ -8,11 +8,14 @@ One Oblivious HTTP exchange against a real relay, on the encapsulation of `zodl-
 2. Builds a known-length Binary HTTP request (RFC 9292) with `:scheme https`, the given
    `:authority`, method and path. `grpc` kind adds `content-type: application/grpc`, `te: trailers`
    and an empty gRPC frame (`00 00000000`) as body; `http` kind sends `accept: application/json`.
-3. HPKE-seals it as a chunked request (draft-ietf-ohai-chunked-ohttp-08 §6.1: `message/bhttp
-   chunked request` info, one chunk plus the final chunk), `POST`s `message/ohttp-chunked-req` to
-   the relay with an optional `X-Client-Trace-Id`, and opens the `message/ohttp-chunked-res`
-   answer (`response_nonce || sealed chunks`, §6.2) into its indeterminate-length Binary HTTP
-   inner response.
+3. HPKE-seals it as a chunked request (draft-ietf-ohai-chunked-ohttp-08 §6.1: `message/bhttp chunked
+   request` info, one chunk plus the final chunk), `POST`s `message/ohttp-chunked-req` to the relay
+   with an optional `X-Client-Trace-Id` (with any non-empty trace id the inner request also carries
+   `x-ohttp-synthetic: 1`, so the gateway counts the run as synthetic traffic even through a relay
+   that drops the outer header; one bit, removed by the gateway before any backend; it makes the
+   request about 20 bytes longer than a wallet's), and opens the `message/ohttp-chunked-res` answer
+   (`response_nonce || sealed chunks`, §6.2) into its indeterminate-length Binary HTTP inner
+   response.
 4. Prints the inner status, the header and trailer sections (incl. `grpc-status`) and the body
    as text, or as hex when it is not UTF-8.
 

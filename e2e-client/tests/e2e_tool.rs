@@ -129,6 +129,15 @@ fn grpc_answer(grpc_status: &str) -> Vec<u8> {
 /// `enc || response_nonce` as the salt, one final chunk). `None` for a request it cannot open.
 #[cfg(unix)]
 fn hybrid_gateway(grpc_status: &'static str) -> Gateway {
+    hybrid_gateway_keeping(grpc_status, None)
+}
+
+/// [`hybrid_gateway`] that also keeps the plaintext of every request it opens in `opened`.
+#[cfg(unix)]
+fn hybrid_gateway_keeping(
+    grpc_status: &'static str,
+    opened: Option<Arc<std::sync::Mutex<Vec<Vec<u8>>>>>,
+) -> Gateway {
     use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
     use hpke::{Deserializable as _, Kem as _};
     type Kem = hpke::kem::MlKem1024P384;
@@ -153,6 +162,7 @@ fn hybrid_gateway(grpc_status: &'static str) -> Gateway {
         )
         .ok()?;
         // Every chunk opens, the final one (length 0, then the rest) with the AAD "final".
+        let mut plaintext = Vec::new();
         loop {
             let first = *rest.first()?;
             let (len, skip) = match first >> 6 {
@@ -165,12 +175,15 @@ fn hybrid_gateway(grpc_status: &'static str) -> Gateway {
             };
             rest = &rest[skip..];
             if len == 0 {
-                ctx.open(rest, b"final").ok()?;
+                plaintext.extend(ctx.open(rest, b"final").ok()?);
                 break;
             }
             let (chunk, after) = rest.split_at_checked(len as usize)?;
-            ctx.open(chunk, b"").ok()?;
+            plaintext.extend(ctx.open(chunk, b"").ok()?);
             rest = after;
+        }
+        if let Some(opened) = &opened {
+            opened.lock().unwrap().push(plaintext);
         }
         let mut secret = [0u8; 32];
         ctx.export(b"message/bhttp chunked response", &mut secret)
@@ -860,6 +873,67 @@ fn a_hybrid_exchange_succeeds_end_to_end() {
         text(&output.stderr).contains("grpc-status 14"),
         "{}",
         text(&output.stderr)
+    );
+}
+
+/// A run with a trace id marks itself as synthetic inside the encapsulated request
+/// (`x-ohttp-synthetic: 1`, which no relay can read or drop); a run without one does not.
+#[cfg(unix)]
+#[test]
+fn a_run_with_a_trace_id_marks_the_inner_request_synthetic() {
+    let dir = TempDir::new("synthetic-mark");
+    let state = dir.path().join("check.state");
+    let state = state.to_str().unwrap();
+    let keys = v2_keys(1);
+    let [source, keys_var] = v2_env(&keys);
+    let hybrid = v2_document(true);
+    let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = Server::start_with(
+        V2::of(&hybrid).build(),
+        "application/octet-stream",
+        Some(hybrid_gateway_keeping("0", Some(opened.clone()))),
+    );
+    for trace in [Some("synthetic-check-1"), None] {
+        let mut command = command(
+            &format!("{}/keys", server.base),
+            &format!("{}/relay", server.base),
+        );
+        for (name, value) in [
+            source,
+            keys_var,
+            ("OHTTP_E2E_PQ_FLOOR", "pq1"),
+            ("OHTTP_E2E_ROLLBACK_STATE", state),
+            ("OHTTP_E2E_EXPECT_OK", "1"),
+        ] {
+            command.env(name, value);
+        }
+        if let Some(trace) = trace {
+            command.arg(trace);
+        }
+        let output = output_of(&mut command);
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+    }
+    let opened = opened.lock().unwrap();
+    assert_eq!(opened.len(), 2);
+    // The Binary HTTP field as the gateway honours it: name length 17, the name, value length 1,
+    // the value `1`; exactly once in the traced run, the name nowhere in the other.
+    let count =
+        |plain: &[u8], needle: &[u8]| plain.windows(needle.len()).filter(|w| *w == needle).count();
+    assert_eq!(
+        count(&opened[0], b"\x11x-ohttp-synthetic\x011"),
+        1,
+        "the traced run is marked once"
+    );
+    assert_eq!(count(&opened[0], b"x-ohttp-synthetic"), 1);
+    assert_eq!(
+        count(&opened[1], b"x-ohttp-synthetic"),
+        0,
+        "the run without a trace id is not"
     );
 }
 
