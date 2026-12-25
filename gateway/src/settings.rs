@@ -230,6 +230,7 @@ pub const SETTINGS: &[Setting] = &[
     tuning("LOCAL_CACHE_MAX_ENTRY_BYTES", Int),
     tuning("PERMANENT_MIN_HEIGHT", Int),
     tuning("PERMANENT_OP_TIMEOUT_MS", Int),
+    tuning("PERMANENT_TX_TRANSPARENT", Bool(Flag::Strict)),
     tuning("CHAIN_TIP_STALE_SECS", Int),
     tuning("FINAL_REPAIR", Bool(Flag::Strict)),
     tuning("FINAL_REPAIR_MIN_BACKENDS", Int),
@@ -300,7 +301,9 @@ pub const SETTINGS: &[Setting] = &[
     deployment("REPLAY_WRITE_FORWARD_CONNECT_TIMEOUT_MS", Int),
     deployment("REPLAY_WRITE_FORWARD_TIMEOUT_SECS", Int),
     deployment("REPLAY_WRITE_FORWARD_BACKOFF_MS", Int),
+    deployment("REPLAY_WRITE_FORWARD_TX_HINTS", Bool(Flag::Strict)),
     deployment("WRITE_FORWARD_BIND_ADDR", Str),
+    deployment("WRITE_FORWARD_TX_HINTS", Bool(Flag::Strict)),
     secret("REPLAY_WRITE_FORWARD_SECRET", Place::Host),
     secret("WRITE_FORWARD_SECRETS", Place::Host),
     // TLS on the WRITE forwarding link (forward_tls.rs): file paths, and the keys as secrets.
@@ -371,6 +374,44 @@ pub fn final_repair() -> Result<bool> {
     crate::prefetch::parse_flag(
         "FINAL_REPAIR",
         crate::config_source::var("FINAL_REPAIR").ok().as_deref(),
+        true,
+    )
+}
+
+/// `PERMANENT_TX_TRANSPARENT` (default on): a final transaction the permanent tier's
+/// unfiltered block leaves out is confirmed with the transparent listing of that block
+/// (`rpc_cache::TxListings`).
+pub fn permanent_tx_transparent() -> Result<bool> {
+    crate::prefetch::parse_flag(
+        "PERMANENT_TX_TRANSPARENT",
+        crate::config_source::var("PERMANENT_TX_TRANSPARENT")
+            .ok()
+            .as_deref(),
+        true,
+    )
+}
+
+/// `REPLAY_WRITE_FORWARD_TX_HINTS` (default on): a read origin that forwards its WRITEs over TLS
+/// names the final transactions its read-only permanent tier cannot take to the gateway at the
+/// hub (`final_tx_hints`).
+pub fn replay_write_forward_tx_hints() -> Result<bool> {
+    crate::prefetch::parse_flag(
+        "REPLAY_WRITE_FORWARD_TX_HINTS",
+        crate::config_source::var("REPLAY_WRITE_FORWARD_TX_HINTS")
+            .ok()
+            .as_deref(),
+        true,
+    )
+}
+
+/// `WRITE_FORWARD_TX_HINTS` (default on): the forwarded-WRITE listener takes such hints and
+/// this gateway stores the transactions they name (`final_tx_hints`).
+pub fn write_forward_tx_hints() -> Result<bool> {
+    crate::prefetch::parse_flag(
+        "WRITE_FORWARD_TX_HINTS",
+        crate::config_source::var("WRITE_FORWARD_TX_HINTS")
+            .ok()
+            .as_deref(),
         true,
     )
 }
@@ -1144,6 +1185,17 @@ pub fn parsed_view() -> BTreeMap<String, String> {
     put(&mut out, "max_inflight_requests", max_inflight_requests());
     put(&mut out, "chain_tip_stale_after", chain_tip_stale_after());
     put(&mut out, "final_repair", final_repair());
+    put(
+        &mut out,
+        "permanent_tx_transparent",
+        permanent_tx_transparent(),
+    );
+    put(
+        &mut out,
+        "replay_write_forward_tx_hints",
+        replay_write_forward_tx_hints(),
+    );
+    put(&mut out, "write_forward_tx_hints", write_forward_tx_hints());
     put(
         &mut out,
         "final_repair_min_backends",

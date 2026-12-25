@@ -54,6 +54,7 @@ mod config_source;
 mod dynamic_hosts;
 mod enforcement;
 mod final_repair;
+mod final_tx_hints;
 mod forward_tls;
 mod freshness;
 mod health;
@@ -928,9 +929,18 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
         _ => None,
     };
     // Final GetTransaction answers live in the permanent tier too (rpc_cache), bound to its
-    // block at their height.
+    // block at their height; PERMANENT_TX_TRANSPARENT (default on): one the unfiltered block
+    // leaves out is confirmed with the transparent listing of that block (rpc_cache::TxListings).
+    let permanent_tx_transparent = settings::permanent_tx_transparent()?;
     let cache_state = match (cache_state, &permanent_store) {
-        (Some(c), Some(p)) => Some(c.with_permanent_tx(p.clone(), permanent_min_height)),
+        (Some(c), Some(p)) => {
+            let c = c.with_permanent_tx(p.clone(), permanent_min_height);
+            Some(if permanent_tx_transparent {
+                c.with_tx_listings(flights.clone())
+            } else {
+                c
+            })
+        }
         (c, _) => c,
     };
 
@@ -1083,6 +1093,23 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
     let write_forward = write_forward_config
         .map(|c| write_forward::Forwarder::new(c, config.network.clone()).map(Arc::new))
         .transpose()?;
+    // REPLAY_WRITE_FORWARD_TX_HINTS (default on): the final transactions this gateway's
+    // read-only permanent tier cannot take are named to the gateway at the hub on the same link,
+    // over TLS only (final_tx_hints.rs).
+    if let (Some(forwarder), Some(cache)) = (&write_forward, &cache_state) {
+        if !settings::replay_write_forward_tx_hints()? {
+            info!(network = %config.network, "Final transaction hints to the gateway at the hub off (REPLAY_WRITE_FORWARD_TX_HINTS=0)");
+        } else if !forwarder.is_tls() {
+            info!(network = %config.network, "Final transaction hints to the gateway at the hub off: the forwarding link is not TLS");
+        } else {
+            info!(network = %config.network, "Final transaction hints to the gateway at the hub on");
+            cache.set_final_tx_hints(final_tx_hints::HintSender::spawn(
+                forwarder.clone(),
+                config.network.clone(),
+                forwarder.config().backoff,
+            ));
+        }
+    }
     let mut write_forward_receiver = write_forward_receiver;
     let write_forward_listener_tls = write_forward_receiver
         .as_mut()
@@ -1369,8 +1396,25 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
                 warn!("WRITE_FORWARD_BIND_ADDR: this gateway has no check at a second replay store or no replica wait: forwarded WRITEs that require them are declined here and decided at their read origin");
             }
             let listener = tokio::net::TcpListener::bind(receiver.bind).await?;
+            // WRITE_FORWARD_TX_HINTS (default on): the final transactions read origins name are
+            // stored here (final_tx_hints.rs), with a permanent tier only.
+            let final_tx_hints = match &forward_app_state.cache {
+                Some(cache)
+                    if settings::write_forward_tx_hints()?
+                        && store::CacheStore::permanent_tier(cache).is_some() =>
+                {
+                    info!(network = %config.network, "Final transaction hints of read origins taken");
+                    Some(final_tx_hints::HintReceiver::for_cache(
+                        Arc::new(cache.clone()),
+                        forward_app_state.flights.clone(),
+                        config.network.clone(),
+                    ))
+                }
+                _ => None,
+            };
             let app = Router::new()
                 .route(write_forward::FORWARD_PATH, post(write_forward_handler))
+                .route(final_tx_hints::HINT_PATH, post(final_tx_hint_handler))
                 .fallback(|| async { StatusCode::NOT_FOUND })
                 .layer(DefaultBodyLimit::max(MAX_ENCAPSULATED_REQUEST_BYTES))
                 .with_state(Arc::new(ForwardState {
@@ -1380,6 +1424,7 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
                         .tls
                         .as_ref()
                         .is_some_and(|t| t.mode == forward_tls::ListenerMode::Required),
+                    final_tx_hints,
                 }));
             Some((listener, app))
         }
@@ -2119,6 +2164,49 @@ struct ForwardState {
     /// WRITE_FORWARD_TLS=required: only requests the listener marked as TLS with a verified
     /// client certificate are run.
     require_tls: bool,
+    /// WRITE_FORWARD_TX_HINTS: where the final transactions read origins name are stored
+    /// (final_tx_hints.rs); None when off or without a permanent tier.
+    final_tx_hints: Option<Arc<final_tx_hints::HintReceiver>>,
+}
+
+/// POST `final_tx_hints::HINT_PATH` on the forwarded-WRITE listener: the txids of final
+/// transactions a read origin's read-only permanent tier could not take (final_tx_hints.rs).
+/// Taken only over TLS (never in clear), with the forwarding secret, and a verified client
+/// certificate where the listener requires one: `202` once queued (each then filled from this
+/// gateway's own stores or upstream, off this request), `400` for a body of another shape,
+/// `403` without TLS or the secret, `503` when this gateway takes no hints or its queue was
+/// full for some of them. Nothing about a transaction is logged.
+async fn final_tx_hint_handler(
+    State(forward): State<Arc<ForwardState>>,
+    transport: Option<axum::Extension<forward_tls::ForwardTransport>>,
+    headers: axum::http::HeaderMap,
+    body: Body,
+) -> axum::response::Response {
+    let network = &forward.app.config.network;
+    let transport = transport.map(|t| t.0);
+    let over_tls = matches!(transport, Some(forward_tls::ForwardTransport::Tls { .. }));
+    if !over_tls
+        || !forward_tls::ForwardTransport::admits(forward.require_tls, transport)
+        || write_forward::authenticated(&forward.secrets, &headers).is_none()
+    {
+        final_tx_hints::HintReceiver::refused(network);
+        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+    }
+    let Some(receiver) = &forward.final_tx_hints else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Not taken").into_response();
+    };
+    let Ok(bytes) = axum::body::to_bytes(body, final_tx_hints::MAX_HINT_BODY).await else {
+        return (StatusCode::BAD_REQUEST, "Bad hint").into_response();
+    };
+    match receiver.accept(&bytes) {
+        final_tx_hints::Accepted::Queued => StatusCode::ACCEPTED.into_response(),
+        final_tx_hints::Accepted::Overloaded => {
+            (StatusCode::SERVICE_UNAVAILABLE, "Busy").into_response()
+        }
+        final_tx_hints::Accepted::Malformed => {
+            (StatusCode::BAD_REQUEST, "Bad hint").into_response()
+        }
+    }
 }
 
 /// POST `write_forward::FORWARD_PATH` on the forwarded-WRITE listener: an Encapsulated Request a
@@ -5989,6 +6077,7 @@ mod handler_tests {
             app: app_state_with(hybrid_config(net), origin_env("sync", true), None),
             secrets: config::parse_relay_secrets("origin-a=forward-secret").unwrap(),
             require_tls: false,
+            final_tx_hints: None,
         });
         let cases = [
             (Some("synthetic"), None, None),
@@ -7317,6 +7406,7 @@ mod handler_tests {
                 app: hub,
                 secrets,
                 require_tls: false,
+                final_tx_hints: None,
             }));
         tokio::spawn(server::serve_http2(listener, app.into_make_service(), None));
         format!("http://{addr}")
@@ -7342,6 +7432,7 @@ mod handler_tests {
                 app: hub,
                 secrets,
                 require_tls,
+                final_tx_hints: None,
             }));
         tokio::spawn(server::serve_http2(
             listener,
@@ -8268,6 +8359,7 @@ mod handler_tests {
             app: app_state_with(config, origin, None),
             secrets: config::parse_relay_secrets("origin-a=forward-secret").unwrap(),
             require_tls: true,
+            final_tx_hints: None,
         });
         let call = |secret: &'static str, transport: Option<forward_tls::ForwardTransport>| {
             let forward = forward.clone();
@@ -8689,6 +8781,7 @@ mod handler_tests {
                 app: lone,
                 secrets: config::parse_relay_secrets("origin-a=forward-secret").unwrap(),
                 require_tls: false,
+                final_tx_hints: None,
             })),
             None,
             headers,
@@ -8764,6 +8857,7 @@ mod handler_tests {
                 app: unready,
                 secrets: config::parse_relay_secrets("origin-a=forward-secret").unwrap(),
                 require_tls: false,
+                final_tx_hints: None,
             })),
             None,
             headers,
@@ -8904,6 +8998,7 @@ mod handler_tests {
             app: hub,
             secrets: config::parse_relay_secrets("origin-a=forward-secret").unwrap(),
             require_tls: false,
+            final_tx_hints: None,
         });
         let ask = |requires: &'static str| {
             let forward = forward.clone();
@@ -8979,6 +9074,7 @@ mod handler_tests {
                 app: hub,
                 secrets,
                 require_tls: false,
+                final_tx_hints: None,
             }));
         tokio::spawn(server::serve_http2(listener, app.into_make_service(), None));
         let (tp_url, _) = upstream(true).await;
@@ -9009,5 +9105,181 @@ mod handler_tests {
             "p50 {} ms >= {max_ms} ms: {took:?}",
             took[10]
         );
+    }
+
+    /// A fill of hinted transactions that records each txid and stores nothing.
+    fn recording_fill(seen: Arc<std::sync::Mutex<Vec<[u8; 32]>>>) -> final_tx_hints::Fill {
+        Arc::new(move |txid| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                seen.lock().unwrap().push(txid);
+                "stored"
+            })
+        })
+    }
+
+    /// The hint route of the forwarded-WRITE listener takes txids only over TLS, with the
+    /// forwarding secret and, where the listener requires one, a verified client certificate;
+    /// it refuses a body of another shape, and answers 503 where hints are off.
+    #[tokio::test]
+    async fn final_tx_hints_are_taken_over_tls_with_the_secret_only() {
+        health::init_metrics();
+        let net = "testnet-final-tx-hint-handler";
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<[u8; 32]>::new()));
+        let receiver =
+            final_tx_hints::HintReceiver::spawn(recording_fill(seen.clone()), net.to_string(), 2);
+        let forward = |require_tls: bool, hints: bool| {
+            Arc::new(ForwardState {
+                app: app_state_with(hybrid_config(net), origin_env("sync", true), None),
+                secrets: config::parse_relay_secrets("origin-a=forward-secret").unwrap(),
+                require_tls,
+                final_tx_hints: hints.then(|| receiver.clone()),
+            })
+        };
+        let call = |forward: Arc<ForwardState>,
+                    secret: &'static str,
+                    transport: Option<forward_tls::ForwardTransport>,
+                    body: Vec<u8>| async move {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(write_forward::SECRET_HEADER, secret.parse().unwrap());
+            final_tx_hint_handler(
+                State(forward),
+                transport.map(axum::Extension),
+                headers,
+                Body::from(body),
+            )
+            .await
+            .status()
+            .as_u16()
+        };
+        let verified = Some(forward_tls::ForwardTransport::Tls {
+            client_verified: true,
+        });
+        let unverified = Some(forward_tls::ForwardTransport::Tls {
+            client_verified: false,
+        });
+        let cleartext = Some(forward_tls::ForwardTransport::Cleartext);
+        let one = vec![7u8; 32];
+        for (require_tls, secret, transport, want) in [
+            (false, "forward-secret", None, 403),
+            (false, "forward-secret", cleartext, 403),
+            (false, "wrong", verified, 403),
+            (true, "forward-secret", unverified, 403),
+            (false, "forward-secret", unverified, 202),
+            (true, "forward-secret", verified, 202),
+        ] {
+            assert_eq!(
+                call(forward(require_tls, true), secret, transport, one.clone()).await,
+                want,
+                "{require_tls} {secret} {transport:?}"
+            );
+        }
+        assert_eq!(
+            health::final_tx_hints_count(net, "hub", "refused"),
+            4,
+            "each refusal counted"
+        );
+        for body in [
+            vec![],
+            vec![1u8; 31],
+            vec![1u8; 33],
+            vec![1u8; final_tx_hints::MAX_HINT_BODY + 32],
+        ] {
+            assert_eq!(
+                call(forward(true, true), "forward-secret", verified, body).await,
+                400
+            );
+        }
+        assert_eq!(
+            call(
+                forward(true, false),
+                "forward-secret",
+                verified,
+                one.clone()
+            )
+            .await,
+            503
+        );
+        let started = std::time::Instant::now();
+        while seen.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![[7u8; 32]], "filled once");
+        assert_eq!(health::final_tx_hints_count(net, "hub", "repeat"), 1);
+    }
+
+    /// A read origin's hint sender posts through the WRITE forwarding client over TLS with its
+    /// client certificate, and the receiving gateway fills what it named.
+    #[tokio::test]
+    async fn final_tx_hints_reach_the_hub_over_the_tls_forwarding_link() {
+        health::init_metrics();
+        let net = "testnet-final-tx-hint-tls";
+        let pki = forward_tls::tests::pki();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<[u8; 32]>::new()));
+        let receiver =
+            final_tx_hints::HintReceiver::spawn(recording_fill(seen.clone()), net.to_string(), 2);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tls = forward_tls::ServerTlsSettings {
+            mode: forward_tls::ListenerMode::Required,
+            cert_file: pki.server.cert_file.clone(),
+            key: Some(forward_tls::KeySecret::new(
+                write_forward::RECEIVER_KEY_SETTING,
+                &pki.server.key_b64,
+            )),
+            client_ca_file: pki.ca_file.clone(),
+        };
+        let tls = Arc::new(tls.load(net).unwrap());
+        let app = Router::new()
+            .route(
+                final_tx_hints::HINT_PATH,
+                axum::routing::post(final_tx_hint_handler),
+            )
+            .with_state(Arc::new(ForwardState {
+                app: app_state_with(hybrid_config(net), origin_env("sync", true), None),
+                secrets: config::parse_relay_secrets("origin-a=forward-secret").unwrap(),
+                require_tls: true,
+                final_tx_hints: Some(receiver),
+            }));
+        tokio::spawn(server::serve_http2(
+            listener,
+            app.into_make_service(),
+            Some(tls),
+        ));
+        let config = write_forward::ForwardConfig::parse_with_tls(
+            Some(&format!("https://{addr}")),
+            Some("forward-secret"),
+            None,
+            Some("5"),
+            Some("60000"),
+            write_forward::RawClientTls {
+                ca_file: Some(pki.ca_file.as_str()),
+                server_name: Some("hub.test"),
+                cert_file: Some(pki.client.cert_file.as_str()),
+                key: Some(pki.client.key_b64.as_str()),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let forwarder = Arc::new(write_forward::Forwarder::new(config, net.to_string()).unwrap());
+        assert!(forwarder.is_tls());
+        let sender =
+            final_tx_hints::HintSender::spawn(forwarder, net.to_string(), Duration::from_secs(60));
+        sender.offer(rpc_cache::FinalTxHint([3u8; 32]));
+        sender.offer(rpc_cache::FinalTxHint([4u8; 32]));
+        let started = std::time::Instant::now();
+        while seen.lock().unwrap().len() < 2 {
+            assert!(started.elapsed() < Duration::from_secs(10), "filled");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut got = seen.lock().unwrap().clone();
+        got.sort();
+        assert_eq!(got, vec![[3u8; 32], [4u8; 32]]);
+        // The fills may end before the sender recorded the second answer.
+        while health::final_tx_hints_count(net, "origin", "sent") < 2 {
+            assert!(started.elapsed() < Duration::from_secs(10), "counted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

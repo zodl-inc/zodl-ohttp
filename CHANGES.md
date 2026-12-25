@@ -21,6 +21,31 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- Final transactions without shielded parts now reach the permanent tier. The tier's unfiltered
+  block lists only transactions with shielded parts, so such an answer stayed in the cache tier
+  (`final_unconfirmed`). A gateway whose permanent tier takes writes now asks the light client
+  server for the same block with the transparent pool (`GetBlockRange` of that height,
+  `poolTypes` `TRANSPARENT`), after the answer and never on the request path, two calls at once
+  per process (the write path of an answer never waits for one; promotions and the fills below
+  do), the listings of the last 64 heights kept in memory (at most 262144 txids). The answer is
+  written only when
+  that listing is the block at that height with the hash of the tier's block (which the index
+  names too) and lists the txid; it is bound to that block, so serving, staleness and repair are
+  unchanged. New metric `ohttp_permanent_tx_listing_total`; new setting `PERMANENT_TX_TRANSPARENT`
+  (default `1`; `0` keeps the old behaviour).
+- A read origin whose permanent tier is a read-only replica names the final transactions it
+  cannot store (`final_read_only`) to the gateway at the hub, by txid only, on the WRITE
+  forwarding link over TLS (`POST /ohttp-gateway/internal/v1/final-tx`; nothing is sent over
+  `http://`). The gateway at the hub stores them from its own cache tier or upstream with every
+  check of the permanent tier; nothing of the read origin's answer is used. An entry there bound to
+  a block the repair replaced is deleted and filled again. Both sides queue without waiting (1024,
+  drop on overload; the hub answers `503` then) and take a transaction once per 10 minutes (the hub 9;
+  up to 4096 txids remembered; the hub forgets at once one whose fill decided nothing); the hub fills
+  two at a time, and a batch not taken pauses the read origin for
+  `REPLAY_WRITE_FORWARD_BACKOFF_MS`. New metric `ohttp_final_tx_hints_total`; new settings
+  `REPLAY_WRITE_FORWARD_TX_HINTS` (read origin) and `WRITE_FORWARD_TX_HINTS` (receiving gateway),
+  both default `1`. Upgrade the receiving gateway first: an older one answers `404`, which the
+  read origin counts as `refused` and backs off from.
 - A request is also `traffic="synthetic"` when its decapsulated request carries exactly one inner
   header field `x-ohttp-synthetic: 1`, so synthetic traffic stays apart through a relay that drops
   `X-Client-Trace-Id`. The gateway's parser removes every such field, so no backend receives it; it
