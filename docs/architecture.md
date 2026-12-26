@@ -232,8 +232,8 @@ gateway next to the hub store, on that gateway's forwarded-WRITE listener
    and its check of every WRITE at its fallback store, then applies freshness, route policy,
    third-party rules and the upstream call. Nothing is taken on the read origin's word but the
    classification as a WRITE, which only adds checks.
-3. The receiving gateway's sealed answer is streamed back unchanged. No plaintext crosses the
-   link between the two gateways.
+3. The receiving gateway's sealed answer is streamed back unchanged. No plaintext of a request
+   crosses the link between the two gateways.
 
 Replay protection stays global and fail-closed: the WRITE runs only after the stores that
 decide it took its nonce as new, now asked by the receiving gateway, which treats every
@@ -322,6 +322,23 @@ effect. A nonce admitted at one store only reaches the other by the write-back o
 hand-off as soon as it is reachable. The check of every WRITE must run on every gateway that asks
 the deciding store (gauge `ohttp_replay_fallback_check`, with the settings of the WRITE
 fallback), so the unavailable fallback stays off until all of them report it.
+
+### Final transactions a read origin cannot store
+
+A read origin's permanent tier and cache tier are replicas of the hub's: a final `GetTransaction`
+answer it fetched cannot be stored there, so the next request for the same transaction at a read
+origin would miss again. Over a TLS forwarding link the read origin names such a transaction, by
+its txid only, to the receiving gateway (`POST /ohttp-gateway/internal/v1/final-tx` on the same
+listener, the same secret and client certificate; never over `http://`). It queues the txid after
+the answer was stored and never waits for it (a full queue drops it). The receiving gateway takes
+it over TLS only and stores the transaction as it stores its own answers: from its cache tier when
+that holds a current answer, else from its own upstream, through every check of the permanent
+tier. It never takes bytes from the read origin, so a read origin cannot plant an entry, and the
+upstream behind the hub already serves the read origins' own calls, so it learns nothing new.
+Both sides are bounded (a queue of 1024; each transaction once per 10 minutes at a read origin and
+once per 9 at the hub, up to 4096 txids remembered, the hub forgetting at once one whose fill
+decided nothing; two fills at once at the hub) and fail open: a hint lost anywhere only leaves the transaction uncached, as
+before.
 
 ## Response framing: chunks and padding
 

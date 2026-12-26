@@ -58,6 +58,7 @@ pub mod backfill;
 pub mod chain;
 pub mod chunked_stream;
 pub mod final_repair;
+pub mod final_tx_hints;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;

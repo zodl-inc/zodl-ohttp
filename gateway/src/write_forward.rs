@@ -493,6 +493,37 @@ impl Forwarder {
         &self.config
     }
 
+    /// Whether the link is TLS (an `https://` URL).
+    pub fn is_tls(&self) -> bool {
+        self.config.tls.is_some()
+    }
+
+    /// Post `body` to `path` of the receiving gateway's listener on the same pooled connection,
+    /// with the forwarding secret, within `timeout`: the answer's status, None without one
+    /// (no connection, no answer in time). Not a WRITE: no WRITE metric, backoff or decline
+    /// count is touched (`final_tx_hints`).
+    pub async fn post_internal(
+        &self,
+        path: &str,
+        content_type: &'static str,
+        body: Bytes,
+        timeout: Duration,
+    ) -> Option<u16> {
+        let mut parts = self.config.url.clone().into_parts();
+        parts.path_and_query = Some(path.parse().ok()?);
+        let uri = hyper::Uri::from_parts(parts).ok()?;
+        let (body, _) = TrackedBody::new(body);
+        let request = hyper::Request::post(uri)
+            .header(hyper::header::CONTENT_TYPE, content_type)
+            .header(SECRET_HEADER, self.config.secret.as_str())
+            .body(body)
+            .ok()?;
+        match tokio::time::timeout(timeout, self.client.request(request)).await {
+            Ok(Ok(answer)) => Some(answer.status().as_u16()),
+            _ => None,
+        }
+    }
+
     fn now_ms(&self) -> u64 {
         self.base.elapsed().as_millis() as u64 + 1
     }

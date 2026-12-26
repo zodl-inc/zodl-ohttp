@@ -57,20 +57,39 @@
 //!   the block and the index agreeing, and the next answer takes its place. Final answers found
 //!   in the cache tier are copied there too, off the request path.
 //!
+//!   The unfiltered block lists only the transactions with shielded parts. For one it leaves out
+//!   (a transparent transaction), a store that takes writes asks the light client server for
+//!   the block at that height with the transparent pool ([`TxListings`]: `GetBlockRange` of that
+//!   one height with `poolTypes` `TRANSPARENT`, off the request path, a few at a time, the
+//!   listings of recent heights kept in memory). The listing counts only when it is the block at
+//!   that height with the hash of the tier's unfiltered block (which the index names too, as
+//!   before) and lists the txid; the entry is then bound to that same block, so serving,
+//!   staleness and repair are exactly those of a shielded transaction. A server that ignores the
+//!   pool filter answers the shielded listing again, which confirms nothing more.
+//!
+//!   A gateway whose tier is a read-only replica cannot store a final answer: it names the
+//!   transaction to the gateway at the hub (`final_tx_hints`), which fetches the answer from its
+//!   own upstream and stores it with these same checks ([`fill_hinted`]). No byte of the answer
+//!   the replica's gateway got is taken.
+//!
 //! Values are bincode `InnerResponse`s (validated ones behind a small header). The keys sit
 //! under the epoch/version/policy prefix, so an epoch bump or a policy change still flushes.
 //! The Redis plumbing (connections, pinned tier, replay, epoch) is `cache::ResponseCache`,
 //! which implements the [`CacheStore`] this module works against.
 
 use crate::block_cache::CompactBlockHead;
+use crate::chunked_stream::UpFrame;
 use crate::ohttp::InnerResponse;
+use crate::singleflight::RpcFlights;
 use crate::store::{
     hash_is_current, index_key, is_final, permanent_block_key, permanent_tx_bytes_key,
     permanent_tx_key, CacheStore, Tip, Validity, INDEX_WINDOW,
 };
 use bytes::Bytes;
+use futures_util::StreamExt;
 use prost::Message;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use tracing::debug;
 
 /// Largest serialized response admitted to the per-request cache (8 MiB).
@@ -87,6 +106,23 @@ pub const PERMANENT_TX_READ_TIMEOUT: std::time::Duration = std::time::Duration::
 pub const PROMOTION_PERMITS: usize = 4;
 /// Keys a process remembers having tried to promote (the set is cleared when full).
 pub const PROMOTION_TRIED_KEYS: usize = 4096;
+/// A key whose promotion decided nothing (the transparent listing gave no verdict, a store did
+/// not answer) may be tried again this long after.
+pub const PROMOTION_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+/// Transparent listings ([`TxListings`]) one process fetches at once; further ones are skipped
+/// on the write path of an answer, and wait in promotions and hinted fills.
+pub const TX_LISTING_PERMITS: usize = 2;
+/// Heights whose transparent listing a process keeps (the oldest is dropped first).
+pub const TX_LISTING_HEIGHTS: usize = 64;
+/// Txids the kept transparent listings hold together at most (8 MiB of txids): the oldest are
+/// dropped first, and a listing larger than this is not kept.
+pub const TX_LISTING_TXIDS: usize = 1 << 18;
+/// A transparent listing's upstream call is given up after this long.
+pub const TX_LISTING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// A hinted transaction's upstream call ([`fill_hinted`]) is given up after this long.
+pub const HINT_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// `PoolType::TRANSPARENT` of the light client protocol (`service.proto`).
+const POOL_TRANSPARENT: i32 = 1;
 
 const RPC_PREFIX: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/";
 
@@ -488,11 +524,14 @@ impl Promotion {
 }
 
 /// What bounds the promotions of one process: each key is tried once (until
-/// [`PROMOTION_TRIED_KEYS`] keys were tried, then the set starts again), and at most
+/// [`PROMOTION_TRIED_KEYS`] keys were tried, then the set starts again, keeping the delays below
+/// that still run, and skipping a new key while it holds nothing but them; one whose
+/// promotion decided nothing may be tried again [`PROMOTION_RETRY_AFTER`] later), and at most
 /// [`PROMOTION_PERMITS`] run at once (none waits for a permit: it is skipped, and tried again on
 /// a later hit).
 pub struct PromotionGate {
-    tried: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// Key -> None: tried; Some(t): may be tried again from `t` on.
+    tried: parking_lot::Mutex<std::collections::HashMap<String, Option<std::time::Instant>>>,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
@@ -510,17 +549,38 @@ impl PromotionGate {
         }
     }
 
-    /// A permit for promoting `key` now, None when it was tried already or none is free.
+    /// Let `key` be tried again [`PROMOTION_RETRY_AFTER`] from now (its promotion decided
+    /// nothing), not at once: the hits of a popular transaction never drive the calls a
+    /// promotion makes.
+    pub fn retry_later(&self, key: &str) {
+        self.retry_from(key, std::time::Instant::now() + PROMOTION_RETRY_AFTER);
+    }
+
+    fn retry_from(&self, key: &str, at: std::time::Instant) {
+        self.tried.lock().insert(key.to_string(), Some(at));
+    }
+
+    /// A permit for promoting `key` now, None when it was tried already (and may not be tried
+    /// again yet) or none is free.
     pub fn admit(&self, key: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
         let mut tried = self.tried.lock();
-        if tried.contains(key) {
-            return None;
+        match tried.get(key) {
+            Some(None) => return None,
+            Some(Some(at)) if std::time::Instant::now() < *at => return None,
+            _ => {}
         }
         let permit = self.permits.clone().try_acquire_owned().ok()?;
-        if tried.len() >= PROMOTION_TRIED_KEYS {
-            tried.clear();
+        if tried.len() >= PROMOTION_TRIED_KEYS && !tried.contains_key(key) {
+            // Start again, but keep the delays still running (a promotion still in flight
+            // that decides nothing sets its own again); with nothing else to drop, this key
+            // waits (its permit is released).
+            let now = std::time::Instant::now();
+            tried.retain(|_, at| at.is_some_and(|at| now < at));
+            if tried.len() >= PROMOTION_TRIED_KEYS {
+                return None;
+            }
         }
-        tried.insert(key.to_string());
+        tried.insert(key.to_string(), None);
         Some(permit)
     }
 }
@@ -811,6 +871,9 @@ enum PermanentPut {
     /// The tier's block at its height does not list the txid, is missing, or the index names
     /// another block (or has no entry inside its window): not written.
     Unconfirmed,
+    /// The block leaves the txid out and its transparent listing gave no verdict (no fetch
+    /// permit, no answer, a listing of another block): not written, and worth asking again.
+    Undecided,
     /// The tier's `GetTransaction` bytes reached [`PERMANENT_TX_BUDGET_BYTES`].
     Full,
     /// A store did not answer.
@@ -825,9 +888,24 @@ impl PermanentPut {
             Self::Stored => "final_stored",
             Self::Present => "final_present",
             Self::ReadOnly => "final_read_only",
-            Self::Unconfirmed => "final_unconfirmed",
+            // Counted as unconfirmed; `ohttp_permanent_tx_listing_total` tells why.
+            Self::Unconfirmed | Self::Undecided => "final_unconfirmed",
             Self::Full => "final_full",
             Self::Error => "final_error",
+        }
+    }
+
+    /// The `ohttp_final_tx_hints_total{side="hub"}` result of a hinted transaction.
+    fn hint_result(self) -> &'static str {
+        match self {
+            Self::NotFinal => "not_final",
+            Self::Stored => "stored",
+            Self::Present => "present",
+            Self::ReadOnly => "read_only",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Undecided => "undecided",
+            Self::Full => "full",
+            Self::Error => "error",
         }
     }
 }
@@ -837,13 +915,17 @@ impl PermanentPut {
 /// above the tier's floor, the tier takes writes, the tier's block at that height (unfiltered
 /// pool) lists the requested txid, the index names that block (or, with no index entry, the
 /// height is below the index window) and its bytes fit in the budget (reserved first). The entry
-/// is bound to that block's hash and written only where no entry is (`SET NX`).
+/// is bound to that block's hash and written only where no entry is (`SET NX`). A transaction
+/// the block leaves out is looked up in the transparent listing of that block ([`TxListings`]);
+/// `wait`: wait for a listing permit (a caller that bounds its own concurrency) instead of
+/// leaving the answer unconfirmed when none is free.
 async fn permanent_put(
     store: &dyn CacheStore,
     network: &str,
     p: &PermanentTx,
     height: u64,
     response: &[u8],
+    wait: bool,
 ) -> PermanentPut {
     let Some((perm, min_height)) = store.permanent_tier() else {
         return PermanentPut::NotFinal;
@@ -880,17 +962,37 @@ async fn permanent_put(
         Some(i) => same_hash(&block.hash, &i),
         None => height.saturating_add(INDEX_WINDOW) < tip.height,
     };
-    if !indexed || !block.vtx.iter().any(|t| same_hash(&t.txid, &p.txid)) {
+    if !indexed {
         return PermanentPut::Unconfirmed;
     }
+    // A transaction the unfiltered block leaves out (one without shielded parts): the listing
+    // of the same block with the transparent pool, where this store has one (`TxListings`).
+    if !block.vtx.iter().any(|t| same_hash(&t.txid, &p.txid)) {
+        let Some(listings) = store.tx_listings() else {
+            return PermanentPut::Unconfirmed;
+        };
+        // No upstream call for an answer the budget could not take anyway.
+        if budget_spent(used.as_deref()) {
+            return PermanentPut::Full;
+        }
+        match listings
+            .lists(network, height, &block.hash, &p.txid, wait)
+            .await
+        {
+            Listed::Yes => {}
+            Listed::No => return PermanentPut::Unconfirmed,
+            Listed::Unknown => return PermanentPut::Undecided,
+        }
+        // The listing may have taken a while: the block and the index must still name the
+        // block it confirmed (a repair in between would leave an entry bound to the old one).
+        match still_names(store, perm, network, height, &block.hash, &tip).await {
+            Some(true) => {}
+            Some(false) => return PermanentPut::Unconfirmed,
+            None => return PermanentPut::Error,
+        }
+    }
     let value = encode_validated(height, &block.hash, response);
-    // Signed: a refund that lands after an operator deleted the counter leaves it below 0.
-    let Some(used) = used.map_or(Some(0), |u| {
-        std::str::from_utf8(&u).ok()?.parse::<i64>().ok()
-    }) else {
-        return PermanentPut::Full;
-    };
-    if used >= PERMANENT_TX_BUDGET_BYTES as i64 {
+    if budget_spent(used.as_deref()) {
         return PermanentPut::Full;
     }
     // Reserve the bytes first, so concurrent writers never pass the budget together; returned
@@ -921,12 +1023,62 @@ async fn permanent_put(
     }
 }
 
+/// Whether the tier's block at `height` is still the block `hash` and the index still names it
+/// (or, with no index entry, `height` is below the index window of `tip`). None when a store
+/// does not answer.
+async fn still_names(
+    store: &dyn CacheStore,
+    perm: &dyn crate::store::PermanentStore,
+    network: &str,
+    height: u64,
+    hash: &[u8],
+    tip: &Tip,
+) -> Option<bool> {
+    let (block, index) = futures_util::join!(
+        perm.mget_checked(vec![permanent_block_key(network, "", height)]),
+        store.mget_checked(vec![index_key(&store.chain_prefix(), height)]),
+    );
+    let (block, index) = (block?, index?);
+    let block_named = block
+        .into_iter()
+        .next()
+        .flatten()
+        .and_then(|b| CompactBlockHead::decode(&b[..]).ok())
+        .is_some_and(|b| b.height == height && same_hash(&b.hash, hash));
+    Some(
+        block_named
+            && match index.into_iter().next().flatten() {
+                Some(i) => same_hash(hash, &i),
+                None => height.saturating_add(INDEX_WINDOW) < tip.height,
+            },
+    )
+}
+
+/// Whether the budget counter `used` of the tier's `GetTransaction` bytes is spent: at or above
+/// [`PERMANENT_TX_BUDGET_BYTES`], or unreadable. No counter is 0. Signed: a refund that lands
+/// after an operator deleted the counter leaves it below 0.
+fn budget_spent(used: Option<&[u8]>) -> bool {
+    match used {
+        None => false,
+        Some(u) => std::str::from_utf8(u)
+            .ok()
+            .and_then(|u| u.parse::<i64>().ok())
+            .is_none_or(|u| u >= PERMANENT_TX_BUDGET_BYTES as i64),
+    }
+}
+
 /// Copy the final `GetTransaction` answer `response` found in the cache tier
 /// ([`lookup_promoting`]) to the permanent tier, unless an entry is there already. Counted
-/// `permanent_promoted` when written.
-pub async fn promote(store: &dyn CacheStore, network: &str, promotion: Promotion, response: &[u8]) {
+/// `permanent_promoted` when written. True when nothing was decided (the transparent listing
+/// gave no verdict, a store did not answer): the caller may let a later hit try the key again.
+pub async fn promote(
+    store: &dyn CacheStore,
+    network: &str,
+    promotion: Promotion,
+    response: &[u8],
+) -> bool {
     let Some((perm, _)) = store.permanent_tier() else {
-        return;
+        return false;
     };
     let p = &promotion.permanent;
     if perm
@@ -938,10 +1090,374 @@ pub async fn promote(store: &dyn CacheStore, network: &str, promotion: Promotion
         .is_some()
         || !should_admit(response, true)
     {
-        return;
+        return false;
     }
-    if permanent_put(store, network, p, promotion.height, response).await == PermanentPut::Stored {
-        crate::health::record_cache_request(network, "GetTransaction", "permanent_promoted");
+    // Promotions are bounded by their own permits (`PromotionGate`): they wait for a listing.
+    match permanent_put(store, network, p, promotion.height, response, true).await {
+        PermanentPut::Stored => {
+            crate::health::record_cache_request(network, "GetTransaction", "permanent_promoted");
+            false
+        }
+        PermanentPut::Undecided | PermanentPut::Error => true,
+        _ => false,
+    }
+}
+
+/// `BlockRange` (`service.proto`: start 1, end 2, poolTypes 3) of a listing request.
+#[derive(Clone, PartialEq, prost::Message)]
+struct PoolBlockRange {
+    #[prost(message, optional, tag = "1")]
+    start: Option<BlockId>,
+    #[prost(message, optional, tag = "2")]
+    end: Option<BlockId>,
+    #[prost(int32, repeated, tag = "3")]
+    pool_types: Vec<i32>,
+}
+
+/// The gRPC body of `GetBlockRange` of `height` alone with the transparent pool.
+fn transparent_listing_body(height: u64) -> Vec<u8> {
+    let id = || {
+        Some(BlockId {
+            height,
+            hash: vec![],
+        })
+    };
+    let msg = PoolBlockRange {
+        start: id(),
+        end: id(),
+        pool_types: vec![POOL_TRANSPARENT],
+    }
+    .encode_to_vec();
+    let mut out = Vec::with_capacity(5 + msg.len());
+    out.push(0);
+    out.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+    out.extend_from_slice(&msg);
+    out
+}
+
+/// Where a final transaction the tier's unfiltered block leaves out is confirmed (see the
+/// module docs): the light client server's listing of the block at its height with the
+/// transparent pool. Asked by [`permanent_put`] only, so only on a store that takes writes and
+/// off the request path. At most [`TX_LISTING_PERMITS`] calls run at once (the write path of an
+/// answer does not wait for a permit: the answer stays unconfirmed, and a later one asks again;
+/// promotions and hinted fills, bounded by their own permits, wait), each bounded by
+/// [`TX_LISTING_TIMEOUT`] and [`MAX_CACHEABLE_SIZE`]. The txids of the last
+/// [`TX_LISTING_HEIGHTS`] listings that named the tier's block are kept with that block's hash
+/// (at most [`TX_LISTING_TXIDS`] txids together), so the transactions of one block cost one
+/// call.
+pub struct TxListings {
+    flights: Arc<RpcFlights>,
+    permits: Arc<tokio::sync::Semaphore>,
+    memo: parking_lot::Mutex<ListingMemo>,
+}
+
+/// What the transparent listing of a block says about a txid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Listed {
+    Yes,
+    No,
+    /// No listing of that block was had (no permit, no answer, another block).
+    Unknown,
+}
+
+/// A kept transparent listing: the block hash, and the txids it lists.
+type Listing = (Vec<u8>, Arc<Vec<[u8; 32]>>);
+
+#[derive(Default)]
+struct ListingMemo {
+    /// Height -> its kept listing.
+    by_height: std::collections::HashMap<u64, Listing>,
+    /// Heights in the order they were kept.
+    order: std::collections::VecDeque<u64>,
+    /// Txids of all kept listings.
+    txids: usize,
+}
+
+impl TxListings {
+    pub fn new(flights: Arc<RpcFlights>) -> Self {
+        Self::with_permits(flights, TX_LISTING_PERMITS)
+    }
+
+    pub fn with_permits(flights: Arc<RpcFlights>, permits: usize) -> Self {
+        Self {
+            flights,
+            // At least one: a caller that waits must get one.
+            permits: Arc::new(tokio::sync::Semaphore::new(permits.max(1))),
+            memo: Default::default(),
+        }
+    }
+
+    /// Whether the transparent listing of the block `hash` at `height` lists `txid` (either
+    /// byte order); `wait`: wait for a fetch permit instead of giving up (`busy`). Counted in
+    /// `ohttp_permanent_tx_listing_total`.
+    async fn lists(
+        &self,
+        network: &str,
+        height: u64,
+        hash: &[u8],
+        txid: &[u8],
+        wait: bool,
+    ) -> Listed {
+        let result = self.check(height, hash, txid, wait).await;
+        crate::health::record_permanent_tx_listing(network, result);
+        match result {
+            "listed" => Listed::Yes,
+            "not_listed" => Listed::No,
+            // busy, failed, other_block: no verdict about the tier's block.
+            _ => Listed::Unknown,
+        }
+    }
+
+    async fn check(&self, height: u64, hash: &[u8], txid: &[u8], wait: bool) -> &'static str {
+        let verdict = |txids: &[[u8; 32]]| {
+            if txids.iter().any(|t| same_hash(t, txid)) {
+                "listed"
+            } else {
+                "not_listed"
+            }
+        };
+        if let Some(txids) = self.remembered(height, hash) {
+            return verdict(&txids);
+        }
+        let permit = if wait {
+            self.permits.clone().acquire_owned().await.ok()
+        } else {
+            self.permits.clone().try_acquire_owned().ok()
+        };
+        let Some(_permit) = permit else {
+            return "busy";
+        };
+        // Fetched by another answer meanwhile (while this one waited for its permit).
+        if let Some(txids) = self.remembered(height, hash) {
+            return verdict(&txids);
+        }
+        let Some(resp) = fetch_collected(
+            &self.flights,
+            "GetBlockRange",
+            transparent_listing_body(height),
+            TX_LISTING_TIMEOUT,
+        )
+        .await
+        else {
+            return "failed";
+        };
+        let Some(block) = listed_block(&resp) else {
+            return "failed";
+        };
+        // Another block at that height (a server on another chain, or behind): it confirms
+        // nothing about the tier's block, and is not kept.
+        if block.height != height || !same_hash(&block.hash, hash) {
+            return "other_block";
+        }
+        // A txid of another length is no transaction this request can name.
+        let txids: Vec<[u8; 32]> = block
+            .vtx
+            .iter()
+            .filter_map(|t| t.txid.as_slice().try_into().ok())
+            .collect();
+        let result = verdict(&txids);
+        self.remember(height, hash, txids);
+        result
+    }
+
+    /// The kept listing of the block `hash` at `height`; None for none, or one of another block.
+    fn remembered(&self, height: u64, hash: &[u8]) -> Option<Arc<Vec<[u8; 32]>>> {
+        let memo = self.memo.lock();
+        let (kept, txids) = memo.by_height.get(&height)?;
+        same_hash(kept, hash).then(|| txids.clone())
+    }
+
+    /// Keep `txids` as the listing of the block `hash` at `height` (replacing another block's
+    /// there), dropping the oldest listings past [`TX_LISTING_HEIGHTS`] or [`TX_LISTING_TXIDS`];
+    /// a listing larger than [`TX_LISTING_TXIDS`] alone is not kept.
+    fn remember(&self, height: u64, hash: &[u8], txids: Vec<[u8; 32]>) {
+        if txids.len() > TX_LISTING_TXIDS {
+            return;
+        }
+        let mut memo = self.memo.lock();
+        let n = txids.len();
+        match memo
+            .by_height
+            .insert(height, (hash.to_vec(), Arc::new(txids)))
+        {
+            Some((_, old)) => memo.txids -= old.len(),
+            None => memo.order.push_back(height),
+        }
+        memo.txids += n;
+        while memo.order.len() > TX_LISTING_HEIGHTS || memo.txids > TX_LISTING_TXIDS {
+            let Some(old) = memo.order.pop_front() else {
+                break;
+            };
+            if let Some((_, gone)) = memo.by_height.remove(&old) {
+                memo.txids -= gone.len();
+            }
+        }
+    }
+}
+
+/// The one block of a listing answer: a success (`200`, `grpc-status 0`) whose body is exactly
+/// one gRPC frame of a CompactBlock with a height and a hash.
+fn listed_block(resp: &InnerResponse) -> Option<CompactBlockTxids> {
+    if resp.status != 200 || resp.header("grpc-status") != Some("0") {
+        return None;
+    }
+    CompactBlockTxids::decode(grpc_message(&resp.body)?)
+        .ok()
+        .filter(|b| b.height > 0 && !b.hash.is_empty())
+}
+
+/// One unary or short streamed call `rpc` with `body` through `flights` (shared with identical
+/// calls in flight), collected: status, headers with the trailers, the body. None when it fails,
+/// its body passes [`MAX_CACHEABLE_SIZE`], or it takes longer than `timeout` (the shared call
+/// itself runs on for any other caller).
+async fn fetch_collected(
+    flights: &RpcFlights,
+    rpc: &str,
+    body: Vec<u8>,
+    timeout: std::time::Duration,
+) -> Option<InnerResponse> {
+    let path = format!("{RPC_PREFIX}{rpc}");
+    let call = async {
+        let resp = flights
+            .call(rpc, &path, body, None, MAX_CACHEABLE_SIZE, None)
+            .await
+            .ok()?;
+        let mut headers = resp.headers;
+        let mut out: Vec<u8> = Vec::new();
+        let mut stream = resp.body;
+        while let Some(item) = stream.next().await {
+            match item.ok()? {
+                UpFrame::Data(d) => {
+                    if out.len() + d.len() > MAX_CACHEABLE_SIZE {
+                        return None;
+                    }
+                    out.extend_from_slice(&d);
+                }
+                UpFrame::Trailers(t) => headers.extend(t),
+            }
+        }
+        Some(InnerResponse {
+            status: resp.status,
+            headers,
+            body: out,
+        })
+    };
+    tokio::time::timeout(timeout, call).await.ok().flatten()
+}
+
+/// Store the final answer of the transaction `txid` that a gateway with a read-only permanent
+/// tier named (`final_tx_hints`), as this gateway would store its own answer: from this
+/// gateway's cache tier when it holds a current answer, else from this gateway's own upstream
+/// (`GetTransaction` of the canonical request, through `flights`), into the cache tier and then
+/// the permanent tier with every check of [`permanent_put`]. Nothing of the naming gateway's
+/// answer is used: it sends the txid only. Returns the `result` of
+/// `ohttp_final_tx_hints_total{side="hub"}`; nothing about the transaction is logged.
+pub async fn fill_hinted(
+    store: &dyn CacheStore,
+    flights: &RpcFlights,
+    network: &str,
+    txid: &[u8; 32],
+) -> &'static str {
+    let Some((perm, _)) = store.permanent_tier() else {
+        return "no_tier";
+    };
+    if !perm.writable() {
+        return "read_only";
+    }
+    let Some(tip) = store.tip_cell().get() else {
+        return "no_tip";
+    };
+    let body = crate::prefetch::get_transaction_body(txid);
+    let path = format!("{RPC_PREFIX}GetTransaction");
+    let Some(p) = permanent_tx(network, "POST", "application/grpc", &path, &body) else {
+        return "error";
+    };
+    let Some(found) = perm
+        .mget_checked(vec![p.key.clone(), permanent_tx_bytes_key(network)])
+        .await
+    else {
+        return "error";
+    };
+    let mut found = found.into_iter();
+    let (entry, used) = (found.next().flatten(), found.next().flatten());
+    if entry.is_some() {
+        // Served as it is: present. One bound to a block the repair has replaced is deleted
+        // here as a lookup deletes it (the read origin that named it cannot), and the
+        // transaction is filled again; one kept (the block and the index disagree, or a store
+        // did not answer) may be filled on a later hint.
+        if permanent_lookup(store, network, "GetTransaction", &p)
+            .await
+            .is_some()
+        {
+            return "present";
+        }
+        match perm.mget_checked(vec![p.key.clone()]).await {
+            None => return "error",
+            Some(again) if again.first().is_some_and(|v| v.is_some()) => return "kept",
+            Some(_) => {}
+        }
+    }
+    if budget_spent(used.as_deref()) {
+        return "full";
+    }
+    let epoch = store.epoch().await;
+    let prefix = store.key_prefix(epoch);
+    let Policy::Validated { key, source } = policy(
+        &prefix,
+        "POST",
+        "application/grpc",
+        &path,
+        &body,
+        Some(&tip.hash),
+    ) else {
+        return "error";
+    };
+    // This gateway's cache tier holds a current answer: copied as a promotion is.
+    if let Some(value) = store
+        .mget(vec![key.clone()])
+        .await
+        .into_iter()
+        .next()
+        .flatten()
+    {
+        if let Ok((height, payload)) = validated_value(store, &key, &value, Some(&tip)).await {
+            if !should_admit(&payload, true) {
+                return "not_stored";
+            }
+            return permanent_put(store, network, &p, height, &payload, true)
+                .await
+                .hint_result();
+        }
+    }
+    let Some(resp) = fetch_collected(flights, "GetTransaction", body, HINT_FETCH_TIMEOUT).await
+    else {
+        return "fetch_failed";
+    };
+    let Ok(bytes) = bincode::serialize(&resp) else {
+        return "error";
+    };
+    // Not a success (an error status of the server): nothing was learnt about the transaction.
+    if !should_admit(&bytes, true) {
+        return "fetch_failed";
+    }
+    let miss = CacheMiss {
+        key,
+        epoch,
+        ttl: None,
+        validate: Some(source),
+        is_grpc: true,
+        path,
+        rpc: "GetTransaction".to_string(),
+        pinned_height: None,
+        tip: None,
+        backend_tip: None,
+        permanent: Some(p.clone()),
+    };
+    // Hinted fills are bounded by their own permits: they wait for a listing permit.
+    match store_tiers(store, network, miss, Some(&p), &bytes, true).await {
+        Some(put) => put.hint_result(),
+        // A mempool transaction, or an answer without a chain position.
+        None => "not_stored",
     }
 }
 
@@ -973,18 +1489,52 @@ pub fn on_answer(
     })
 }
 
-/// Store `response` (bincode `InnerResponse`) under the miss ticket.
-pub async fn store(store: &dyn CacheStore, network: &str, miss: CacheMiss, response: &[u8]) {
+/// A final `GetTransaction` answer that a read-only permanent tier could not take: the
+/// transaction it names (protocol byte order, as requested), for the gateway at the hub
+/// (`final_tx_hints`). Never printed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FinalTxHint(pub [u8; 32]);
+
+impl std::fmt::Debug for FinalTxHint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FinalTxHint(..)")
+    }
+}
+
+/// Store `response` (bincode `InnerResponse`) under the miss ticket. A final transaction the
+/// permanent tier did not take because it is a read-only replica is returned, so that the
+/// gateway at the hub can store it ([`fill_hinted`]).
+pub async fn store(
+    store: &dyn CacheStore,
+    network: &str,
+    miss: CacheMiss,
+    response: &[u8],
+) -> Option<FinalTxHint> {
     let permanent = miss.permanent.clone();
     let rpc = miss.rpc.clone();
-    let Some(height) = store_cache_tier(store, network, miss, response).await else {
-        return;
-    };
-    if let Some(p) = &permanent {
-        // A final transaction also goes to the permanent tier, after the cache tier.
-        let put = permanent_put(store, network, p, height, response).await;
-        crate::health::record_cache_request(network, &rpc, put.result());
+    let put = store_tiers(store, network, miss, permanent.as_ref(), response, false).await?;
+    crate::health::record_cache_request(network, &rpc, put.result());
+    if put != PermanentPut::ReadOnly {
+        return None;
     }
+    permanent?.txid.as_slice().try_into().ok().map(FinalTxHint)
+}
+
+/// The cache tier, then for a positioned answer with a permanent place `p` the permanent tier:
+/// what [`permanent_put`] did, None when it was not asked.
+async fn store_tiers(
+    store: &dyn CacheStore,
+    network: &str,
+    miss: CacheMiss,
+    p: Option<&PermanentTx>,
+    response: &[u8],
+    wait: bool,
+) -> Option<PermanentPut> {
+    let height = store_cache_tier(store, network, miss, response).await?;
+    // A final transaction also goes to the permanent tier, after the cache tier. `wait`: only
+    // a caller that bounds its own concurrency waits for a listing permit (not the write path
+    // of every answer).
+    Some(permanent_put(store, network, p?, height, response, wait).await)
 }
 
 /// The cache tier half of [`store`]: the height of a validated answer with a chain position
@@ -2363,5 +2913,563 @@ mod permanent_tx_tests {
         perm.put(&permanent_tx_bytes_key(net), "-5");
         miss_then_store(&s, net, &txid(1), &answer(H)).await;
         assert!(perm.get(&perm_key(net, &txid(1))).is_some());
+    }
+
+    /// The light client server behind a hub: `GetTransaction` answers a RawTransaction at
+    /// `tx_height` (`answer`'s bytes), `GetBlockRange` the block kept in `blocks` for the
+    /// requested height. Records each call's path and body.
+    #[derive(Default)]
+    struct Upstream {
+        tx_height: std::sync::Mutex<Option<u64>>,
+        blocks: std::sync::Mutex<std::collections::HashMap<u64, Vec<u8>>>,
+        calls: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+        fail: std::sync::atomic::AtomicBool,
+        /// Run once at the next listing call (a repair while the listing is fetched).
+        on_listing: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Upstream {
+        fn calls_to(&self, rpc: &str) -> Vec<Vec<u8>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(p, _)| p.ends_with(rpc))
+                .map(|(_, b)| b.clone())
+                .collect()
+        }
+
+        /// The transparent listing at `height` of `fork`, listing `txids`.
+        fn list(&self, height: u64, fork: u8, txids: &[Vec<u8>]) {
+            let block = CompactBlock {
+                height,
+                hash: block_hash(height, fork),
+                prev_hash: block_hash(height - 1, fork),
+                vtx: txids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| CompactTx {
+                        index: i as u64,
+                        txid: t.clone(),
+                    })
+                    .collect(),
+            };
+            self.blocks
+                .lock()
+                .unwrap()
+                .insert(height, block.encode_to_vec());
+        }
+    }
+
+    impl crate::singleflight::RpcSource for Upstream {
+        fn call(
+            &self,
+            path: String,
+            body: Vec<u8>,
+            _request_id: Option<uuid::Uuid>,
+        ) -> futures_util::future::BoxFuture<
+            'static,
+            anyhow::Result<crate::singleflight::RpcResponse>,
+        > {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((path.clone(), body.clone()));
+            let msg = if self.fail.load(Ordering::SeqCst) {
+                None
+            } else if path.ends_with("GetTransaction") {
+                self.tx_height.lock().unwrap().map(|height| {
+                    RawTransaction {
+                        data: vec![0x55; 300],
+                        height,
+                    }
+                    .encode_to_vec()
+                })
+            } else {
+                if let Some(f) = self.on_listing.lock().unwrap().take() {
+                    f();
+                }
+                let range = PoolBlockRange::decode(grpc_message(&body).unwrap()).unwrap();
+                let height = range.start.unwrap().height;
+                self.blocks.lock().unwrap().get(&height).cloned()
+            };
+            Box::pin(async move {
+                let Some(msg) = msg else {
+                    anyhow::bail!("unavailable");
+                };
+                let stream = async_stream::stream! {
+                    yield Ok(UpFrame::Data(Bytes::from(frame(&msg))));
+                    yield Ok(UpFrame::Trailers(vec![("grpc-status".to_string(), "0".to_string())]));
+                };
+                Ok(crate::singleflight::RpcResponse {
+                    status: 200,
+                    headers: vec![("content-type".to_string(), CT.to_string())],
+                    body: Box::pin(stream),
+                    backend_tip: None,
+                })
+            })
+        }
+    }
+
+    /// A server that answers every call with `grpc-status 14`.
+    struct ErrorUpstream;
+
+    impl crate::singleflight::RpcSource for ErrorUpstream {
+        fn call(
+            &self,
+            _path: String,
+            _body: Vec<u8>,
+            _request_id: Option<uuid::Uuid>,
+        ) -> futures_util::future::BoxFuture<
+            'static,
+            anyhow::Result<crate::singleflight::RpcResponse>,
+        > {
+            Box::pin(async move {
+                let stream = async_stream::stream! {
+                    yield Ok(UpFrame::Trailers(vec![("grpc-status".to_string(), "14".to_string())]));
+                };
+                Ok(crate::singleflight::RpcResponse {
+                    status: 200,
+                    headers: vec![("content-type".to_string(), CT.to_string())],
+                    body: Box::pin(stream),
+                    backend_tip: None,
+                })
+            })
+        }
+    }
+
+    /// `rig` whose store confirms transparent transactions through `upstream` (`permits` fetches
+    /// at once).
+    fn transparent_rig(
+        net: &str,
+        permits: usize,
+    ) -> (Arc<MemStore>, Arc<MemPermanent>, Arc<Upstream>) {
+        let (s, perm) = rig(net);
+        let upstream = Arc::new(Upstream::default());
+        let flights = Arc::new(RpcFlights::new(upstream.clone(), net.to_string()));
+        assert!(s
+            .tx_listings
+            .set(Arc::new(TxListings::with_permits(flights, permits)))
+            .is_ok());
+        (s, perm, upstream)
+    }
+
+    /// Another gateway of the same process (its listings) on the same tier, with an empty
+    /// cache tier and the index naming `fork` at `H`.
+    fn sibling(s: &MemStore, perm: &Arc<MemPermanent>, fork: u8) -> Arc<MemStore> {
+        let g = gateway(perm);
+        set_index(&g, H, fork);
+        assert!(g
+            .tx_listings
+            .set(s.tx_listings.get().expect("listings").clone())
+            .is_ok());
+        g
+    }
+
+    #[test]
+    fn the_listing_request_names_one_height_and_the_transparent_pool() {
+        let body = transparent_listing_body(H);
+        let range = PoolBlockRange::decode(grpc_message(&body).unwrap()).unwrap();
+        assert_eq!(range.start.unwrap().height, H);
+        assert_eq!(range.end.unwrap().height, H);
+        assert_eq!(range.pool_types, vec![POOL_TRANSPARENT]);
+        // The field numbers and the enum value of the vendored protocol.
+        use super::vendored_proto::{field_number, SERVICE};
+        assert_eq!(field_number(SERVICE, "BlockRange", "start"), Some(1));
+        assert_eq!(field_number(SERVICE, "BlockRange", "end"), Some(2));
+        assert_eq!(field_number(SERVICE, "BlockRange", "poolTypes"), Some(3));
+        assert!(SERVICE.contains(&format!("TRANSPARENT = {POOL_TRANSPARENT};")));
+    }
+
+    /// A final transaction the unfiltered block leaves out is written once the transparent
+    /// listing of that same block lists it, bound to that block; the listing of a block is
+    /// fetched once for all its transactions.
+    #[tokio::test]
+    async fn a_transparent_transaction_is_confirmed_by_the_listing_of_its_block() {
+        let net = "ptx-transparent";
+        let (s, perm, upstream) = transparent_rig(net, 2);
+        upstream.list(H, 0, &[txid(9), txid(5), txid(6)]);
+        let response = answer(H);
+        miss_then_store(&s, net, &txid(5), &response).await;
+        assert_eq!(
+            perm.get(&perm_key(net, &txid(5))),
+            Some(Bytes::from(encode_validated(
+                H,
+                &block_hash(H, 0),
+                &response
+            ))),
+            "bound to the tier's block"
+        );
+        assert_eq!(
+            upstream.calls_to("GetBlockRange"),
+            vec![transparent_listing_body(H)]
+        );
+        assert_eq!(
+            cache_request_count(net, "GetTransaction", "final_stored"),
+            1
+        );
+        // Another transaction of the same block: no second call. One it does not list either.
+        miss_then_store(&s, net, &txid(6), &answer(H)).await;
+        miss_then_store(&s, net, &txid(7), &answer(H)).await;
+        assert!(perm.get(&perm_key(net, &txid(6))).is_some());
+        assert!(perm.get(&perm_key(net, &txid(7))).is_none());
+        assert_eq!(upstream.calls_to("GetBlockRange").len(), 1);
+        assert_eq!(crate::health::permanent_tx_listing_count(net, "listed"), 2);
+        assert_eq!(
+            crate::health::permanent_tx_listing_count(net, "not_listed"),
+            1
+        );
+        assert_eq!(
+            cache_request_count(net, "GetTransaction", "final_unconfirmed"),
+            1
+        );
+        // A shielded transaction the unfiltered block lists needs no listing.
+        miss_then_store(&s, net, &txid(1), &answer(H)).await;
+        assert!(perm.get(&perm_key(net, &txid(1))).is_some());
+        assert_eq!(upstream.calls_to("GetBlockRange").len(), 1);
+        // Served like any permanent entry from a replica's gateway.
+        let reader = gateway(&perm);
+        set_index(&reader, H, 0);
+        perm.replica.store(true, Ordering::SeqCst);
+        assert_eq!(hit(look(&reader, net, &txid(5)).await), response);
+    }
+
+    /// A listing of another block at that height (a server on another chain) confirms nothing
+    /// and is not kept; no listing is fetched where the other checks already fail.
+    #[tokio::test]
+    async fn a_listing_of_another_block_confirms_nothing() {
+        let net = "ptx-transparent-fork";
+        let (s, perm, upstream) = transparent_rig(net, 2);
+        upstream.list(H, 1, &[txid(5)]);
+        miss_then_store(&s, net, &txid(5), &answer(H)).await;
+        miss_then_store(&sibling(&s, &perm, 0), net, &txid(5), &answer(H)).await;
+        assert!(perm.get(&perm_key(net, &txid(5))).is_none());
+        assert_eq!(
+            crate::health::permanent_tx_listing_count(net, "other_block"),
+            2
+        );
+        assert_eq!(upstream.calls_to("GetBlockRange").len(), 2, "not kept");
+        // The index names another block, there is no index entry inside the window, no block,
+        // not final, a replica: no listing is asked for.
+        upstream.list(H - 2, 0, &[txid(4)]);
+        put_block(&perm, net, H - 2, 0, &[]);
+        set_index(&s, H - 2, 1);
+        miss_then_store(&s, net, &txid(4), &answer(H - 2)).await;
+        put_block(&perm, net, H - 3, 0, &[]);
+        upstream.list(H - 3, 0, &[txid(10)]);
+        miss_then_store(&s, net, &txid(10), &answer(H - 3)).await;
+        set_index(&s, H - 4, 0);
+        upstream.list(H - 4, 0, &[txid(11)]);
+        miss_then_store(&s, net, &txid(11), &answer(H - 4)).await;
+        let near = TIP - 99;
+        put_block(&perm, net, near, 0, &[]);
+        set_index(&s, near, 0);
+        upstream.list(near, 0, &[txid(12)]);
+        miss_then_store(&s, net, &txid(12), &answer(near)).await;
+        perm.replica.store(true, Ordering::SeqCst);
+        miss_then_store(&s, net, &txid(8), &answer(H)).await;
+        assert_eq!(upstream.calls_to("GetBlockRange").len(), 2);
+        for t in [4, 8, 10, 11, 12] {
+            assert!(perm.get(&perm_key(net, &txid(t))).is_none(), "txid {t}");
+        }
+    }
+
+    /// The repair replaces the block at a height: a transparent entry bound to the old block
+    /// stops being served and is deleted like a shielded one, and the next answer is confirmed
+    /// against the listing of the new block (the kept listing of the old one does not count).
+    #[tokio::test]
+    async fn a_repaired_height_confirms_against_the_new_block() {
+        let net = "ptx-transparent-repair";
+        let (s, perm, upstream) = transparent_rig(net, 2);
+        upstream.list(H, 0, &[txid(5)]);
+        miss_then_store(&s, net, &txid(5), &answer(H)).await;
+        let key = perm_key(net, &txid(5));
+        assert!(perm.get(&key).is_some());
+        put_block(&perm, net, H, 1, &[txid(1)]);
+        let reader = gateway(&perm);
+        set_index(&reader, H, 1);
+        let CacheLookup::Miss(m) = look(&reader, net, &txid(5)).await else {
+            panic!("a stale entry is not served");
+        };
+        assert!(perm.get(&key).is_none(), "deleted, block and index agree");
+        // The server has not moved yet: its listing is of the old block, and the listing kept
+        // in this process names the old block too.
+        let g = sibling(&s, &perm, 1);
+        store(&*g, net, m, &answer(H)).await;
+        assert!(perm.get(&key).is_none());
+        upstream.list(H, 1, &[txid(5)]);
+        miss_then_store(&sibling(&s, &perm, 1), net, &txid(5), &answer(H)).await;
+        assert_eq!(
+            perm.get(&key),
+            Some(Bytes::from(encode_validated(
+                H,
+                &block_hash(H, 1),
+                &answer(H)
+            ))),
+            "bound to the new block"
+        );
+    }
+
+    /// A repair that replaces the block while its listing is fetched: the listing confirmed the
+    /// old block, and nothing is written bound to it.
+    #[tokio::test]
+    async fn a_repair_during_the_listing_writes_nothing() {
+        let net = "ptx-transparent-race";
+        let (s, perm, upstream) = transparent_rig(net, 2);
+        upstream.list(H, 0, &[txid(5)]);
+        let p = perm.clone();
+        *upstream.on_listing.lock().unwrap() = Some(Box::new(move || {
+            put_block(&p, "ptx-transparent-race", H, 1, &[txid(1)]);
+        }));
+        miss_then_store(&s, net, &txid(5), &answer(H)).await;
+        assert_eq!(crate::health::permanent_tx_listing_count(net, "listed"), 1);
+        assert!(perm.get(&perm_key(net, &txid(5))).is_none());
+        assert_eq!(perm.writes.load(Ordering::SeqCst), 0, "nothing reserved");
+        assert_eq!(
+            cache_request_count(net, "GetTransaction", "final_unconfirmed"),
+            1
+        );
+    }
+
+    /// Fetches beyond the permits are skipped, a failed fetch confirms nothing, and neither
+    /// is kept.
+    #[tokio::test]
+    async fn listings_are_bounded_and_fail_open() {
+        let net = "ptx-transparent-bounded";
+        let (s, perm, upstream) = transparent_rig(net, 1);
+        // Its one permit is taken: the write path of an answer does not wait for it.
+        let held = s
+            .tx_listings
+            .get()
+            .unwrap()
+            .permits
+            .clone()
+            .try_acquire_owned();
+        assert!(held.is_ok());
+        upstream.list(H, 0, &[txid(5)]);
+        miss_then_store(&s, net, &txid(5), &answer(H)).await;
+        assert!(perm.get(&perm_key(net, &txid(5))).is_none());
+        assert_eq!(crate::health::permanent_tx_listing_count(net, "busy"), 1);
+        assert!(upstream.calls_to("GetBlockRange").is_empty());
+        let (s, perm, upstream) = transparent_rig("ptx-transparent-failed", 1);
+        let net = "ptx-transparent-failed";
+        upstream.fail.store(true, Ordering::SeqCst);
+        upstream.list(H, 0, &[txid(5)]);
+        miss_then_store(&s, net, &txid(5), &answer(H)).await;
+        assert!(perm.get(&perm_key(net, &txid(5))).is_none());
+        assert_eq!(crate::health::permanent_tx_listing_count(net, "failed"), 1);
+        // A promotion whose listing gave no verdict says so, so its key may be tried again.
+        let (found, promotion) =
+            lookup_promoting(&*s, net, "POST", CT, &path(), &request(&txid(5))).await;
+        let response = hit(found);
+        assert!(promote(&*s, net, promotion.expect("a final hit"), &response).await);
+        let gate = PromotionGate::new(1);
+        drop(gate.admit("k").expect("a permit"));
+        assert!(gate.admit("k").is_none());
+        gate.retry_later("k");
+        assert!(gate.admit("k").is_none(), "not at once");
+        gate.retry_from("k", std::time::Instant::now());
+        assert!(gate.admit("k").is_some(), "once the delay passed");
+        assert!(gate.admit("k").is_none(), "tried again");
+        // A delay set for a key the set no longer holds (started again meanwhile) holds too.
+        gate.retry_later("unknown");
+        assert!(gate.admit("unknown").is_none());
+        // Starting again keeps the running delays.
+        let gate = PromotionGate::new(1);
+        gate.retry_later("cooling");
+        for i in 0..PROMOTION_TRIED_KEYS {
+            drop(gate.admit(&format!("k{i}")).expect("a permit"));
+        }
+        assert!(gate.tried.lock().contains_key("cooling"));
+        drop(gate.admit("one more").expect("a permit"));
+        assert!(gate.admit("cooling").is_none(), "still delayed");
+        assert_eq!(
+            gate.tried.lock().len(),
+            3,
+            "cooling, the last of the loop, one more"
+        );
+        // Full of running delays: a new key is not admitted, and no delay is dropped.
+        let gate = PromotionGate::new(1);
+        for i in 0..PROMOTION_TRIED_KEYS {
+            gate.retry_later(&format!("d{i}"));
+        }
+        assert!(gate.admit("new").is_none());
+        assert!(gate.admit("d0").is_none());
+        assert_eq!(gate.tried.lock().len(), PROMOTION_TRIED_KEYS);
+        assert_eq!(
+            gate.permits.available_permits(),
+            1,
+            "the permit was released"
+        );
+        upstream.fail.store(false, Ordering::SeqCst);
+        miss_then_store(&sibling(&s, &perm, 0), net, &txid(5), &answer(H)).await;
+        assert!(perm.get(&perm_key(net, &txid(5))).is_some(), "asked again");
+    }
+
+    #[test]
+    fn the_memory_of_listings_is_bounded() {
+        let flights = Arc::new(RpcFlights::new(
+            Arc::new(Upstream::default()),
+            "ptx-memo".to_string(),
+        ));
+        let l = TxListings::new(flights);
+        for h in 0..(TX_LISTING_HEIGHTS as u64 + 10) {
+            l.remember(h, &block_hash(h, 0), vec![[1; 32]]);
+        }
+        assert!(
+            l.remembered(0, &block_hash(0, 0)).is_none(),
+            "the oldest dropped"
+        );
+        let last = TX_LISTING_HEIGHTS as u64 + 9;
+        assert!(l.remembered(last, &block_hash(last, 0)).is_some());
+        assert!(
+            l.remembered(last, &block_hash(last, 1)).is_none(),
+            "another block"
+        );
+        assert_eq!(l.memo.lock().by_height.len(), TX_LISTING_HEIGHTS);
+        assert_eq!(l.memo.lock().order.len(), TX_LISTING_HEIGHTS);
+        assert_eq!(l.memo.lock().txids, TX_LISTING_HEIGHTS);
+        // By txids too: a large listing drops the oldest ones, a listing past the cap alone is
+        // not kept, and a listing replaced at its height is counted once.
+        l.remember(
+            1_000,
+            &block_hash(1_000, 0),
+            vec![[2; 32]; TX_LISTING_TXIDS - 3],
+        );
+        assert_eq!(l.memo.lock().txids, TX_LISTING_TXIDS);
+        assert_eq!(l.memo.lock().by_height.len(), 4);
+        l.remember(
+            1_001,
+            &block_hash(1_001, 0),
+            vec![[3; 32]; TX_LISTING_TXIDS + 1],
+        );
+        assert!(l.remembered(1_001, &block_hash(1_001, 0)).is_none());
+        l.remember(1_000, &block_hash(1_000, 1), vec![[4; 32]; 5]);
+        assert!(l.remembered(1_000, &block_hash(1_000, 1)).is_some());
+        let memo = l.memo.lock();
+        assert_eq!(
+            memo.txids,
+            memo.by_height.values().map(|(_, t)| t.len()).sum::<usize>()
+        );
+        assert_eq!(memo.order.len(), memo.by_height.len());
+    }
+
+    /// A read-only tier's gateway gets the transaction back from `store`, to name it to the
+    /// hub; a store that takes writes, or an answer that is not final, gives none.
+    #[tokio::test]
+    async fn a_replica_returns_the_final_transaction_it_could_not_store() {
+        let net = "ptx-hint";
+        let (s, perm) = rig(net);
+        let ticket = |s: &Arc<MemStore>, t: u8| {
+            let s = s.clone();
+            async move {
+                match look(&s, net, &txid(t)).await {
+                    CacheLookup::Miss(m) => m,
+                    _ => panic!("expected a miss"),
+                }
+            }
+        };
+        assert_eq!(store(&*s, net, ticket(&s, 1).await, &answer(H)).await, None);
+        perm.replica.store(true, Ordering::SeqCst);
+        assert_eq!(
+            store(&*s, net, ticket(&s, 2).await, &answer(H)).await,
+            Some(FinalTxHint([2; 32]))
+        );
+        assert_eq!(
+            store(&*s, net, ticket(&s, 3).await, &answer(TIP - 10)).await,
+            None,
+            "not final"
+        );
+        assert_eq!(format!("{:?}", FinalTxHint([2; 32])), "FinalTxHint(..)");
+    }
+
+    /// The hub stores a hinted transaction from its own upstream through every check of the
+    /// permanent tier, a transparent one included; once there, nothing more is fetched.
+    #[tokio::test]
+    async fn the_hub_fills_a_hinted_transaction_from_its_own_upstream() {
+        let net = "ptx-fill";
+        let (s, perm, upstream) = transparent_rig(net, 2);
+        let flights = RpcFlights::new(upstream.clone(), net.to_string());
+        let t = |n: u8| -> [u8; 32] { txid(n).try_into().unwrap() };
+        *upstream.tx_height.lock().unwrap() = Some(H);
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(1)).await, "stored");
+        assert_eq!(
+            perm.get(&perm_key(net, &txid(1))),
+            Some(Bytes::from(encode_validated(
+                H,
+                &block_hash(H, 0),
+                &answer(H)
+            ))),
+            "this gateway's own answer, bound to the block"
+        );
+        assert_eq!(
+            upstream.calls_to("GetTransaction"),
+            vec![request(&txid(1))],
+            "the canonical request"
+        );
+        assert!(
+            matches!(look(&s, net, &txid(1)).await, CacheLookup::Hit(v) if v == answer(H)),
+            "the cache tier has it too"
+        );
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(1)).await, "present");
+        assert_eq!(upstream.calls_to("GetTransaction").len(), 1);
+        // Transparent: confirmed with the listing.
+        upstream.list(H, 0, &[txid(5)]);
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(5)).await, "stored");
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(6)).await, "unconfirmed");
+        // A current answer in the cache tier is copied without an upstream call.
+        let calls = upstream.calls_to("GetTransaction").len();
+        perm.remove(&perm_key(net, &txid(1)));
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(1)).await, "stored");
+        assert_eq!(upstream.calls_to("GetTransaction").len(), calls);
+        // An entry bound to a block the repair replaced (block and index agree on the new one)
+        // is deleted and filled again, bound to the new block; one the block and the index
+        // disagree about is kept.
+        put_block(&perm, net, H, 1, &[txid(1)]);
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(1)).await, "kept");
+        assert!(perm.get(&perm_key(net, &txid(1))).is_some());
+        set_index(&s, H, 1);
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(1)).await, "stored");
+        assert_eq!(
+            perm.get(&perm_key(net, &txid(1))),
+            Some(Bytes::from(encode_validated(
+                H,
+                &block_hash(H, 1),
+                &answer(H)
+            )))
+        );
+        put_block(&perm, net, H, 0, &[txid(9), txid(1)]);
+        set_index(&s, H, 0);
+        // An error answer of the server is a failed fetch, not a decision.
+        let errors = Arc::new(ErrorUpstream);
+        let failing = RpcFlights::new(errors, net.to_string());
+        assert_eq!(fill_hinted(&*s, &failing, net, &t(3)).await, "fetch_failed");
+        // A spent budget: nothing is fetched.
+        let calls = upstream.calls.lock().unwrap().len();
+        perm.put(
+            &permanent_tx_bytes_key(net),
+            PERMANENT_TX_BUDGET_BYTES.to_string(),
+        );
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(4)).await, "full");
+        assert_eq!(upstream.calls.lock().unwrap().len(), calls);
+        perm.remove(&permanent_tx_bytes_key(net));
+        // Not final, a mempool answer, a failed call.
+        *upstream.tx_height.lock().unwrap() = Some(TIP - 10);
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(7)).await, "not_final");
+        *upstream.tx_height.lock().unwrap() = Some(0);
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(8)).await, "not_stored");
+        upstream.fail.store(true, Ordering::SeqCst);
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(9)).await, "fetch_failed");
+        upstream.fail.store(false, Ordering::SeqCst);
+        // A replica's gateway, a gateway without a tip: nothing is fetched.
+        let calls = upstream.calls.lock().unwrap().len();
+        perm.replica.store(true, Ordering::SeqCst);
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(2)).await, "read_only");
+        perm.replica.store(false, Ordering::SeqCst);
+        s.tip.clear();
+        assert_eq!(fill_hinted(&*s, &flights, net, &t(2)).await, "no_tip");
+        let bare = Arc::new(MemStore::default());
+        assert_eq!(fill_hinted(&*bare, &flights, net, &t(2)).await, "no_tier");
+        assert_eq!(upstream.calls.lock().unwrap().len(), calls);
     }
 }

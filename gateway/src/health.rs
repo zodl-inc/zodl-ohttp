@@ -100,6 +100,29 @@ lazy_static::lazy_static! {
 
 // A block of its own, like the ones above.
 lazy_static::lazy_static! {
+    /// `ohttp_final_tx_hints_total`: see `record_final_tx_hints`.
+    static ref OHTTP_FINAL_TX_HINTS_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "ohttp_final_tx_hints_total",
+            "Final transactions a read origin's read-only permanent tier could not take, named to the gateway at the hub over the WRITE forwarding link (final_tx_hints.rs), one per transaction. side=origin: queued, repeat (named recently, not queued), dropped (queue full), sent (taken by the hub), refused (any other answer), failed (no answer in time, no connection), skipped (within the backoff after a batch not taken). side=hub: queued, repeat (filled recently), dropped (queue full), refused (a hint request without TLS or the forwarding secret), and the result of each fill: stored, present (an entry was there and is served), kept (an entry is there that is not served: block and index disagree, or a store did not answer), not_final, unconfirmed, undecided (the transparent listing gave no verdict), full, read_only, no_tier, no_tip, not_stored (a mempool transaction or no chain position), fetch_failed (no answer, or an error answer), error"
+        ),
+        &["network", "side", "result"]
+    )
+    .unwrap();
+
+    /// `ohttp_permanent_tx_listing_total`: see `record_permanent_tx_listing`.
+    static ref OHTTP_PERMANENT_TX_LISTING_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "ohttp_permanent_tx_listing_total",
+            "Final transactions the permanent tier's unfiltered block leaves out, checked against the transparent listing of that block (rpc_cache::TxListings), by result: listed (the listing lists the txid), not_listed, other_block (the listing is of another block at that height: not kept), busy (no fetch permit free), failed (no answer in time, an error, not one block)"
+        ),
+        &["network", "result"]
+    )
+    .unwrap();
+}
+
+// A block of its own, like the ones above.
+lazy_static::lazy_static! {
     /// `ohttp_write_forward_connections_total`: see `record_write_forward_connection`.
     static ref OHTTP_WRITE_FORWARD_CONNECTIONS_TOTAL: IntCounterVec = IntCounterVec::new(
         Opts::new(
@@ -1399,6 +1422,12 @@ pub fn init_metrics() {
         .register(Box::new(OHTTP_CACHE_REQUESTS_TOTAL.clone()))
         .ok();
     REGISTRY
+        .register(Box::new(OHTTP_FINAL_TX_HINTS_TOTAL.clone()))
+        .ok();
+    REGISTRY
+        .register(Box::new(OHTTP_PERMANENT_TX_LISTING_TOTAL.clone()))
+        .ok();
+    REGISTRY
         .register(Box::new(OHTTP_CACHE_TIP_HEIGHT.clone()))
         .ok();
     REGISTRY
@@ -1992,6 +2021,20 @@ pub fn record_cache_request(network: &str, rpc: &str, result: &str) {
         .inc();
 }
 
+/// `n` final transactions of one `side` (`origin`, `hub`) and `result` (`final_tx_hints`).
+pub fn record_final_tx_hints(network: &str, side: &str, result: &str, n: u64) {
+    OHTTP_FINAL_TX_HINTS_TOTAL
+        .with_label_values(&[network, side, result])
+        .inc_by(n);
+}
+
+/// One check of a transaction against a transparent listing (`rpc_cache::TxListings`).
+pub fn record_permanent_tx_listing(network: &str, result: &str) {
+    OHTTP_PERMANENT_TX_LISTING_TOTAL
+        .with_label_values(&[network, result])
+        .inc();
+}
+
 pub fn record_cache_tip_height(network: &str, height: u64) {
     OHTTP_CACHE_TIP_HEIGHT
         .with_label_values(&[network])
@@ -2294,6 +2337,22 @@ pub(crate) fn cache_request_count(network: &str, rpc: &str, result: &str) -> u64
         &OHTTP_CACHE_REQUESTS_TOTAL,
         &[("network", network), ("rpc", rpc), ("result", result)],
     )
+}
+
+/// Current value of `ohttp_final_tx_hints_total` for one series (tests).
+#[cfg(test)]
+pub(crate) fn final_tx_hints_count(network: &str, side: &str, result: &str) -> u64 {
+    OHTTP_FINAL_TX_HINTS_TOTAL
+        .with_label_values(&[network, side, result])
+        .get()
+}
+
+/// Current value of `ohttp_permanent_tx_listing_total` for one series (tests).
+#[cfg(test)]
+pub(crate) fn permanent_tx_listing_count(network: &str, result: &str) -> u64 {
+    OHTTP_PERMANENT_TX_LISTING_TOTAL
+        .with_label_values(&[network, result])
+        .get()
 }
 
 /// Current value of `ohttp_replay_async_dropped_total` for one series (tests).

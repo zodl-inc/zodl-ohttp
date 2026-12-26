@@ -279,6 +279,11 @@ pub trait CacheStore: Send + Sync {
     fn permanent_tier(&self) -> Option<(&dyn PermanentStore, u64)> {
         None
     }
+    /// Where a final transaction the permanent tier's unfiltered block leaves out is confirmed
+    /// (`rpc_cache::TxListings`); None without one.
+    fn tx_listings(&self) -> Option<&crate::rpc_cache::TxListings> {
+        None
+    }
     /// Values for `keys`, in order.
     fn mget(&self, keys: Vec<String>) -> BoxFuture<'_, Vec<Option<Bytes>>>;
     /// [`Self::mget`] that tells an error from misses: None when the store did not answer.
@@ -646,6 +651,8 @@ pub(crate) mod test_support {
         pub epoch_moved: std::sync::atomic::AtomicBool,
         /// [`CacheStore::permanent_tier`].
         pub permanent: std::sync::OnceLock<(Arc<dyn PermanentStore>, u64)>,
+        /// [`CacheStore::tx_listings`].
+        pub tx_listings: std::sync::OnceLock<Arc<crate::rpc_cache::TxListings>>,
     }
 
     impl Default for MemStore {
@@ -675,6 +682,7 @@ pub(crate) mod test_support {
                 fail_fenced_del_once: Mutex::new(None),
                 epoch_moved: std::sync::atomic::AtomicBool::new(false),
                 permanent: std::sync::OnceLock::new(),
+                tx_listings: std::sync::OnceLock::new(),
             }
         }
     }
@@ -736,6 +744,9 @@ pub(crate) mod test_support {
         }
         fn permanent_tier(&self) -> Option<(&dyn PermanentStore, u64)> {
             self.permanent.get().map(|(p, min)| (p.as_ref(), *min))
+        }
+        fn tx_listings(&self) -> Option<&crate::rpc_cache::TxListings> {
+            self.tx_listings.get().map(|l| l.as_ref())
         }
         fn mget(&self, keys: Vec<String>) -> BoxFuture<'_, Vec<Option<Bytes>>> {
             Box::pin(async move {

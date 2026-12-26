@@ -258,6 +258,12 @@ pub struct ResponseCache {
     /// Bounds the copies of final `GetTransaction` answers found in the cache tier to the
     /// permanent tier (`rpc_cache::promote`), shared by the clones.
     promotions: Arc<rpc_cache::PromotionGate>,
+    /// Where final transparent transactions are confirmed for the permanent tier
+    /// (`with_tx_listings`, `rpc_cache::TxListings`); None without it.
+    tx_listings: Option<Arc<rpc_cache::TxListings>>,
+    /// Where the final transactions a read-only permanent tier cannot take are named to the
+    /// gateway at the hub (`set_final_tx_hints`, `final_tx_hints`), shared by the clones.
+    final_tx_hints: Arc<std::sync::OnceLock<Arc<crate::final_tx_hints::HintSender>>>,
 }
 
 /// The shared epoch's state besides its value (`ResponseCache::epoch`, written under the same
@@ -3465,6 +3471,8 @@ impl ResponseCache {
             )),
             permanent_tx: None,
             promotions: Default::default(),
+            tx_listings: None,
+            final_tx_hints: Default::default(),
         };
 
         if cache.cache_conn.load().is_none() {
@@ -3505,6 +3513,21 @@ impl ResponseCache {
     ) -> Self {
         self.permanent_tx = Some((permanent, min_height));
         self
+    }
+
+    /// Confirm final transactions the permanent tier's unfiltered block leaves out with the
+    /// transparent listing of that block, fetched through `flights` (`PERMANENT_TX_TRANSPARENT`,
+    /// `rpc_cache::TxListings`).
+    pub fn with_tx_listings(mut self, flights: Arc<crate::singleflight::RpcFlights>) -> Self {
+        self.tx_listings = Some(Arc::new(rpc_cache::TxListings::new(flights)));
+        self
+    }
+
+    /// Name the final transactions the read-only permanent tier cannot take to the gateway at
+    /// the hub through `hints` (`final_tx_hints`), from now on, in every clone. Only the first
+    /// call takes effect.
+    pub fn set_final_tx_hints(&self, hints: Arc<crate::final_tx_hints::HintSender>) {
+        let _ = self.final_tx_hints.set(hints);
     }
 
     /// How the repair of final entries reads the pinned tier (`FINAL_REPAIR_PINNED_READ_CHUNK`,
@@ -6690,7 +6713,12 @@ impl ResponseCache {
                 tokio::spawn(async move {
                     let _permit = permit;
                     let network = cache.network.clone();
-                    rpc_cache::promote(&cache, &network, promotion, &response).await;
+                    let key = promotion.key().to_string();
+                    if rpc_cache::promote(&cache, &network, promotion, &response).await {
+                        // Nothing decided (the transparent listing gave no verdict, a store
+                        // did not answer): a later hit tries again, after a delay.
+                        cache.promotions.retry_later(&key);
+                    }
                 });
             }
         }
@@ -6707,7 +6735,13 @@ impl ResponseCache {
     /// write it through to the pinned tier when the request was pinned.
     pub async fn store(&self, miss: CacheMiss, response: &[u8]) {
         let pinned_height = miss.pinned_height;
-        rpc_cache::store(self, &self.network, miss, response).await;
+        if let Some(hint) = rpc_cache::store(self, &self.network, miss, response).await {
+            // Final, but this permanent tier is a read-only replica: the gateway at the hub
+            // stores it (queued here, sent off the request path; dropped when the queue is full).
+            if let Some(hints) = self.final_tx_hints.get() {
+                hints.offer(hint);
+            }
+        }
         if let Some(height) = pinned_height {
             self.pinned_put(height, response).await;
         }
@@ -7148,6 +7182,10 @@ impl CacheStore for ResponseCache {
         self.permanent_tx
             .as_ref()
             .map(|(p, min)| (p.as_ref() as &dyn PermanentStore, *min))
+    }
+
+    fn tx_listings(&self) -> Option<&rpc_cache::TxListings> {
+        self.tx_listings.as_deref()
     }
 
     fn mget(&self, keys: Vec<String>) -> BoxFuture<'_, Vec<Option<Bytes>>> {
@@ -9906,6 +9944,8 @@ mod tests {
             )),
             permanent_tx: None,
             promotions: Default::default(),
+            tx_listings: None,
+            final_tx_hints: Default::default(),
         }
     }
 
