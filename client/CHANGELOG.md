@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+### Changed
+
+- Dependency update: `ed25519-dalek` 3 (was 2), so `curve25519-dalek` 4 is no longer in the
+  dependency tree. The re-exported `VerifyingKey` (the signer of `open_signed_config` and
+  `KeyConfigSource::Signed`, `OhttpConfig::signing_pubkey`, `OhttpConfig::relay_weights_key`)
+  is now ed25519-dalek 3's type: code that passes a key built with its own ed25519-dalek 2 must
+  build it with `zodl_ohttp_client::VerifyingKey` (or ed25519-dalek 3) instead; `from_bytes`,
+  `to_bytes` and `as_bytes` are unchanged. Signing and verification are unchanged.
+
 ### Fixed
 
 - Documentation only, no change in behaviour: the 2.7.0 note on `CarriedServers::choose` says
