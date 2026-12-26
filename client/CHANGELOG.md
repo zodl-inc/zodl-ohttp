@@ -2,16 +2,22 @@
 
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 3.0.0
 
-### Changed
+A breaking release for one reason: the Ed25519 dependency moves to a new major version. Nothing
+else in the API changes; signing, verification and the wire format are byte for byte as before.
 
-- Dependency update: `ed25519-dalek` 3 (was 2), so `curve25519-dalek` 4 is no longer in the
-  dependency tree. The re-exported `VerifyingKey` (the signer of `open_signed_config` and
-  `KeyConfigSource::Signed`, `OhttpConfig::signing_pubkey`, `OhttpConfig::relay_weights_key`)
-  is now ed25519-dalek 3's type: code that passes a key built with its own ed25519-dalek 2 must
-  build it with `zodl_ohttp_client::VerifyingKey` (or ed25519-dalek 3) instead; `from_bytes`,
-  `to_bytes` and `as_bytes` are unchanged. Signing and verification are unchanged.
+### Breaking changes / migration
+
+- **BREAKING:** `ed25519-dalek` 3 (was 2), with the traits crate `signature` 3 (was 2), so
+  `curve25519-dalek` 4 is no longer in the dependency tree. The re-exported `VerifyingKey` (the
+  signer of `open_signed_config` and `KeyConfigSource::Signed`, `OhttpConfig::signing_pubkey`,
+  `OhttpConfig::relay_weights_key`) is now ed25519-dalek 3's type, and its `Verifier` impl is
+  signature 3's. Code that passes a key built with its own ed25519-dalek 2 must build it with
+  `zodl_ohttp_client::VerifyingKey` (or ed25519-dalek 3) instead; code that calls `verify` on
+  it through signature 2's `Verifier` (or ed25519-dalek 2's re-export of it) must import
+  signature 3's (`ed25519_dalek::Verifier` of version 3). `from_bytes`, `to_bytes` and
+  `as_bytes` are unchanged.
 
 ### Fixed
 
