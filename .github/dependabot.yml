@@ -1,17 +1,48 @@
 version: 2
 updates:
-  # Base images of the Dockerfiles (FROM tag + digest): weekly, one grouped PR,
-  # no major versions.
+  # Base images of the gateway (production): checked daily, own group, 3-day
+  # cooldown (daily so that the cooldown, not the schedule, sets the delay).
+  # The groups take minor and patch updates; a digest-only refresh (same tag, new
+  # digest) and a major version arrive as individual PRs, hence the higher open-PR
+  # limit. Cooldown may not apply to a digest refresh without publish metadata, and
+  # it is no substitute for a manual bump when a base-image CVE is urgent.
+  # Dependabot keeps tag suffixes: a distribution move (e.g. bookworm -> trixie) is
+  # never proposed and stays a manual change.
+  - package-ecosystem: docker
+    directory: "/gateway"
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 10
+    groups:
+      gateway-bases:
+        update-types: ["minor", "patch"]
+
+  # Base images of the test tools (e2e client, relay simulator): same rules except
+  # a weekly check and a 7-day cooldown; separate group so a failing tool update
+  # does not hold the gateway back.
   - package-ecosystem: docker
     directories:
-      - "/gateway"
       - "/e2e-client"
       - "/relay-simulator"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
     groups:
-      docker-bases:
-        patterns: ["*"]
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
+      test-tool-bases:
+        update-types: ["minor", "patch"]
+
+  # GitHub Actions of the workflows (all pinned by commit SHA with a version comment).
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    groups:
+      actions:
+        update-types: ["minor", "patch"]
