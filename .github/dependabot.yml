@@ -1,0 +1,17 @@
+version: 2
+updates:
+  # Base images of the Dockerfiles (FROM tag + digest): weekly, one grouped PR,
+  # no major versions.
+  - package-ecosystem: docker
+    directories:
+      - "/gateway"
+      - "/e2e-client"
+      - "/relay-simulator"
+    schedule:
+      interval: weekly
+    groups:
+      docker-bases:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
