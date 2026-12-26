@@ -1,7 +1,7 @@
 # Multi-stage build for OHTTP Gateway (Rust)
 
 # Build stage
-FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
+FROM rust:1.100.1-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d AS builder
 
 # The compiler of the pinned image (rust-toolchain.toml names the same version).
 RUN rustc --version | grep -q '^rustc 1\.100\.1 '
@@ -38,7 +38,7 @@ RUN touch ../integrations/src/lib.rs src/main.rs src/lib.rs && \
 # were disclosed (https://emudhra.we-have-a-problem.com/); they are dropped from the bundle the
 # runtime image carries. Remove this once the distribution's ca-certificates removes them.
 # Upstreams that chain to eMudhra will fail TLS.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS certs
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS certs
 RUN apk upgrade --no-cache && \
     apk add --no-cache ca-certificates && \
     sed -i -E 's@^(mozilla/emSign[^/]*\.crt)$@!\1@' /etc/ca-certificates.conf && \
