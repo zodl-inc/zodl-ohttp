@@ -1,7 +1,8 @@
+# Dependabot opens no version-update pull requests on this repository: every
+# entry has open-pull-requests-limit: 0. Security-update pull requests are a
+# separate repository setting.
 version: 2
 updates:
-  # Base images of the Dockerfiles (FROM tag + digest): weekly, one grouped PR,
-  # no major versions.
   - package-ecosystem: docker
     directories:
       - "/gateway"
@@ -9,9 +10,9 @@ updates:
       - "/relay-simulator"
     schedule:
       interval: weekly
-    groups:
-      docker-bases:
-        patterns: ["*"]
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
+    open-pull-requests-limit: 0
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
