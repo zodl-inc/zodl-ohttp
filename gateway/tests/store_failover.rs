@@ -456,6 +456,81 @@ async fn hung_connection_is_replaced() {
 // ---------------------------------------------------------------------------------------------
 // Real Redis: primary + replica from tests/failover/docker-compose.yml.
 
+/// On drop, the roles of tests/failover/docker-compose.yml: `a` primary, `b` its replica (`b`
+/// replicates `redis-a`, `a`'s name on the compose network). Blocking calls, each bounded to
+/// 2 s: a drop cannot await, and the test is over by then.
+struct RestoreRoles {
+    a: &'static str,
+    b: &'static str,
+}
+
+impl Drop for RestoreRoles {
+    fn drop(&mut self) {
+        // Bounded: a store that does not answer must not hang the end of the test.
+        let timeout = Duration::from_secs(2);
+        let run = |addr: &str, args: &[&str]| -> redis::RedisResult<redis::Value> {
+            let mut conn = redis::Client::open(format!("redis://{addr}"))?
+                .get_connection_with_timeout(timeout)?;
+            conn.set_read_timeout(Some(timeout))?;
+            conn.set_write_timeout(Some(timeout))?;
+            let mut cmd = redis::cmd(args[0]);
+            for arg in &args[1..] {
+                cmd.arg(*arg);
+            }
+            cmd.query(&mut conn)
+        };
+        // The first word of `ROLE` (`master`, `slave`), or why there is none.
+        let role = |addr: &str| match run(addr, &["ROLE"]) {
+            Ok(redis::Value::Bulk(items)) => match items.first() {
+                Some(redis::Value::Data(d)) => String::from_utf8_lossy(d).into_owned(),
+                other => format!("{other:?}"),
+            },
+            Ok(other) => format!("{other:?}"),
+            Err(e) => format!("unknown ({e})"),
+        };
+        // a first, and b only once a answers as the primary: otherwise both would be replicas.
+        // Left swapped instead, the next tests find the primary anyway (`failover_roles`).
+        if let Err(e) = run(self.a, &["REPLICAOF", "NO", "ONE"]) {
+            eprintln!(
+                "store_failover: {} not made the primary again: {e} (roles left swapped)",
+                self.a
+            );
+            return;
+        }
+        let a_role = role(self.a);
+        if a_role != "master" {
+            eprintln!(
+                "store_failover: {} is not the primary after REPLICAOF NO ONE ({a_role}); roles left as they are",
+                self.a
+            );
+            return;
+        }
+        if let Err(e) = run(self.b, &["REPLICAOF", "redis-a", "6379"]) {
+            // What b is now (best effort, bounded like the rest), for whoever reads the warning.
+            let role = role(self.b);
+            eprintln!(
+                "store_failover: {} not made a's replica again: {e}; its role now: {role}",
+                self.b
+            );
+            return;
+        }
+        // Then the replica's link up, 10 s at most.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(redis::Value::Data(info)) = run(self.b, &["INFO", "replication"]) {
+                if String::from_utf8_lossy(&info).contains("master_link_status:up") {
+                    return;
+                }
+            }
+            if Instant::now() >= deadline {
+                eprintln!("store_failover: {}'s link to a not up within 10 s", self.b);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 async fn redis_cmd(addr: &str, args: &[&str]) -> redis::RedisResult<redis::Value> {
     let client = redis::Client::open(format!("redis://{addr}"))?;
     let mut conn = client.get_multiplexed_async_connection().await?;
@@ -505,6 +580,9 @@ async fn real_redis_promotion_under_write_load() {
         .await
         .unwrap();
     wait_replica_link(a).await;
+    // The failover below swaps the roles: give them back when the test ends, also on a panic,
+    // so that the tests that run after it find the compose state.
+    let _restore = RestoreRoles { a, b };
 
     let (proxy, port) = Proxy::start(a.parse().unwrap()).await;
     let c = Arc::new(

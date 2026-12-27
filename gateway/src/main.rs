@@ -7359,7 +7359,10 @@ mod handler_tests {
             );
             return;
         }
-        let security = "redis://127.0.0.1:6391/3";
+        // tests/store_failover.rs swaps the two nodes while it runs (and may leave them swapped
+        // if it is stopped), so ask them which is the primary.
+        let security = format!("{}/3", crate::store::test_support::failover_roles().await.0);
+        let security = security.as_str();
         assert!(store_up(security, "the failover test primary").await);
         assert!(store_up("redis://127.0.0.1:6379", "the test Redis").await);
         health::init_metrics();
