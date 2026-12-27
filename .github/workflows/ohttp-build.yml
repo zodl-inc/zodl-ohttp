@@ -164,6 +164,21 @@ jobs:
           RUSTFLAGS: "-D deprecated"
         run: cargo check --all-targets --locked
 
+      # Clippy on every gateway target (library, binary, tests), with and without the fuzzing
+      # feature: any rustc or clippy warning fails the step (cargo's own manifest lints, such as
+      # `unused_dependencies`, are not covered and only print). Clippy is the one of the pinned
+      # toolchain (rust-toolchain.toml, installed and checked above, with its clippy component),
+      # so a new Rust release cannot add a lint here unannounced; a toolchain bump is a reviewed
+      # change of that file. The gateway has no MSRV of its own: it is built with the pin only
+      # (gateway/Dockerfile names the same version); the client's MSRV job is separate.
+      - name: Gateway clippy
+        working-directory: gateway
+        run: |
+          bash ../scripts/check-toolchain.sh rustc
+          cargo clippy --version
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+
       # The gateway only opens requests: hpke's own random source (its `getrandom` feature) is
       # for the tests, enabled by a dev-dependency, and must not reach the release build.
       - name: Gateway release build without hpke's random source

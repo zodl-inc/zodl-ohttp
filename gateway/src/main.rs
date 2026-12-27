@@ -1981,6 +1981,10 @@ async fn ohttp_configs_signed_v2_handler(
 /// its answer is sealed under and its replay identity, or the outer answer when it cannot be
 /// opened (503 without HPKE keys or when it is not admitted, 400 otherwise; none can be
 /// encrypted).
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the response itself, built once per refused request"
+)]
 async fn open_request(
     state: &Arc<AppState>,
     body: &admission::ChargedBody,
@@ -2006,6 +2010,10 @@ async fn open_request(
 /// gateway holds before it waits for anything; then a decapsulation slot (a bounded, timed
 /// wait, else the outer 503); then the KEM work and the opening of every chunk on a blocking
 /// thread, so the runtime's workers stay free however many hybrid requests arrive.
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the response itself, built once per refused request"
+)]
 async fn open_request_with(
     state: &Arc<AppState>,
     body: &admission::ChargedBody,
@@ -4380,7 +4388,7 @@ mod handler_tests {
         let mut fields = String::new();
         let mut body = Vec::new();
         fn field_section(rest: &mut &[u8], sized: bool, out: &mut String) {
-            let all: &[u8] = *rest;
+            let all = *rest;
             let mut section: &[u8] = if sized {
                 let (n, tail) = read_varint(all);
                 let (sec, tail) = tail.split_at(n as usize);
@@ -5009,7 +5017,8 @@ mod handler_tests {
                     seal(&keys.public_config(), &request(n)).0
                 }
             };
-            let cases: [(&str, Box<dyn Fn(&mut Vec<u8>)>); 4] = [
+            type Mutation<'a> = Box<dyn Fn(&mut Vec<u8>) + 'a>;
+            let cases: [(&str, Mutation<'_>); 4] = [
                 (
                     "final chunk altered",
                     Box::new(|r: &mut Vec<u8>| *r.last_mut().unwrap() ^= 1),
@@ -7277,7 +7286,7 @@ mod handler_tests {
             // The peer WAIT connections open in the background.
             let peers = cache.replay_peers().unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while peers.wait_conns_open().iter().any(|n| *n == 0) {
+            while peers.wait_conns_open().contains(&0) {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "peer WAIT connections"

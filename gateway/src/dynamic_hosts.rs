@@ -503,9 +503,7 @@ pub fn parse_host_url(
         return Err("scheme is not https");
     }
     let rest = &raw[SCHEME.len()..];
-    let end = rest
-        .find(|c: char| c == '/' || c == '?' || c == '#' || c == '\\')
-        .unwrap_or(rest.len());
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
     if !(tail.is_empty() || tail == "/") {
         return Err("path, query or fragment not allowed");
@@ -978,6 +976,7 @@ pub type Prober =
     Arc<dyn Fn(ProbeRequest) -> Pin<Box<dyn Future<Output = ProbeOutcome> + Send>> + Send + Sync>;
 
 /// A [`Prober`] from an async function of the target (the tests').
+#[allow(dead_code, reason = "library API, unused by the binary")]
 pub fn prober<F, Fut>(probe: F) -> Prober
 where
     F: Fn(HostTarget) -> Fut + Send + Sync + 'static,
@@ -2025,6 +2024,7 @@ impl DynamicHosts {
     /// validation, keeping the routes and grants its lists gave it (`insert_unvalidated` replaces
     /// them with `GET /*`): for tests that keep the request off the network.
     #[cfg(test)]
+    #[allow(dead_code, reason = "used by the binary's tests only")]
     pub(crate) fn redirect_unvalidated(&self, authority: &str, base_url: &str) {
         let mut hosts = self.inner.snapshot.load().hosts.clone();
         let served = hosts.get(authority).expect("a served host").clone();
@@ -2513,6 +2513,7 @@ fn extract_hosts(
 /// The hosts `document` would yield for a source with one list at `/hosts` (plain URL strings).
 /// For the fuzz target: the document is untrusted input.
 #[cfg(feature = "fuzzing")]
+#[allow(dead_code, reason = "library API, unused by the binary")]
 pub fn fuzz_extract(document: &[u8]) -> usize {
     let source = SourceConfig {
         name: "fuzz".to_string(),

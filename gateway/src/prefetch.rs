@@ -142,6 +142,10 @@ struct TxHead {
 
 /// Field number of `ironwoodCommitmentTreeSize` in `ChainMetadata`; the `prost` tag below must
 /// match it (a test checks both against the vendored `compact_formats.proto`).
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the tests compare it with the proto file")
+)]
 const IRONWOOD_TREE_SIZE_FIELD: u32 = 3;
 
 /// `ChainMetadata` of lightwalletd's `compact_formats.proto` (vendored in `proto/lightwalletd`):

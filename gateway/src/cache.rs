@@ -1029,11 +1029,14 @@ impl LeasePool {
     }
 }
 
+/// `SlotHooks::answered`.
+type AnsweredHook<T> = Box<dyn FnOnce(&redis::RedisResult<T>, Duration) + Send>;
+
 /// What the task that owns a command does when it ends (`run_on_slot_with`). The hooks run in
 /// that task, so they also run for a caller that gave up or went away.
 struct SlotHooks<T> {
     /// The command was answered within the caller's deadline: its result and round trip.
-    answered: Box<dyn FnOnce(&redis::RedisResult<T>, Duration) + Send>,
+    answered: AnsweredHook<T>,
     /// No answer within the caller's deadline: a timeout of this connection.
     timed_out: Box<dyn FnOnce() + Send>,
     /// Still no answer after the drain period: the connection is stuck (its reply will never
@@ -1043,6 +1046,7 @@ struct SlotHooks<T> {
 
 impl<T> SlotHooks<T> {
     /// Only `stuck` does something.
+    #[cfg(test)]
     fn on_stuck(stuck: impl FnOnce() + Send + 'static) -> Self {
         Self {
             answered: Box::new(|_, _| {}),
@@ -1111,6 +1115,7 @@ async fn elapsed() -> tokio::time::error::Elapsed {
 }
 
 /// `run_on_slot_with` where only a stuck command does something (`retire`).
+#[cfg(test)]
 async fn run_on_slot<T: Send + 'static>(
     slot: WaitSlot,
     deadline: tokio::time::Instant,
@@ -5266,11 +5271,11 @@ impl ResponseCache {
             w.pool
                 .take_idle_for_check(|i| w.conns[i].usable_now())
                 .into_iter()
-                .filter_map(move |held| {
+                .map(move |held| {
                 let conn = w.conns[held.index()].clone();
                 let generation = conn.generation();
                 let budget = self.redis_timeout + ROLE_CHECK_TIMEOUT;
-                Some(async move {
+                async move {
                     // PING and ROLE without timeouts of their own: the slot is held until both
                     // are answered (or the connection is replaced after the drain period), so
                     // it never goes back to the requests with a command still on it.
@@ -5319,7 +5324,7 @@ impl ResponseCache {
                             warn!(network = %self.network, error = %store_error(e), "Replay nonce WAIT connection PING failed (reconnecting)");
                         }
                     }
-                })
+                }
             })
         });
         let cache = async {
@@ -6445,10 +6450,8 @@ impl ResponseCache {
         let sec = self.security_conn.as_ref();
         let mut conn = if let Some(sec) = sec {
             sec.get()
-        } else if let Some(cache) = self.cache_conn.load_full().map(|c| (*c).clone()) {
-            cache
         } else {
-            return None;
+            self.cache_conn.load_full().map(|c| (*c).clone())?
         };
 
         let initial_epoch = std::time::SystemTime::now()
@@ -8171,10 +8174,8 @@ pub fn spawn_redis_housekeeping(cache: ResponseCache) {
             let redis_ok = cache.housekeeping_round().await;
             debug!(network = %cache.network, epoch = cache.current_epoch(), "Housekeeping round done");
             crate::health::record_redis_connected(&cache.network, redis_ok);
-            if !redis_ok {
-                if crate::health::warn_due(&cache.network, "housekeeping_failed") {
-                    warn!(network = %cache.network, "Redis connectivity check failed, will retry");
-                }
+            if !redis_ok && crate::health::warn_due(&cache.network, "housekeeping_failed") {
+                warn!(network = %cache.network, "Redis connectivity check failed, will retry");
             }
         }
     });
@@ -11828,15 +11829,16 @@ mod tests {
         }
     }
 
+    /// The answer of a test fetch (`sweep_fetch`, `switching_fetch`, `erroring_fetch`).
+    type SweepFetchFuture =
+        std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Vec<u8>>> + Send>>;
+
     /// A fetch that records the heights asked and fails for those in `failing`.
     fn sweep_fetch(
         failing: Arc<parking_lot::Mutex<Vec<u64>>>,
     ) -> (
         Arc<parking_lot::Mutex<Vec<u64>>>,
-        impl Fn(
-            u64,
-        )
-            -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Vec<u8>>> + Send>>,
+        impl Fn(u64) -> SweepFetchFuture,
     ) {
         let fetched = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let f = fetched.clone();
@@ -12485,10 +12487,7 @@ mod tests {
         store: &Arc<StoreConn>,
     ) -> (
         Arc<parking_lot::Mutex<Vec<u64>>>,
-        impl Fn(
-            u64,
-        )
-            -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Vec<u8>>> + Send>>,
+        impl Fn(u64) -> SweepFetchFuture,
     ) {
         let fetched = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let (f, cache, store) = (fetched.clone(), cache.clone(), store.clone());
@@ -12982,10 +12981,7 @@ mod tests {
         codes: &'static [u32],
     ) -> (
         Arc<parking_lot::Mutex<Vec<u64>>>,
-        impl Fn(
-            u64,
-        )
-            -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Vec<u8>>> + Send>>,
+        impl Fn(u64) -> SweepFetchFuture,
     ) {
         let fetched = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let f = fetched.clone();
@@ -13039,7 +13035,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(attempts, Some(1));
-        assert!(PINNED_SWEEP_HOLE_ATTEMPTS > 1);
+        const { assert!(PINNED_SWEEP_HOLE_ATTEMPTS > 1) };
         assert_eq!(count("pinned_sweep_dropped"), 0);
         assert_eq!(count("pinned_sweep_failed"), 2);
         // The upstream answers again: filled, out of the holes.

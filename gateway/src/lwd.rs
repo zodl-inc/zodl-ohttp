@@ -185,6 +185,7 @@ impl Default for LwdDeadlines {
 }
 
 impl LwdDeadlines {
+    #[allow(dead_code, reason = "library API, unused by the binary")]
     pub fn parse(unary: Option<&str>, stream_idle: Option<&str>) -> Result<Self> {
         Self::parse_with_send(unary, stream_idle, None)
     }

@@ -92,6 +92,10 @@ impl Link {
         self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[allow(
+        dead_code,
+        reason = "the counterpart of `lose`, unused by the current tests"
+    )]
     fn restore(&self) {
         self.down.store(false, Ordering::SeqCst);
     }
