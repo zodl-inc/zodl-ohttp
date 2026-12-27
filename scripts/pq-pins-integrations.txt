@@ -1,0 +1,16 @@
+# The rows of docs/pq-pins.md that the integrations' lock file shares with the suite, checked by
+# `check-pq-pins.sh --only-file=scripts/pq-pins-integrations.txt integrations/Cargo.lock` (CI and
+# scripts/check-pq-pins-test.sh): crate@line, one per line.
+sha2@0.10
+sha2@0.11
+digest@0.10
+digest@0.11
+block-buffer@0.10
+block-buffer@0.12
+crypto-common@0.1
+crypto-common@0.2
+hybrid-array@0.4
+subtle@2
+hmac@0.12
+fiat-crypto@0.3
+generic-array@0.14

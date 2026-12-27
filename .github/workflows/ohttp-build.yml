@@ -121,10 +121,10 @@ jobs:
           # The crate the client verifies version 2 relay weights objects with.
           bash scripts/check-pq-pins.sh --relay-weights-v2 client/Cargo.lock
           # The integrations have no suite: the rows of the table they share (sha2, digest, ...).
-          bash scripts/check-pq-pins.sh --only=sha2@0.10,sha2@0.11,digest@0.10,digest@0.11,block-buffer@0.10,block-buffer@0.12,crypto-common@0.1,crypto-common@0.2,hybrid-array@0.4,subtle@2,hmac@0.12,fiat-crypto@0.3,generic-array@0.14 integrations/Cargo.lock
+          bash scripts/check-pq-pins.sh --only-file=scripts/pq-pins-integrations.txt integrations/Cargo.lock
           bash scripts/check-pq-pins-test.sh
-          # curve25519-dalek 5.1.0 or later (RUSTSEC-2026-0620), in the same lock files.
-          bash scripts/check-curve25519-floor.sh client/Cargo.lock gateway/Cargo.lock fuzz/Cargo.lock e2e-client/Cargo.lock integrations/Cargo.lock
+          # curve25519-dalek 5.1.0 or later (RUSTSEC-2026-0620) from crates.io, in every lock file.
+          bash scripts/check-curve25519-floor.sh --tracked
           bash scripts/check-curve25519-floor-test.sh
 
       # The SLH-DSA known-answer vectors of the client's and the gateway's tests: re-extracted

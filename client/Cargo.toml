@@ -114,8 +114,9 @@ zeroize = "1.7"
 aes-gcm-zeroize = { package = "aes-gcm", version = "=0.11.1", default-features = false, features = ["zeroize"] }
 # The signed key-configuration envelope (/ohttp-configs/signed).
 ed25519-dalek = "3"
-# ed25519-dalek's curve arithmetic, not used directly: the floor 5.1 (RUSTSEC-2026-0620) for
-# every consumer's lock file.
+# ed25519-dalek's curve arithmetic, not used by the library itself: declared for the floor 5.1
+# (RUSTSEC-2026-0620) in every consumer's lock file. The tests use its scalar arithmetic
+# (`tests/signed_policy.rs`, an envelope signature with a chosen R).
 curve25519-dalek = { version = "5.1", default-features = false }
 # The second signature of the version 2 envelope (/ohttp-configs/signed/v2): SLH-DSA-SHA2-256s,
 # FIPS 205, verification only. Pinned exactly like the hybrid suite's crates, with the traits
@@ -214,9 +215,6 @@ criterion = { version = "0.7", default-features = false, features = ["cargo_benc
 fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-256s"] }
 # fips205's random source traits, for its hedged signing in those tests.
 rand_core_06 = { package = "rand_core", version = "0.6", default-features = false }
-# Scalar arithmetic for an envelope signature with a chosen R (`tests/signed_policy.rs`), the
-# version ed25519-dalek uses. Tests only.
-curve25519-dalek = { version = "5.1", default-features = false }
 
 # SLH-DSA-SHA2-256s signs and verifies with many thousands of hashes: the tests run its crates
 # optimized (this has no effect on a consumer's build).

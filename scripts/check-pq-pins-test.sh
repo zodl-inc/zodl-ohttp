@@ -78,19 +78,28 @@ expect pass "a lock file without the version 2 relay weights object (a wallet bu
 expect fail "the version 2 relay weights object's crate missing" "$dir/no-ml-dsa.lock" --relay-weights-v2
 
 integrations_lock="$root/integrations/Cargo.lock"
-# The rows the integrations share with the suite (as CI names them).
-shared="--only=sha2@0.10,sha2@0.11,digest@0.10,digest@0.11,block-buffer@0.10,block-buffer@0.12,crypto-common@0.1,crypto-common@0.2,hybrid-array@0.4,subtle@2,hmac@0.12,fiat-crypto@0.3,generic-array@0.14"
+# The rows the integrations share with the suite: the file CI reads.
+list="$root/scripts/pq-pins-integrations.txt"
+shared="--only-file=$list"
 expect fail "the integrations' lock file (without the suite) under the full check" "$integrations_lock"
 # Every other row (hpke, ml-kem, ...: absent; elliptic-curve: only on another line) is skipped.
 expect pass "the integrations' lock file, the rows it shares" "$integrations_lock" "$shared"
 { cat "$integrations_lock"; package sha2 0.11.4 "$(printf 'd%.0s' {1..64})"; } > "$dir/integrations-sha2.lock"
-expect fail "a second sha2 0.11 release, with --only" "$dir/integrations-sha2.lock" "$shared"
+expect fail "a second sha2 0.11 release, with --only-file" "$dir/integrations-sha2.lock" "$shared"
 awk '/^name = "sha2"$/ {m=1} m && /^version = "0.11.3"$/ {print "version = \"0.12.0\""; m=0; next} /^name = / && !/"sha2"/ {m=0} {print}' "$integrations_lock" > "$dir/integrations-sha2-012.lock"
 grep -q '^version = "0.12.0"$' "$dir/integrations-sha2-012.lock"
-expect fail "sha2 0.12.0 instead of 0.11.3 (a shared crate on another line), with --only" "$dir/integrations-sha2-012.lock" "$shared"
+expect fail "sha2 0.12.0 instead of 0.11.3 (a shared crate on another line), with --only-file" "$dir/integrations-sha2-012.lock" "$shared"
 awk '/^\[\[package\]\]$/ {if (blk != "" && blk !~ /name = "hybrid-array"\n/) printf "%s", blk; blk=""} {blk = blk $0 "\n"} END {if (blk !~ /name = "hybrid-array"\n/) printf "%s", blk}' "$integrations_lock" > "$dir/integrations-no-hybrid-array.lock"
 if grep -q '^name = "hybrid-array"$' "$dir/integrations-no-hybrid-array.lock"; then echo "check-pq-pins-test: hybrid-array not removed"; exit 1; fi
-expect fail "a shared crate removed, with --only" "$dir/integrations-no-hybrid-array.lock" "$shared"
-expect fail "a name that is no row of the table" "$integrations_lock" --only=sha2@0.12
+expect fail "a shared crate removed, with --only-file" "$dir/integrations-no-hybrid-array.lock" "$shared"
+grep -v '^hybrid-array@' "$list" > "$dir/stale.txt"
+expect fail "a stale list (a shared row the file does not name)" "$integrations_lock" "--only-file=$dir/stale.txt"
+{ cat "$list"; echo "sha2@0.12"; } > "$dir/unknown.txt"
+rc=0
+out="$(bash "$check" "--only-file=$dir/unknown.txt" "$integrations_lock" 2>&1)" || rc=$?
+if [[ $rc -ne 2 || $out != *"sha2@0.12 is no row of docs/pq-pins.md"* ]]; then
+  echo "check-pq-pins-test: a name that is no row of the table: expected exit 2 naming it, got exit $rc"; echo "$out"; exit 1
+fi
+echo "ok: a name that is no row of the table (usage error)"
 
 echo "check-pq-pins-test: all fixtures behave"

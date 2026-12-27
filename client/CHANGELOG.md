@@ -2,6 +2,8 @@
 
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
 ## 3.0.0
 
 A breaking release: the Ed25519 dependency moves to a new major version, and signer and relay
