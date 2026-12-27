@@ -858,12 +858,12 @@ pub async fn proxy_handler(
                 &state.cache_get_semaphore,
                 || async move {
                     let resp = forward_to_lwd(&state_clone, &inner).await?;
-                    Ok(bincode::serialize(&resp)?)
+                    Ok(resp.encode())
                 },
             )
             .await
         {
-            Ok(bytes) => match bincode::deserialize::<crate::ohttp::InnerResponse>(&bytes) {
+            Ok(bytes) => match crate::ohttp::InnerResponse::decode(&bytes) {
                 Ok(mut r) => {
                     // An answer the cache may hold (a success) may be one stored before the
                     // `upstream_meta` rules: returned under them. Any other answer is a fresh

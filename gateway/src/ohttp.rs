@@ -65,6 +65,7 @@ impl InnerRequest {
     }
 }
 
+// serde: the library's JSON form (`lwd::fetch_block_range_bytes`); the stored form is `encode`.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct InnerResponse {
     pub status: u16,
@@ -72,7 +73,114 @@ pub struct InnerResponse {
     pub body: Vec<u8>,
 }
 
+/// Why stored bytes are not an [`InnerResponse`] ([`InnerResponse::decode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeError(&'static str);
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stored response: {}", self.0)
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// The header fields [`InnerResponse::decode`] reserves room for before reading them.
+const MAX_RESERVED_FIELDS: usize = 64;
+
+/// Reads the stored form of an [`InnerResponse`] front to back.
+struct StoredReader<'a>(&'a [u8]);
+
+impl<'a> StoredReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        if n > self.0.len() {
+            return Err(DecodeError("truncated"));
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn u16(&mut self) -> Result<u16, DecodeError> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    /// A length or a count: a u64 that must fit the bytes left (`min_item` bytes per item).
+    /// Anything longer cannot be complete; it is refused before any allocation.
+    fn len(&mut self, min_item: usize) -> Result<usize, DecodeError> {
+        let b = self.take(8)?;
+        let n = u64::from_le_bytes(b.try_into().expect("8 bytes"));
+        match usize::try_from(n) {
+            Ok(n) if n.saturating_mul(min_item) <= self.0.len() => Ok(n),
+            _ => Err(DecodeError("length beyond the end")),
+        }
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8], DecodeError> {
+        let n = self.len(1)?;
+        self.take(n)
+    }
+
+    fn string(&mut self) -> Result<String, DecodeError> {
+        std::str::from_utf8(self.bytes()?)
+            .map(str::to_string)
+            .map_err(|_| DecodeError("a header is not UTF-8"))
+    }
+}
+
 impl InnerResponse {
+    /// The stored form of the response (cache entries, every tier). All integers are
+    /// little-endian: the status (u16), the number of header fields (u64), each field's name and
+    /// value as a length (u64) and UTF-8 bytes, then the body as a length (u64) and bytes. This
+    /// is the layout of the entries already stored (bincode 1's standard configuration), so they
+    /// keep decoding, and gateways of either version read each other's entries (and the copies
+    /// replication makes of them, which are the same bytes).
+    pub fn encode(&self) -> Vec<u8> {
+        let fields: usize = self
+            .headers
+            .iter()
+            .map(|(k, v)| 16 + k.len() + v.len())
+            .sum();
+        let mut out = Vec::with_capacity(2 + 8 + fields + 8 + self.body.len());
+        out.extend_from_slice(&self.status.to_le_bytes());
+        out.extend_from_slice(&(self.headers.len() as u64).to_le_bytes());
+        for (k, v) in &self.headers {
+            for part in [k.as_bytes(), v.as_bytes()] {
+                out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+                out.extend_from_slice(part);
+            }
+        }
+        out.extend_from_slice(&(self.body.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.body);
+        out
+    }
+
+    /// The response at the start of `bytes` ([`Self::encode`]). It accepts what bincode 1's
+    /// `deserialize` accepted, so every stored entry reads as before: bytes after the body are
+    /// ignored, as there. Refused: a truncated value, a length beyond the end, a header field
+    /// that is not UTF-8.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = StoredReader(bytes);
+        let status = r.u16()?;
+        // Every field takes at least its two lengths.
+        let count = r.len(16)?;
+        // Reserved for a few fields only (each takes far more memory than its 16 bytes of
+        // input); more grow the vector as they are read.
+        let mut headers = Vec::with_capacity(count.min(MAX_RESERVED_FIELDS));
+        for _ in 0..count {
+            let name = r.string()?;
+            let value = r.string()?;
+            headers.push((name, value));
+        }
+        let body = r.bytes()?.to_vec();
+        Ok(Self {
+            status,
+            headers,
+            body,
+        })
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -290,5 +398,273 @@ mod tests {
             bytes.extend_from_slice(junk);
             assert!(parse_inner_request(&bytes).is_err(), "{junk:?}");
         }
+    }
+
+    fn stored_sample() -> InnerResponse {
+        InnerResponse {
+            status: 200,
+            headers: vec![
+                ("grpc-status".to_string(), "0".to_string()),
+                ("content-type".to_string(), "application/grpc".to_string()),
+            ],
+            body: vec![0, 0, 0, 0, 2, 0x38, 100],
+        }
+    }
+
+    /// The bytes of `stored_sample` as the entries already stored hold them (bincode 1's
+    /// standard configuration: fixed-width little-endian integers, u64 lengths).
+    const STORED_SAMPLE: &[u8] = &[
+        0xc8, 0x00, // status 200
+        2, 0, 0, 0, 0, 0, 0, 0, // 2 header fields
+        11, 0, 0, 0, 0, 0, 0, 0, b'g', b'r', b'p', b'c', b'-', b's', b't', b'a', b't', b'u', b's',
+        1, 0, 0, 0, 0, 0, 0, 0, b'0', //
+        12, 0, 0, 0, 0, 0, 0, 0, b'c', b'o', b'n', b't', b'e', b'n', b't', b'-', b't', b'y', b'p',
+        b'e', //
+        16, 0, 0, 0, 0, 0, 0, 0, b'a', b'p', b'p', b'l', b'i', b'c', b'a', b't', b'i', b'o', b'n',
+        b'/', b'g', b'r', b'p', b'c', //
+        7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x38, 100, // body
+    ];
+
+    fn same(a: &InnerResponse, b: &InnerResponse) -> bool {
+        a.status == b.status && a.headers == b.headers && a.body == b.body
+    }
+
+    #[test]
+    fn a_stored_response_round_trips() {
+        let r = stored_sample();
+        assert!(same(&InnerResponse::decode(&r.encode()).unwrap(), &r));
+        let empty = InnerResponse {
+            status: 0,
+            headers: vec![],
+            body: vec![],
+        };
+        assert_eq!(empty.encode(), [0u8; 18]);
+        assert!(same(
+            &InnerResponse::decode(&empty.encode()).unwrap(),
+            &empty
+        ));
+        let unicode = InnerResponse {
+            status: 503,
+            headers: vec![
+                ("x".to_string(), "\u{e9}\u{1f600}".to_string()),
+                (String::new(), String::new()),
+            ],
+            body: vec![0xff; 70_000],
+        };
+        assert!(same(
+            &InnerResponse::decode(&unicode.encode()).unwrap(),
+            &unicode
+        ));
+    }
+
+    #[test]
+    fn entries_already_stored_decode_and_are_written_alike() {
+        // Written by gateways of the previous version: read the same, and written the same, so
+        // old and new gateways share every tier during a rolling deploy.
+        assert_eq!(stored_sample().encode(), STORED_SAMPLE);
+        assert!(same(
+            &InnerResponse::decode(STORED_SAMPLE).unwrap(),
+            &stored_sample()
+        ));
+    }
+
+    #[test]
+    fn truncated_or_garbage_stored_values_are_never_mis_decoded() {
+        for n in 0..STORED_SAMPLE.len() {
+            assert!(InnerResponse::decode(&STORED_SAMPLE[..n]).is_err(), "{n}");
+        }
+        // Bytes after the body are ignored, as bincode 1's `deserialize` ignored them.
+        let mut trailing = STORED_SAMPLE.to_vec();
+        trailing.extend_from_slice(&[0, 0xff, 7]);
+        assert!(same(
+            &InnerResponse::decode(&trailing).unwrap(),
+            &stored_sample()
+        ));
+        // A length or a count beyond the end, however large, allocates nothing and fails.
+        for count in [3u64, 1 << 40, u64::MAX] {
+            let mut v = STORED_SAMPLE.to_vec();
+            v[2..10].copy_from_slice(&count.to_le_bytes());
+            assert!(InnerResponse::decode(&v).is_err(), "{count}");
+        }
+        let mut body_len = STORED_SAMPLE.to_vec();
+        let at = body_len.len() - 15;
+        body_len[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(InnerResponse::decode(&body_len).is_err());
+        // A header that is not UTF-8.
+        let mut not_utf8 = STORED_SAMPLE.to_vec();
+        not_utf8[18] = 0xff;
+        assert_eq!(
+            InnerResponse::decode(&not_utf8).err(),
+            Some(DecodeError("a header is not UTF-8"))
+        );
+        // Every single-byte change of a valid value: never a panic, and whatever decodes is the
+        // value whose encoding starts the input.
+        for at in 0..STORED_SAMPLE.len() {
+            for byte in [0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff] {
+                let mut v = STORED_SAMPLE.to_vec();
+                v[at] = byte;
+                if let Ok(r) = InnerResponse::decode(&v) {
+                    let e = r.encode();
+                    assert_eq!(&v[..e.len()], &e[..], "{at} {byte}");
+                }
+            }
+        }
+    }
+
+    /// The responses of the fixtures in `tests/fixtures/stored-response/` (the generator below
+    /// builds the same ones).
+    fn fixture_responses() -> Vec<(&'static str, InnerResponse)> {
+        let h = |k: &str, v: &str| (k.to_string(), v.to_string());
+        vec![
+            (
+                "empty",
+                InnerResponse {
+                    status: 0,
+                    headers: vec![],
+                    body: vec![],
+                },
+            ),
+            (
+                "headers",
+                InnerResponse {
+                    status: 200,
+                    headers: vec![
+                        h("content-type", "application/grpc"),
+                        h("grpc-status", "0"),
+                        h("grpc-message", ""),
+                        h("", "empty name"),
+                    ],
+                    body: vec![0, 0, 0, 0, 2, 0x38, 100],
+                },
+            ),
+            (
+                "non_ascii",
+                InnerResponse {
+                    status: 503,
+                    headers: vec![h("x-n\u{e4}me", "caf\u{e9} \u{65e5}\u{672c} \u{1f600}")],
+                    body: "\u{e9}t\u{e9}".as_bytes().to_vec(),
+                },
+            ),
+            (
+                "large_body",
+                InnerResponse {
+                    status: 200,
+                    headers: vec![h("grpc-status", "0")],
+                    body: (0..70_000u32).map(|i| (i % 251) as u8).collect(),
+                },
+            ),
+        ]
+    }
+
+    /// Fixtures written by bincode 1.3.3 itself (`bincode::serialize`, its standard
+    /// configuration), one file per response of `fixture_responses`, plus `trailing.bin`: the
+    /// `headers` fixture followed by the bytes `[1, 2, 3]`, which bincode 1.3.3's `deserialize`
+    /// reads as that response. Generated once by a scratch crate outside the repository
+    /// (`bincode = "=1.3.3"`, `serde` derive on a copy of the struct):
+    ///
+    /// ```text
+    /// for (name, r) in fixture_responses() {
+    ///     std::fs::write(format!("{name}.bin"), bincode::serialize(&r).unwrap()).unwrap();
+    /// }
+    /// let mut t = bincode::serialize(&headers_response).unwrap();
+    /// t.extend_from_slice(&[1, 2, 3]);
+    /// assert!(same(&bincode::deserialize::<R>(&t).unwrap(), &headers_response));
+    /// std::fs::write("trailing.bin", t).unwrap();
+    /// ```
+    ///
+    /// SHA-256 of the files as generated:
+    ///
+    /// ```text
+    /// 60daa3a5f7dbfa200f8c82840ecf5b42640b70f3b7218a4c6bbd67db542e75a4  empty.bin
+    /// 439665806a2badee2d7d975d9d66cefdada96c1b8a573772bb60e165996b47a4  headers.bin
+    /// 2dbdd6fe8476335c55f4686a81b6f4dc752322cf1b65e29b477907296384ec70  non_ascii.bin
+    /// 0c66643662f492ad09fb35f783930e2e7c6fe9df902bb6200375652beaf7ac20  large_body.bin
+    /// b8842ec0a195da7f644452521327628ab0d596d64f59375ff6d3974f01b68ca3  trailing.bin
+    /// ```
+    const BINCODE_FIXTURES: &[(&str, &[u8])] = &[
+        (
+            "empty",
+            include_bytes!("../tests/fixtures/stored-response/empty.bin"),
+        ),
+        (
+            "headers",
+            include_bytes!("../tests/fixtures/stored-response/headers.bin"),
+        ),
+        (
+            "non_ascii",
+            include_bytes!("../tests/fixtures/stored-response/non_ascii.bin"),
+        ),
+        (
+            "large_body",
+            include_bytes!("../tests/fixtures/stored-response/large_body.bin"),
+        ),
+    ];
+    const BINCODE_TRAILING: &[u8] =
+        include_bytes!("../tests/fixtures/stored-response/trailing.bin");
+
+    /// The SHA-256 of each fixture as bincode 1.3.3 wrote it. A fixture regenerated with
+    /// `InnerResponse::encode` would no longer be an independent check: a changed file fails
+    /// here; regenerate only with bincode 1.3.3 (the generator above) and update both.
+    const BINCODE_FIXTURE_SHA256: &[(&str, &str)] = &[
+        (
+            "empty",
+            "60daa3a5f7dbfa200f8c82840ecf5b42640b70f3b7218a4c6bbd67db542e75a4",
+        ),
+        (
+            "headers",
+            "439665806a2badee2d7d975d9d66cefdada96c1b8a573772bb60e165996b47a4",
+        ),
+        (
+            "non_ascii",
+            "2dbdd6fe8476335c55f4686a81b6f4dc752322cf1b65e29b477907296384ec70",
+        ),
+        (
+            "large_body",
+            "0c66643662f492ad09fb35f783930e2e7c6fe9df902bb6200375652beaf7ac20",
+        ),
+        (
+            "trailing",
+            "b8842ec0a195da7f644452521327628ab0d596d64f59375ff6d3974f01b68ca3",
+        ),
+    ];
+
+    #[test]
+    fn bincode_fixtures_are_the_files_bincode_wrote() {
+        use sha2::Digest;
+        let files = BINCODE_FIXTURES
+            .iter()
+            .copied()
+            .chain([("trailing", BINCODE_TRAILING)]);
+        let mut checked = 0;
+        for ((name, bytes), (pinned, sha)) in files.zip(BINCODE_FIXTURE_SHA256) {
+            assert_eq!(name, *pinned);
+            assert_eq!(
+                hex::encode(sha2::Sha256::digest(bytes)),
+                *sha,
+                "{name}.bin changed"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, BINCODE_FIXTURE_SHA256.len());
+    }
+
+    #[test]
+    fn bincode_fixtures_decode_and_are_written_alike() {
+        let responses = fixture_responses();
+        assert_eq!(responses.len(), BINCODE_FIXTURES.len());
+        for ((name, response), (file, bytes)) in responses.iter().zip(BINCODE_FIXTURES) {
+            assert_eq!(name, file);
+            assert_eq!(response.encode(), *bytes, "{name}");
+            assert!(
+                same(&InnerResponse::decode(bytes).unwrap(), response),
+                "{name}"
+            );
+        }
+        let headers = &responses[1].1;
+        assert_eq!(BINCODE_TRAILING.len(), headers.encode().len() + 3);
+        assert!(same(
+            &InnerResponse::decode(BINCODE_TRAILING).unwrap(),
+            headers
+        ));
     }
 }

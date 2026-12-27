@@ -64,6 +64,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "gateway_stored_response"
+path = "fuzz_targets/gateway_stored_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "gateway_outer_headers"
 path = "fuzz_targets/gateway_outer_headers.rs"
 test = false
