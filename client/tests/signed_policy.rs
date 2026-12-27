@@ -18,7 +18,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, Verifier as _, VerifyingKey};
 use sha2::{Digest, Sha256};
 use zodl_ohttp_client::{
     open_signed_config, verify_signed_config, verify_signed_config_with, ClientProfile, Error,
@@ -272,9 +272,10 @@ fn unpadded_base64_is_android_only() {
 }
 
 #[test]
-fn a_weak_key_passes_the_standard_signature_check_only() {
+fn a_weak_key_is_refused_by_every_policy() {
     // The identity point as a key and as a signature's R, with S = 0, verifies for any
-    // message under RFC 8032's equation; `verify_strict` refuses the weak key.
+    // message under RFC 8032's equation (`verify`); `verify_strict` refuses the weak key. The
+    // key is refused before the signature is checked, under every policy.
     let mut identity = [0u8; 32];
     identity[0] = 1;
     let weak = VerifyingKey::from_bytes(&identity).unwrap();
@@ -289,12 +290,17 @@ fn a_weak_key_passes_the_standard_signature_check_only() {
         key_id(&weak),
         STANDARD.encode(sig)
     );
-    let ok =
-        |policy| verify_signed_config_with(json.as_bytes(), "testnet", &weak, NOW, &policy).is_ok();
-    assert!(!ok(SignedConfigPolicy::LIBRARY));
-    assert!(ok(SignedConfigPolicy::ANDROID));
-    assert!(ok(SignedConfigPolicy::IOS));
-    assert!(ok(SignedConfigPolicy::SLIPSTREAM));
+    assert!(weak
+        .verify(b"any message", &ed25519_dalek::Signature::from_bytes(&sig))
+        .is_ok());
+    for (name, policy) in PROFILES {
+        let error =
+            verify_signed_config_with(json.as_bytes(), "testnet", &weak, NOW, &policy).unwrap_err();
+        assert!(
+            matches!(&error, Error::KeyConfig(why) if why.contains("weak (small-order)")),
+            "{name}: {error:?}"
+        );
+    }
 }
 
 #[test]

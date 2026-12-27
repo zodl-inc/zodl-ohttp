@@ -167,7 +167,27 @@ pub enum SignatureCheck {
     /// `verify_strict`: also refuses a weak (small-order) key or signature point.
     Strict,
     /// RFC 8032 verification, as `ed25519-dalek`'s `verify`, BouncyCastle and CryptoKit do.
+    /// It relies on an honestly generated key (for a small-order one it accepts forgeries): the
+    /// crate refuses every other key before any signature is checked.
     Standard,
+}
+
+/// Why `key` cannot be a signer or relay weights key, or `None`. An honestly generated key
+/// passes every check; refused are a small-order point (for which forgeries are easy under the
+/// standard check), a non-canonical encoding of a point (bytes that are not the point's own
+/// encoding), and a point with a small-order component (not in the prime-order subgroup). The
+/// text completes "the key ...".
+pub(crate) fn ed25519_key_defect(key: &VerifyingKey) -> Option<&'static str> {
+    let point = key.to_edwards();
+    if key.is_weak() {
+        Some("is a weak (small-order) Ed25519 public key")
+    } else if point.compress().as_bytes() != key.as_bytes() {
+        Some("is a non-canonical encoding of an Ed25519 public key")
+    } else if !point.is_torsion_free() {
+        Some("is an Ed25519 public key with a small-order component")
+    } else {
+        None
+    }
 }
 
 /// The rules [`verify_signed_config`] applies beyond the signature. Where the three wallet
@@ -268,7 +288,9 @@ pub struct SignedKeys {
 
 /// The key configurations in the envelope `json`, once it is checked: version 1, signed for
 /// `network` by `signer`, valid at `now` (Unix seconds), for a day at most and ending at most
-/// a day from now. The rules are [`SignedConfigPolicy::LIBRARY`].
+/// a day from now. The rules are [`SignedConfigPolicy::LIBRARY`]. A `signer` that no honest key
+/// generation yields (small order, a non-canonical encoding, a small-order component) is
+/// refused with [`Error::KeyConfig`] before the envelope is read.
 pub fn open_signed_config(
     json: &[u8],
     network: &str,
@@ -305,7 +327,8 @@ pub fn verify_signed_config(
 }
 
 /// [`verify_signed_config`] against a `signer` of the caller's choosing, for tests that sign
-/// with a key of their own.
+/// with a key of their own. The `signer` is refused as [`open_signed_config`] refuses it, under
+/// every policy.
 pub fn verify_signed_config_with(
     json: &[u8],
     network: &str,
@@ -314,6 +337,10 @@ pub fn verify_signed_config_with(
     policy: &SignedConfigPolicy,
 ) -> Result<SignedKeys, Error> {
     let refused = |why: String| Error::KeyConfig(why);
+    // Under every policy: the standard check accepts forgeries for some such keys.
+    if let Some(why) = ed25519_key_defect(signer) {
+        return Err(refused(format!("signer {why}")));
+    }
     if policy
         .max_envelope_bytes
         .is_some_and(|max| json.len() > max)

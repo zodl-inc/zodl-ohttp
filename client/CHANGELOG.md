@@ -4,8 +4,9 @@
 
 ## 3.0.0
 
-A breaking release for one reason: the Ed25519 dependency moves to a new major version. Nothing
-else in the API changes; signing, verification and the wire format are byte for byte as before.
+A breaking release: the Ed25519 dependency moves to a new major version, and signer and relay
+weights keys that no honest key generation yields are refused (a new error path). Signing,
+signature verification and the wire format are byte for byte as before.
 
 ### Breaking changes / migration
 
@@ -18,6 +19,18 @@ else in the API changes; signing, verification and the wire format are byte for 
   it through signature 2's `Verifier` (or ed25519-dalek 2's re-export of it) must import
   signature 3's (`ed25519_dalek::Verifier` of version 3). `from_bytes`, `to_bytes` and
   `as_bytes` are unchanged.
+- **BREAKING:** a signer or relay weights key is refused when it is of small order, a
+  non-canonical encoding of a point, or a point with a small-order component (outside the
+  prime-order subgroup); honestly generated keys are never any of these. Before, only a
+  small-order key was refused, and only by `OhttpConfig::new` and `with_relay_weights_key`.
+  Where: `OhttpConfig::new` (`ConfigError::Invalid`, field `signing_pubkey`),
+  `OhttpConfig::with_relay_weights_key` (`RelayWeightsKeyError::Invalid`), `Client::new` with
+  `KeyConfigSource::Signed` (`Error::Setup`, `what` = `key-configuration signer`),
+  `open_signed_config` and `verify_signed_config_with` under every policy (`Error::KeyConfig`,
+  before the envelope is read), and `EnvelopeV2Keys::new` (`Error::Setup`). The signature
+  checks themselves (`SignatureCheck::Strict` = `verify_strict`, `SignatureCheck::Standard` =
+  `verify`) are unchanged; the standard one relies on an honest key, which these checks now
+  ensure.
 
 ### Fixed
 

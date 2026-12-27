@@ -286,6 +286,48 @@ fn the_gateway_envelope_is_accepted_and_checked_by_a_second_implementation() {
     );
 }
 
+/// The time the committed envelope (`testdata/envelope-v2-committed.b64`) was issued at.
+const COMMITTED_AT: u64 = 1_800_000_000;
+
+/// A version 2 envelope as the gateway issued it with ed25519-dalek 2.2.0, committed in
+/// `testdata/envelope-v2-committed.b64` (base64; written by this test when
+/// `OHTTP_RECORD_ENVELOPE_V2=1` is set): the client accepts the committed bytes, and the signer
+/// of this revision issues the same bytes from the same keys and time (both signatures are
+/// deterministic).
+#[test]
+fn the_committed_envelope_opens_and_is_issued_again_byte_for_byte() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/envelope-v2-committed.b64"
+    );
+    let issued = signer(1, 1).sign_at(COMMITTED_AT).unwrap();
+    if std::env::var_os("OHTTP_RECORD_ENVELOPE_V2").is_some() {
+        let text = base64::engine::general_purpose::STANDARD.encode(&issued);
+        std::fs::write(path, format!("{text}\n")).unwrap();
+    }
+    let committed = base64::engine::general_purpose::STANDARD
+        .decode(std::fs::read_to_string(path).unwrap().trim())
+        .unwrap();
+    assert!(bench_open_envelope_v2(
+        &committed,
+        &client_keys(1),
+        Network::Testnet,
+        COMMITTED_AT
+    ));
+    let accepted = verifier(&state_file("committed"), 1)
+        .accept(&committed, COMMITTED_AT)
+        .unwrap();
+    assert_eq!(accepted.position(), (1, 1));
+    assert_eq!(
+        accepted.configs(),
+        key_state().public_config_all().as_slice()
+    );
+    assert!(
+        issued == committed,
+        "the signer issues other bytes than the committed envelope"
+    );
+}
+
 /// fips205 draws nothing for a deterministic signature.
 struct NoRng;
 impl rand_core_06::RngCore for NoRng {

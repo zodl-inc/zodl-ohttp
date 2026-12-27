@@ -1,8 +1,8 @@
 {
- "description": "The twelve Ed25519 edge-case vectors of ed25519-speccheck (small-order and mixed-order A and R, S out of range, non-canonical R and A), copied unchanged (message, pub_key, signature, in order: case i is entry i of the source file), with the outcome of each check of client/tests/ed25519_edge_cases.rs as recorded on ed25519-dalek 2.2.0: key_decodes (VerifyingKey::from_bytes), standard (verify) and strict (verify_strict).",
+ "description": "The twelve Ed25519 edge-case vectors of ed25519-speccheck (small-order and mixed-order A and R, S out of range, non-canonical R and A). Copied unchanged from the source file: the values of message, pub_key and signature, in its order (case i is its entry i). Added in this file (not from the source): the layout, the case and comment fields, and the expected outcome of each check of client/tests/ed25519_edge_cases.rs: key_decodes (VerifyingKey::from_bytes), standard (verify) and strict (verify_strict). The expected outcomes are those observed on ed25519-dalek 2.2.0.",
  "source": "https://github.com/novifinancial/ed25519-speccheck/blob/65519336fda78a3d016e947df6d82848aca0c9da/cases.json",
  "source_sha256": "08e47a36d9aead288664930505584f353fff113ab854f2800db1e4f5b3540450",
- "license": "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0), copyright the ed25519-speccheck authors; the vectors only, unmodified",
+ "license": "The copied values: Apache-2.0, copyright the ed25519-speccheck authors; the licence text is LICENSE-ed25519-speccheck next to this file. The additions: as the rest of this repository.",
  "vectors": [
   {
    "case": 0,

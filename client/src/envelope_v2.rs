@@ -289,7 +289,7 @@ impl EnvelopeV2Keys {
                 what: "v2 envelope key",
                 rule: "must be a valid Ed25519 public key",
             })?;
-            if ed25519.is_weak() {
+            if crate::signed::ed25519_key_defect(&ed25519).is_some() {
                 return Err(Error::Setup {
                     what: "v2 envelope key",
                     rule: "must be a valid Ed25519 public key",

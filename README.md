@@ -196,8 +196,10 @@ granted to AGPL licensees — see [LICENSE-EXCEPTIONS.md](LICENSE-EXCEPTIONS.md)
 ZODL OHTTP depends on third-party Rust crates that are separately licensed by their respective
 copyright holders (MIT, Apache-2.0, BSD and similar permissive terms) and are not covered by this
 notice. The client's test fixture `client/tests/vectors/ed25519-speccheck.json` holds the test
-vectors of [ed25519-speccheck](https://github.com/novifinancial/ed25519-speccheck), unmodified,
-under the Apache License 2.0.
+vectors of [ed25519-speccheck](https://github.com/novifinancial/ed25519-speccheck): their
+messages, public keys and signatures are copied unchanged and are under the Apache License 2.0
+(its text: `client/tests/vectors/LICENSE-ed25519-speccheck`); the file's layout, comments and
+expected outcomes are this repository's.
 
 ## Links
 

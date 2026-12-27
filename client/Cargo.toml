@@ -22,6 +22,7 @@ exclude = [
     "tests/draft_text.rs",
     "tests/envelope_v2.rs",
     "tests/slh_dsa_acvp.rs",
+    "testdata/envelope-v2-committed.b64",
     "benches/",
 ]
 

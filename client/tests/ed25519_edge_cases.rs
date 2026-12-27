@@ -111,3 +111,21 @@ fn strict_accepts_a_subset_of_standard() {
         assert!(!got.strict || got.standard, "case {}", v.case);
     }
 }
+
+/// The crate refuses every public key of the vectors as a signing key except those of cases 6
+/// and 7, the only ones of prime order and canonically encoded: the others are accepted by
+/// `verify` only because of their key (`SignatureCheck::Standard` relies on an honest key).
+#[test]
+fn the_crate_takes_only_the_prime_order_keys() {
+    let file: File = serde_json::from_str(VECTORS).unwrap();
+    for v in &file.vectors {
+        let taken = zodl_ohttp_client::OhttpConfig::new(zodl_ohttp_client::OhttpConfigParams {
+            gateway_host: "ohttp-gateway.example",
+            relay_url: "https://relay.example/relay",
+            keys_dns_name: "keys.ohttp-gateway.example",
+            signing_pubkey: &v.pub_key,
+        })
+        .is_ok();
+        assert_eq!(taken, matches!(v.case, 6 | 7), "case {}", v.case);
+    }
+}
