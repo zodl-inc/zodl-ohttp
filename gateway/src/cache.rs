@@ -10987,8 +10987,11 @@ mod tests {
             return;
         }
         let net = "testnet-hub-pipeline-replica";
+        // tests/store_failover.rs swaps the two nodes while it runs (and may leave them swapped
+        // if it is stopped before it restores them), so ask them.
+        let (primary, replica) = crate::store::test_support::failover_roles().await;
         let peers = ReplayPeers::connect(
-            &["redis://127.0.0.1:6391/5".to_string()],
+            &[format!("{primary}/5")],
             net.to_string(),
             LOCAL_TEST_OP_TIMEOUT.as_millis() as u64,
             false,
@@ -11014,7 +11017,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let mut replica =
-            ConnectionManager::new(redis::Client::open("redis://127.0.0.1:6392/5").unwrap())
+            ConnectionManager::new(redis::Client::open(format!("{replica}/5")).unwrap())
                 .await
                 .unwrap();
         for n in 0..20 {

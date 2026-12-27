@@ -601,6 +601,32 @@ pub(crate) mod test_support {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
+    /// The two nodes of tests/failover/docker-compose.yml (host ports 6391 and 6392) as
+    /// `(primary, replica)` URLs, whichever is which now: tests/store_failover.rs swaps their
+    /// roles while it runs. Panics unless exactly one answers as a primary and the other as a
+    /// replica (each asked with `ROLE`, 5 s at most).
+    pub async fn failover_roles() -> (&'static str, &'static str) {
+        const A: &str = "redis://127.0.0.1:6391";
+        const B: &str = "redis://127.0.0.1:6392";
+        async fn primary(url: &str) -> Option<bool> {
+            let ask = async {
+                let client = redis::Client::open(url).ok()?;
+                let mut c = redis::aio::ConnectionManager::new(client).await.ok()?;
+                let v: redis::Value = redis::cmd("ROLE").query_async(&mut c).await.ok()?;
+                crate::store_conn::parse_role(&v)
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), ask)
+                .await
+                .ok()
+                .flatten()
+        }
+        match (primary(A).await, primary(B).await) {
+            (Some(true), Some(false)) => (A, B),
+            (Some(false), Some(true)) => (B, A),
+            other => panic!("expected one primary and one replica (6391, 6392), got {other:?}"),
+        }
+    }
+
     /// A fake store: a HashMap with lock expiry on the tokio clock. Shared between the chain
     /// follower, block cache and response cache tests.
     pub struct MemStore {

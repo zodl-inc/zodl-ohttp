@@ -898,13 +898,11 @@ mod tests {
             crate::health::REGISTRY
                 .gather()
                 .iter()
-                .filter(|f| f.get_name() == "ohttp_store_reconnect_total")
+                .filter(|f| f.name() == "ohttp_store_reconnect_total")
                 .flat_map(|f| f.get_metric().iter())
                 .filter(|m| {
                     let l = m.get_label();
-                    let has = |k: &str, v: &str| {
-                        l.iter().any(|p| p.get_name() == k && p.get_value() == v)
-                    };
+                    let has = |k: &str, v: &str| l.iter().any(|p| p.name() == k && p.value() == v);
                     has("network", "testnet-retire")
                         && has("store", "test")
                         && has("reason", "READONLY")

@@ -1,0 +1,130 @@
+# HELP ohttp_cache_requests_total Total cache requests by result; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)
+# TYPE ohttp_cache_requests_total counter
+ohttp_cache_requests_total{kem="-",network="golden",result="hit",rpc="GetBlock"} 1
+# HELP ohttp_cache_tip_height Current tip height known to the cache
+# TYPE ohttp_cache_tip_height gauge
+ohttp_cache_tip_height{network="golden"} 3700123
+# HELP ohttp_chain_reorg_depth Fork depth (blocks invalidated) per reorg
+# TYPE ohttp_chain_reorg_depth histogram
+ohttp_chain_reorg_depth_bucket{le="1"} 0
+ohttp_chain_reorg_depth_bucket{le="2"} 0
+ohttp_chain_reorg_depth_bucket{le="3"} 0
+ohttp_chain_reorg_depth_bucket{le="5"} 0
+ohttp_chain_reorg_depth_bucket{le="10"} 0
+ohttp_chain_reorg_depth_bucket{le="20"} 0
+ohttp_chain_reorg_depth_bucket{le="50"} 0
+ohttp_chain_reorg_depth_bucket{le="100"} 0
+ohttp_chain_reorg_depth_bucket{le="+Inf"} 0
+ohttp_chain_reorg_depth_sum 0
+ohttp_chain_reorg_depth_count 0
+# HELP ohttp_decrypt_errors_total Total HPKE decryption errors
+# TYPE ohttp_decrypt_errors_total counter
+ohttp_decrypt_errors_total 0
+# HELP ohttp_inflight_request_body_bytes Bytes of Encapsulated Request bodies held in memory now, in 1 KiB steps, against the per-process budget (admission.rs)
+# TYPE ohttp_inflight_request_body_bytes gauge
+ohttp_inflight_request_body_bytes 0
+# HELP ohttp_key_config_info Always 1; fingerprint = first 16 hex of SHA-256 of the /ohttp-configs document, signing_key_id = key_id of the /ohttp-configs/signed signer ("-" when unsigned). Compare across origins.
+# TYPE ohttp_key_config_info gauge
+ohttp_key_config_info{fingerprint="ab12cd",network="golden",signing_key_id="key-1"} 1
+# HELP ohttp_lwd_permit_wait_seconds Time lightwalletd calls spent waiting for a permit; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)
+# TYPE ohttp_lwd_permit_wait_seconds histogram
+ohttp_lwd_permit_wait_seconds_bucket{class="read",kem="-",network="golden",le="0.01"} 0
+ohttp_lwd_permit_wait_seconds_bucket{class="read",kem="-",network="golden",le="0.025"} 0
+ohttp_lwd_permit_wait_seconds_bucket{class="read",kem="-",network="golden",le="0.05"} 0
+ohttp_lwd_permit_wait_seconds_bucket{class="read",kem="-",network="golden",le="0.1"} 0
+ohttp_lwd_permit_wait_seconds_bucket{class="read",kem="-",network="golden",le="0.25"} 1
+ohttp_lwd_permit_wait_seconds_bucket{class="read",kem="-",network="golden",le="0.5"} 1
+ohttp_lwd_permit_wait_seconds_bucket{class="read",kem="-",network="golden",le="1"} 1
+ohttp_lwd_permit_wait_seconds_bucket{class="read",kem="-",network="golden",le="2"} 1
+ohttp_lwd_permit_wait_seconds_bucket{class="read",kem="-",network="golden",le="+Inf"} 1
+ohttp_lwd_permit_wait_seconds_sum{class="read",kem="-",network="golden"} 0.25
+ohttp_lwd_permit_wait_seconds_count{class="read",kem="-",network="golden"} 1
+# HELP ohttp_lwd_permit_waited_total lightwalletd calls that waited for a permit before proceeding; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request (a cache fill, which runs detached even for one request, a background prefetch or refresh)
+# TYPE ohttp_lwd_permit_waited_total counter
+ohttp_lwd_permit_waited_total{class="read",kem="-",network="golden"} 1
+# HELP ohttp_lwd_reachable LWD reachability status (1=reachable, 0=unreachable) per network
+# TYPE ohttp_lwd_reachable gauge
+ohttp_lwd_reachable{network="golden"} 0
+# HELP ohttp_origin_info Always 1; origin = ORIGIN_ID of this gateway ("-" when unset)
+# TYPE ohttp_origin_info gauge
+ohttp_origin_info{network="golden",origin="origin-é-1"} 1
+# HELP ohttp_relay_requests_total Authenticated requests to /gateway by relay (the RELAY_SECRETS entry that matched; - when relay authentication is off) and edge location (the relay edge location from the edge's request-id header; - without one)
+# TYPE ohttp_relay_requests_total counter
+ohttp_relay_requests_total{edge="edge-1",network="golden",relay="relay \"quoted\" \\ back\nslash"} 1
+# HELP ohttp_replay_peer_connected Replay peer (another origin's security Redis) PING status (1=connected, 0=down) per peer index
+# TYPE ohttp_replay_peer_connected gauge
+ohttp_replay_peer_connected{network="golden",peer="2"} 1
+# HELP ohttp_replay_replication_lag_seconds Asynchronous replay nonce replication lag (enqueue to peer ack; idle probes count too) per peer index
+# TYPE ohttp_replay_replication_lag_seconds histogram
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="0.005"} 0
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="0.01"} 0
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="0.025"} 0
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="0.05"} 1
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="0.075"} 1
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="0.1"} 1
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="0.15"} 1
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="0.2"} 1
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="0.3"} 1
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="0.5"} 1
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="0.75"} 1
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="1"} 1
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="2"} 1
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="5"} 1
+ohttp_replay_replication_lag_seconds_bucket{network="golden",peer="2",le="+Inf"} 1
+ohttp_replay_replication_lag_seconds_sum{network="golden",peer="2"} 0.0425
+ohttp_replay_replication_lag_seconds_count{network="golden",peer="2"} 1
+# HELP ohttp_request_body_read_duration_seconds Time from the start of the handling of an Encapsulated Request until its body was read in full, in seconds, by the relay that sent it (relay, as in ohttp_requests_total) and the suite of its key (kem: x25519, mlkem1024p384; - for a request that was not decapsulated) and traffic (synthetic or user, as in ohttp_requests_total). It holds the checks before the read and the transfer of the body to the gateway; a relay that streams the request body as it arrives from the client adds the client's upload time. Requests whose body was not read in full (refused before, too large, unreadable, over the body budget) are not observed
+# TYPE ohttp_request_body_read_duration_seconds histogram
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="0.0005"} 0
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="0.001"} 0
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="0.0025"} 0
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="0.005"} 1
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="0.01"} 3
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="0.025"} 5
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="0.05"} 5
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="0.075"} 5
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="0.1"} 5
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="0.15"} 5
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="0.25"} 5
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="0.5"} 5
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="1"} 5
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="2.5"} 5
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="5"} 5
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="10"} 5
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="30"} 5
+ohttp_request_body_read_duration_seconds_bucket{kem="-",network="golden",relay="relay-a",traffic="user",le="+Inf"} 5
+ohttp_request_body_read_duration_seconds_sum{kem="-",network="golden",relay="relay-a",traffic="user"} 0.045
+ohttp_request_body_read_duration_seconds_count{kem="-",network="golden",relay="relay-a",traffic="user"} 5
+# HELP ohttp_request_duration_seconds OHTTP request duration in seconds; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - only when recorded outside the handling of a request, never for an answered OHTTP request; traffic: synthetic or user, as in ohttp_requests_total
+# TYPE ohttp_request_duration_seconds histogram
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="0.005"} 1
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="0.01"} 1
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="0.025"} 2
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="0.05"} 2
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="0.075"} 2
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="0.1"} 2
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="0.15"} 2
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="0.25"} 2
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="0.35"} 3
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="0.5"} 3
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="0.75"} 3
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="1"} 3
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="1.5"} 3
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="2.5"} 3
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="5"} 4
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="10"} 4
+ohttp_request_duration_seconds_bucket{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user",le="+Inf"} 5
+ohttp_request_duration_seconds_sum{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user"} 16.320999999999998
+ohttp_request_duration_seconds_count{backend="lwd",hop="direct",kem="-",network="golden",rpc="GetLatestBlock",traffic="user"} 5
+# HELP ohttp_requests_total Total OHTTP requests by status and labels; relay = the RELAY_SECRETS entry that authenticated the request (for a forwarded WRITE the WRITE_FORWARD_SECRETS entry), - when relay authentication is off or the request was refused before it; kem = the HPKE suite of the request's key (x25519, mlkem1024p384), - before the request was decapsulated; traffic = synthetic for a request whose outer request carried a valid client trace id (synthetic checks, test tools, debug builds) or whose decapsulated request carried exactly one inner field x-ohttp-synthetic: 1 (synthetic checks; counted from the BHTTP parse on); a forwarded WRITE also when marked so by the read origin; else user
+# TYPE ohttp_requests_total counter
+ohttp_requests_total{backend="lwd",grpc_status="0",hop="direct",http_status="200",kem="-",method="POST",mode="direct",network="golden",relay="relay-a",route_class="read",status="ok",traffic="user"} 1
+# HELP ohttp_send_tx_results_total SendTransaction calls by the outcome of lightwalletd's SendResponse (send_outcome.rs): accepted (errorCode 0), duplicate (already in the node's mempool or queued), mined (already in the chain), expired, double_spend (an input or note already spent), fee, invalid (other validation failures), malformed (not a transaction), unavailable (the node could not take transactions), cancelled (verification cancelled), other (an unknown error), no_answer (no SendResponse: a gRPC error, a failed call or stream). relay: the relay that sent the request; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request
+# TYPE ohttp_send_tx_results_total counter
+ohttp_send_tx_results_total{kem="x25519",network="golden",relay="relay-a",result="accepted"} 1
+# HELP ohttp_upstream_errors_total Total upstream errors by network and backend; kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request, or before it (error_type decrypt)
+# TYPE ohttp_upstream_errors_total counter
+ohttp_upstream_errors_total{backend="lwd",error_type="timeout",kem="-",network="golden"} 1
+# HELP ohttp_write_forward_total WRITEs a read origin forwarded to the gateway at the hub store (REPLAY_WRITE_FORWARD_URL), by result: answered (streamed back), replay (the hub store held the nonce), connect / unsent / declined / declined_once / skipped (not run there: decided here as without forwarding; unsent = given up before the HTTP client asked for its body (waiting for its connection), so none of it was sent; skipped = within the backoff after a lasting reason, an unclear answer or three one-off declines in a row), timeout / transport / unclear (failed closed: sent without an answer, or its store gave no verdict after the nonce may have been stored); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request
+# TYPE ohttp_write_forward_total counter
+ohttp_write_forward_total{kem="-",network="golden",result="answered"} 1

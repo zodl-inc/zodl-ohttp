@@ -356,18 +356,18 @@ async fn a_verified_client_is_answered_over_tls_with_the_hybrid_group() {
         crate::health::REGISTRY
             .gather()
             .into_iter()
-            .filter(|f| f.get_name() == name)
+            .filter(|f| f.name() == name)
             .flat_map(|f| f.get_metric().to_vec())
             .filter(|m| {
                 m.get_label()
                     .iter()
-                    .any(|l| l.get_name() == "network" && l.get_value() == net)
+                    .any(|l| l.name() == "network" && l.value() == net)
             })
             .map(|m| {
                 m.get_label()
                     .iter()
-                    .find(|l| l.get_name() == "group")
-                    .map(|l| l.get_value().to_string())
+                    .find(|l| l.name() == "group")
+                    .map(|l| l.value().to_string())
                     .unwrap()
             })
             .collect::<Vec<_>>()
