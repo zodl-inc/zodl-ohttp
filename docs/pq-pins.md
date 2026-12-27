@@ -193,9 +193,9 @@ lock file: each crate of the table at its version and checksum, and no other rel
 semver-compatible line (a crate of two lines, `sha2 0.10` and `sha2 0.11` for example, has a row
 for each: Cargo resolves one release per line). CI runs it on every lock file of the repository
 that builds the suite, on the one `cargo package` writes for the published client, and on a fresh
-project that depends on the packaged client and resolves its own lock file; with `--present-only`
-on the integrations' lock file, which shares some of these crates (`sha2 0.11`, `digest 0.11`, ...)
-without the suite.
+project that depends on the packaged client and resolves its own lock file; with
+`--only=<crate>@<line>,...` on the integrations' lock file, the rows it shares with the suite
+(`sha2@0.11`, `digest@0.11`, ...) without building the suite.
 
 The pins were also resolved in the lock files of the client's consumers (the Android and Swift
 wallet SDKs and the wallet core library they share), each with the packaged client patched in and

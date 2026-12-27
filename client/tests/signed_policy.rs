@@ -304,10 +304,12 @@ fn a_weak_key_is_refused_by_every_policy() {
 }
 
 #[test]
-fn an_identity_r_under_an_honest_key_passes_the_standard_signature_check_only() {
-    // An honest key and a signature whose R is the identity point, with S = H(R || A || M) * a:
-    // RFC 8032's equation holds ([S]B = R + [H]A), so `verify` accepts it, while `verify_strict`
-    // refuses the small-order R. Only the library's own policy runs `verify_strict`.
+fn an_identity_r_signature_separates_the_strict_and_standard_checks() {
+    // An interoperability edge case, not a forgery: the holder of an honest key signs with R the
+    // identity point (nonce 0) and S = H(R || A || M) * a, which only the private key can
+    // compute. RFC 8032's equation holds ([S]B = R + [H]A), so `verify` accepts it, while
+    // `verify_strict` refuses the small-order R. Only the library's own policy runs
+    // `verify_strict`, so this pins which preset runs which check.
     use curve25519_dalek::Scalar;
     use sha2::Sha512;
     let spec = Spec::default();

@@ -14,7 +14,7 @@
 //
 // Commercial licensing: see COMMERCIAL-LICENSE.md.
 
-//! What the crate's Ed25519 checks accept at the edges of the scheme, pinned against the twelve
+//! What the Ed25519 checks the crate calls accept at the edges of the scheme, pinned against the twelve
 //! vectors of ed25519-speccheck (`tests/vectors/ed25519-speccheck.json`, which names their
 //! source, checksum and licence): small-order and mixed-order public keys and `R`, `S` out of
 //! range, non-canonical encodings of `R` and of the public key, and the cofactored against the
@@ -24,10 +24,13 @@
 //! The vectors sign their own messages, so they cannot pass through an envelope; each is checked
 //! with the calls the crate's verifiers make: the public key read by `VerifyingKey::from_bytes`
 //! (the configured signer, the relay weights key, the version 2 envelope's keys), the signature
-//! by `Signature::from_slice`, then `verify_strict` (`SignatureCheck::Strict`, the library's own
-//! policy, the version 2 envelope and the version 2 relay weights object) and `verify`
-//! (`SignatureCheck::Standard`, the presets of the Android and iOS SDKs, for the version 1
-//! envelope and the relay weights object it carries).
+//! by `Signature::from_slice`, then `verify_strict` (`SignatureCheck::Strict`: the library's own
+//! policy for the version 1 envelope and the relay weights block it carries, the version 2
+//! envelope and the version 2 relay weights object) and `verify` (`SignatureCheck::Standard`:
+//! the Android, iOS and Slipstream presets, for the version 1 envelope and its relay weights
+//! block). This test calls the library itself; the presets' choice of check is pinned by
+//! `tests/signed_policy.rs`, and the crate's refusal of such keys by
+//! `the_crate_takes_only_the_prime_order_keys` below and `tests/key_checks.rs`.
 
 use ed25519_dalek::{Signature, Verifier as _};
 use zodl_ohttp_client::VerifyingKey;
@@ -113,8 +116,9 @@ fn strict_accepts_a_subset_of_standard() {
 }
 
 /// The crate refuses every public key of the vectors as a signing key except those of cases 6
-/// and 7, the only ones of prime order and canonically encoded: the others are accepted by
-/// `verify` only because of their key (`SignatureCheck::Standard` relies on an honest key).
+/// and 7, the only ones of prime order and canonically encoded. Among the refused keys are those
+/// of every case that `verify` accepts and `verify_strict` refuses (0, 1, 2 and 11), so that
+/// `SignatureCheck::Standard` never sees such a key.
 #[test]
 fn the_crate_takes_only_the_prime_order_keys() {
     let file: File = serde_json::from_str(VECTORS).unwrap();
