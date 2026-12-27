@@ -166,20 +166,22 @@ pub enum Base64Decoding {
 pub enum SignatureCheck {
     /// `verify_strict`: also refuses a weak (small-order) key or signature point.
     Strict,
-    /// RFC 8032 verification, as `ed25519-dalek`'s `verify`, BouncyCastle and CryptoKit do.
-    /// It relies on an honestly generated key (for a small-order one it accepts forgeries): the
-    /// crate refuses every other key before any signature is checked: the signer passed to
-    /// [`verify_signed_config_with`], [`crate::open_signed_config`] and `Client::new`, the keys
-    /// of [`crate::OhttpConfig`] (the relay weights checks take no key of their own, they use
-    /// its relay weights key) and those of `EnvelopeV2Keys`.
+    /// RFC 8032 verification, as `ed25519-dalek`'s `verify`, BouncyCastle and CryptoKit do. It
+    /// relies on an honestly generated key, from any Ed25519 key generation (a library, a KMS, an
+    /// HSM); for a small-order key it accepts forgeries. The crate refuses every other key before
+    /// any signature is checked: the signer passed to [`verify_signed_config_with`],
+    /// [`crate::open_signed_config`] and `Client::new`, the keys of [`crate::OhttpConfig`] (the
+    /// relay weights checks take no key of their own, they use its relay weights key) and those of
+    /// `EnvelopeV2Keys`.
     Standard,
 }
 
-/// Why `key` cannot be a signer or relay weights key, or `None`. An honestly generated key
-/// passes every check; refused are a small-order point (for which forgeries are easy under the
-/// standard check), a non-canonical encoding of a point (bytes that are not the point's own
-/// encoding), and a point with a small-order component (not in the prime-order subgroup). The
-/// text completes "the key ...".
+/// Why `key` cannot be a signer or relay weights key, or `None`. An honestly generated key passes
+/// every check, whatever generated it (this crate, another Ed25519 library, a KMS or an HSM: the
+/// base point times a scalar is in the prime-order subgroup, encoded canonically); refused are a
+/// small-order point (for which forgeries are easy under the standard check), a non-canonical
+/// encoding of a point (bytes that are not the point's own encoding), and a point with a
+/// small-order component (not in the prime-order subgroup). The text completes "the key ...".
 pub(crate) fn ed25519_key_defect(key: &VerifyingKey) -> Option<&'static str> {
     let point = key.to_edwards();
     if key.is_weak() {
