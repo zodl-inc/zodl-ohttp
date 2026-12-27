@@ -347,7 +347,8 @@ pub fn verify_signed_config(
 ) -> Result<SignedKeys, Error> {
     let config = networks.require(network)?;
     let keys =
-        verify_signed_config_with(json, network.as_str(), config.signing_pubkey(), now, policy)?;
+        // The configured key was checked when the configuration was built (`OhttpConfig::new`).
+        verify_signed_config_unchecked(json, network.as_str(), config.signing_pubkey(), now, policy)?;
     // The relay weights block the envelope may carry: taken when it checks out, else ignored.
     // Either way the key configuration stands.
     let _ = crate::weights::take_from_envelope(config, json, network, now, policy.signature);
@@ -364,11 +365,23 @@ pub fn verify_signed_config_with(
     now: u64,
     policy: &SignedConfigPolicy,
 ) -> Result<SignedKeys, Error> {
-    let refused = |why: String| Error::KeyConfig(why);
     // Under every policy: the standard check accepts forgeries for some such keys.
     if let Some(why) = ed25519_key_defect(signer) {
-        return Err(refused(format!("signer {why}")));
+        return Err(Error::KeyConfig(format!("signer {why}")));
     }
+    verify_signed_config_unchecked(json, network, signer, now, policy)
+}
+
+/// [`verify_signed_config_with`] for a `signer` already checked by [`ed25519_key_defect`] (the
+/// key of an [`OhttpConfig`](crate::OhttpConfig), checked when it was built).
+fn verify_signed_config_unchecked(
+    json: &[u8],
+    network: &str,
+    signer: &VerifyingKey,
+    now: u64,
+    policy: &SignedConfigPolicy,
+) -> Result<SignedKeys, Error> {
+    let refused = |why: String| Error::KeyConfig(why);
     if policy
         .max_envelope_bytes
         .is_some_and(|max| json.len() > max)
@@ -715,6 +728,44 @@ mod tests {
             else {
                 panic!("an envelope opened under a key not configured for it");
             };
+        }
+    }
+
+    /// The configured key skips the key check (it was checked when the configuration was built);
+    /// the result is the same as through the checking entry, under every policy, for the vector
+    /// and a tampered copy of it.
+    #[test]
+    fn the_configured_path_equals_the_checking_path() {
+        let v = vector();
+        let mut tampered = BASE64.decode(&v.signature_base64).unwrap();
+        tampered[0] ^= 1;
+        let network = Network::from_name(&v.network).unwrap();
+        let config = crate::OhttpConfig::new(crate::OhttpConfigParams {
+            gateway_host: "ohttp-gateway-testnet.example",
+            relay_url: "https://relay-testnet.example/relay",
+            keys_dns_name: "testnet.ohttp-keys.example",
+            signing_pubkey: &v.public_key_hex,
+        })
+        .unwrap();
+        let networks = OhttpNetworks::new(None, Some(config)).unwrap();
+        for json in [
+            envelope(&v, &v.network, &v.signature_base64),
+            envelope(&v, &v.network, &BASE64.encode(tampered.as_slice())),
+        ] {
+            for policy in [
+                SignedConfigPolicy::LIBRARY,
+                SignedConfigPolicy::ANDROID,
+                SignedConfigPolicy::IOS,
+                SignedConfigPolicy::SLIPSTREAM,
+            ] {
+                for now in [v.not_before + 60, 0, u64::MAX] {
+                    let configured = verify_signed_config(&networks, &json, network, now, &policy);
+                    let direct =
+                        verify_signed_config_with(&json, &v.network, &signer(&v), now, &policy);
+                    assert_eq!(configured.as_ref().ok(), direct.as_ref().ok());
+                    assert_eq!(configured.is_ok(), direct.is_ok());
+                }
+            }
         }
     }
 }
