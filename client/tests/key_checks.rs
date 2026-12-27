@@ -207,3 +207,88 @@ fn a_version_2_envelope_key_set_refuses_such_a_key() {
         EnvelopeV2Keys::new(&[(ed.as_str(), slh.as_str())]).unwrap();
     }
 }
+
+/// The key policy the gateway applies too (`testdata/ed25519-key-policy.json`): each key is taken
+/// as a signing key, or refused for its reason.
+#[test]
+fn the_shared_key_policy_vectors() {
+    #[derive(serde::Deserialize)]
+    struct File {
+        keys: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        name: String,
+        key: String,
+        refused: Option<String>,
+    }
+    let file: File =
+        serde_json::from_str(include_str!("../testdata/ed25519-key-policy.json")).unwrap();
+    assert!(file.keys.len() >= 8);
+    // The vectors' honest key is the seed's own.
+    let seed_key = hex::encode(SigningKey::from_bytes(&[7; 32]).verifying_key().as_bytes());
+    assert!(file.keys.iter().any(|e| e.key == seed_key));
+    for entry in &file.keys {
+        let result = OhttpConfig::new(params(&entry.key));
+        match entry.refused.as_deref() {
+            None => assert!(result.is_ok(), "{}: {:?}", entry.name, result.err()),
+            Some(reason) => {
+                let error = result.unwrap_err();
+                let ConfigError::Invalid {
+                    field: ConfigField::SigningPubkey,
+                    rule,
+                } = error
+                else {
+                    panic!("{}: {error:?}", entry.name);
+                };
+                if reason == "not a point" {
+                    assert!(decoded(&entry.key).is_none(), "{}", entry.name);
+                } else {
+                    assert!(rule.contains(reason), "{}: {rule}", entry.name);
+                }
+            }
+        }
+    }
+}
+
+/// A key set of an honest pair and a defective one is refused as a whole, in either order: no
+/// partial set exists (the constructor returns no value at all).
+#[cfg(feature = "unstable-anti-rollback")]
+#[test]
+fn a_version_2_envelope_key_set_with_one_defective_pair_is_refused_whole() {
+    use zodl_ohttp_client::EnvelopeV2Keys;
+    let honest_ed = format!("ed25519:1:{}", honest_keys()[1]);
+    let honest_slh = format!("slh-dsa-sha2-256s:1:{}", "42".repeat(64));
+    let other_slh = format!("slh-dsa-sha2-256s:2:{}", "43".repeat(64));
+    // The two honest pairs together are a valid set: what follows is refused for the key alone.
+    let honest_ed_2 = format!("ed25519:2:{BASE_POINT}");
+    EnvelopeV2Keys::new(&[
+        (honest_ed.as_str(), honest_slh.as_str()),
+        (honest_ed_2.as_str(), other_slh.as_str()),
+    ])
+    .unwrap();
+    for (key, _) in bad_keys() {
+        let bad_ed = format!("ed25519:2:{key}");
+        for pairs in [
+            [(&honest_ed, &honest_slh), (&bad_ed, &other_slh)],
+            [(&bad_ed, &other_slh), (&honest_ed, &honest_slh)],
+        ] {
+            let pairs: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|(e, s)| (e.as_str(), s.as_str()))
+                .collect();
+            let result = EnvelopeV2Keys::new(&pairs);
+            assert!(
+                matches!(
+                    &result,
+                    Err(Error::Setup {
+                        what: "v2 envelope key",
+                        rule: "must be a valid Ed25519 public key"
+                    })
+                ),
+                "{key}: {:?}",
+                result.err()
+            );
+        }
+    }
+}

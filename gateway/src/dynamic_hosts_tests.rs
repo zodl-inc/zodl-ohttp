@@ -639,15 +639,15 @@ fn a_wrong_source_configuration_is_a_startup_error() {
         // small-order component (ed25519-speccheck's case 2 key).
         (
             serde_json::json!({ "signature_url": "https://config.example.org/d.sig", "signature_keys": ["AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="] }),
-            "honestly generated",
+            "weak (small-order)",
         ),
         (
             serde_json::json!({ "signature_url": "https://config.example.org/d.sig", "signature_keys": ["8P///////////////////////////////////////38="] }),
-            "honestly generated",
+            "non-canonical encoding",
         ),
         (
             serde_json::json!({ "signature_url": "https://config.example.org/d.sig", "signature_keys": ["97rexbir6vaZWDmSIZt7Ij8d8/u+qRmETj98VUpD3UM="] }),
-            "honestly generated",
+            "small-order component",
         ),
     ] {
         let err = parse_error(base(patch.clone()));
@@ -2361,4 +2361,37 @@ fn a_context_of_another_authority_is_no_target() {
         &get("prices.example.com", "/v1/quotes")
     ))
     .is_some());
+}
+
+/// The key policy the client applies too (`client/testdata/ed25519-key-policy.json`): each key is
+/// taken, or refused for its reason, by `key_defect` directly.
+#[test]
+fn the_shared_key_policy_vectors() {
+    #[derive(serde::Deserialize)]
+    struct File {
+        keys: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        name: String,
+        key: String,
+        refused: Option<String>,
+    }
+    let file: File = serde_json::from_str(include_str!(
+        "../../client/testdata/ed25519-key-policy.json"
+    ))
+    .unwrap();
+    assert!(file.keys.len() >= 8);
+    for entry in &file.keys {
+        let bytes: [u8; 32] = hex::decode(&entry.key).unwrap().try_into().unwrap();
+        let decoded = ed25519_dalek::VerifyingKey::from_bytes(&bytes);
+        match entry.refused.as_deref() {
+            Some("not a point") => assert!(decoded.is_err(), "{}", entry.name),
+            Some(reason) => {
+                let why = super::key_defect(&decoded.unwrap()).unwrap_or_default();
+                assert!(why.contains(reason), "{}: {why:?}", entry.name);
+            }
+            None => assert_eq!(super::key_defect(&decoded.unwrap()), None, "{}", entry.name),
+        }
+    }
 }

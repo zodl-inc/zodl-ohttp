@@ -16,7 +16,8 @@
 # Commercial licensing: see COMMERCIAL-LICENSE.md.
 #
 # Every curve25519-dalek release in the lock files is 5.1.0 or later (the releases before 5.1.0
-# are affected by RUSTSEC-2026-0620) and comes from crates.io. `--tracked` checks every lock
+# are affected by RUSTSEC-2026-0620) and comes from crates.io, locked to its registry content by a
+# checksum (64 lower-case hex digits); an entry without a version is malformed and refused. `--tracked` checks every lock
 # file git tracks in the repository; further lock files (the ones CI writes: the packaged
 # client's, a fresh consumer's) are named as arguments. A lock file without curve25519-dalek
 # passes; a lock file that does not exist is an error.
@@ -43,17 +44,24 @@ for lock in "${locks[@]}"; do
     status=1
     continue
   fi
-  # version and source (`-` for none: a path dependency), one line per curve25519-dalek entry
+  # version, source and checksum (`-` for none), one line per curve25519-dalek entry
   entries="$(awk '
-    function out() { if (n == "curve25519-dalek") print v" "(src == "" ? "-" : src) }
-    /^\[\[package\]\]/ { out(); n=""; v=""; src="" }
-    /^name = /    { gsub(/"/, "", $3); n=$3 }
-    /^version = / { gsub(/"/, "", $3); v=$3 }
-    /^source = /  { gsub(/"/, "", $3); src=$3 }
+    function f(x) { return x == "" ? "-" : x }
+    function out() { if (n == "curve25519-dalek") print f(v)" "f(src)" "f(sum) }
+    /^\[\[package\]\]/ { out(); n=""; v=""; src=""; sum="" }
+    /^name = /     { gsub(/"/, "", $3); n=$3 }
+    /^version = /  { gsub(/"/, "", $3); v=$3 }
+    /^source = /   { gsub(/"/, "", $3); src=$3 }
+    /^checksum = / { gsub(/"/, "", $3); sum=$3 }
     END { out() }
   ' "$lock")"
-  while read -r v src; do
+  while read -r v src sum; do
     [[ -n "$v" ]] || continue
+    if [[ "$v" == - ]]; then
+      echo "::error title=curve25519-dalek::${lock}: a curve25519-dalek entry without a version"
+      status=1
+      continue
+    fi
     IFS=. read -r major minor patch <<< "${v%%[-+]*}"
     # A pre-release of 5.1.0 (5.1.0-rc.1) is before 5.1.0.
     if (( major < 5 || (major == 5 && minor < 1) )) || [[ "$major.$minor.$patch" == 5.1.0 && "$v" == *-* ]]; then
@@ -62,6 +70,9 @@ for lock in "${locks[@]}"; do
     fi
     if [[ "$src" != "$crates_io" ]]; then
       echo "::error title=curve25519-dalek::${lock}: curve25519-dalek ${v} does not come from crates.io (${src})"
+      status=1
+    elif [[ ! "$sum" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "::error title=curve25519-dalek::${lock}: curve25519-dalek ${v} has no valid checksum (${sum})"
       status=1
     fi
   done <<< "$entries"

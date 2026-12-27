@@ -297,14 +297,8 @@ const COMMITTED_SHA256: &str = "c125a74bd753f413195593a01cff1f5735467109cf957a64
 /// A version 2 envelope as the gateway issued it with ed25519-dalek 2.2.0, committed in
 /// `testdata/envelope-v2-committed.b64` (base64): the client accepts the committed bytes, and the
 /// signer of this revision issues the same bytes from the same keys and time (both signatures
-/// are deterministic). The file was written, on a revision with ed25519-dalek 2.2.0, by this
-/// test's own issuance:
-///
-/// ```text
-/// let issued = signer(1, 1).sign_at(COMMITTED_AT).unwrap();
-/// let text = base64::engine::general_purpose::STANDARD.encode(&issued);
-/// std::fs::write(path, format!("{text}\n")).unwrap();
-/// ```
+/// are deterministic). `scripts/regen-envelope-v2-fixture.sh <rev>` issues it again on another
+/// revision and compares the bytes; on 2e6903d (ed25519-dalek 2.2.0) they are the same.
 #[test]
 fn the_committed_envelope_opens_and_is_issued_again_byte_for_byte() {
     let path = concat!(
