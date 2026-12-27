@@ -196,7 +196,10 @@ pub(crate) fn ed25519_key_defect(key: &VerifyingKey) -> Option<&'static str> {
 }
 
 /// The rules [`verify_signed_config`] applies beyond the signature. Where the three wallet
-/// clients differed when this was written, each has a preset ([`crate::ClientProfile`]).
+/// clients differed when this was written, each has a preset ([`crate::ClientProfile`]). Every
+/// preset differs from the native verifier it follows in one way: the signer is refused when no
+/// Ed25519 key generation yields it (small order, a non-canonical encoding, a small-order
+/// component), under every signature check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignedConfigPolicy {
     /// Seconds of clock skew allowed on both ends of the validity window.

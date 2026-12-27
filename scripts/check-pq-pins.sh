@@ -62,7 +62,7 @@ while [[ "${1:-}" == --* ]]; do
     --only-file=*)
       only_file="${1#--only-file=}"
       [[ -f "$only_file" ]] || { echo "check-pq-pins.sh: --only-file: no such file: $only_file" >&2; exit 2; }
-      only="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$only_file" | grep -v '^$' | paste -sd, -)"
+      only="$(awk '{sub(/#.*/, ""); gsub(/[[:space:]]/, "")} $0 != "" {printf "%s%s", sep, $0; sep=","}' "$only_file")"
       [[ -n "$only" ]] || { echo "check-pq-pins.sh: --only-file: $only_file names no row" >&2; exit 2; }
       ;;
     *) echo "usage: check-pq-pins.sh [--envelope-v2] [--signer] [--relay-weights-v2] [--only-file=<file>] <Cargo.lock>..." >&2; exit 2 ;;

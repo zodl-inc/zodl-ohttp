@@ -21,7 +21,8 @@
 //! option of the function that has it; a [`ClientProfile`] is the bundle one client passes,
 //! so that moving a client onto this crate keeps what it does, except where a preset notes a
 //! deliberate change (size caps, cache handling, the static network binding, the headers sent
-//! to the relay, which are the same for every preset).
+//! to the relay, which are the same for every preset; and every preset refuses a signer or relay
+//! weights key that no Ed25519 key generation yields, which the native verifiers accept).
 //! `client/INTEGRATION.md` shows where each option is used.
 
 use crate::bhttp_codec::{DecodeOptions, EncodeOptions};

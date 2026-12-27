@@ -2357,9 +2357,15 @@ fn parse_source(raw: RawSource, insecure_source_urls: bool) -> Result<SourceConf
                             "Invalid DYNAMIC_HOST_SOURCES '{name}': signature_keys entries are base64 Ed25519 public keys (32 bytes)"
                         )
                     })?;
-                keys.push(ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| {
+                let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| {
                     anyhow!("Invalid DYNAMIC_HOST_SOURCES '{name}': signature_keys entry is not an Ed25519 public key")
-                })?);
+                })?;
+                if !prime_order_key(&key) {
+                    bail!(
+                        "Invalid DYNAMIC_HOST_SOURCES '{name}': signature_keys entry is not an honestly generated Ed25519 public key (small order, a non-canonical encoding or a small-order component)"
+                    );
+                }
+                keys.push(key);
             }
             Some(SignatureConfig { url, keys })
         }
@@ -2566,6 +2572,13 @@ impl ClassifyText for serde_json::Error {
             serde_json::error::Category::Eof => "unexpected end",
         }
     }
+}
+
+/// Whether `key` is what Ed25519 key generation yields: not of small order, encoded canonically,
+/// in the prime-order subgroup (the client's checks of its signer and relay weights keys).
+fn prime_order_key(key: &ed25519_dalek::VerifyingKey) -> bool {
+    let point = key.to_edwards();
+    !key.is_weak() && point.compress().as_bytes() == key.as_bytes() && point.is_torsion_free()
 }
 
 /// Verify the detached Ed25519 signature of `document`: `detached` is the base64 text of the

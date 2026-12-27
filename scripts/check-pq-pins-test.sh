@@ -30,9 +30,9 @@ lock="$root/gateway/Cargo.lock"
 dir="$(mktemp -d)"
 trap 'rm -rf "$dir"' EXIT
 
-expect() { # <pass|fail> <name> <lock file> [option]
+expect() { # <pass|fail> <name> <lock file> [option]...
   local want=$1 name=$2 file=$3 out rc=0
-  out="$(bash "$check" ${4:+"$4"} "$file" 2>&1)" || rc=$?
+  out="$(bash "$check" "${@:4}" "$file" 2>&1)" || rc=$?
   if [[ $want == pass && $rc -ne 0 ]] || [[ $want == fail && $rc -eq 0 ]]; then
     echo "check-pq-pins-test: $name: expected $want, got exit $rc"; echo "$out"; exit 1
   fi
@@ -80,26 +80,43 @@ expect fail "the version 2 relay weights object's crate missing" "$dir/no-ml-dsa
 integrations_lock="$root/integrations/Cargo.lock"
 # The rows the integrations share with the suite: the file CI reads.
 list="$root/scripts/pq-pins-integrations.txt"
+# Every table, as CI loads them.
+tables=(--envelope-v2 --signer --relay-weights-v2)
 shared="--only-file=$list"
 expect fail "the integrations' lock file (without the suite) under the full check" "$integrations_lock"
 # Every other row (hpke, ml-kem, ...: absent; elliptic-curve: only on another line) is skipped.
-expect pass "the integrations' lock file, the rows it shares" "$integrations_lock" "$shared"
+expect pass "the integrations' lock file, the rows it shares" "$integrations_lock" "${tables[@]}" "$shared"
 { cat "$integrations_lock"; package sha2 0.11.4 "$(printf 'd%.0s' {1..64})"; } > "$dir/integrations-sha2.lock"
-expect fail "a second sha2 0.11 release, with --only-file" "$dir/integrations-sha2.lock" "$shared"
+expect fail "a second sha2 0.11 release, with --only-file" "$dir/integrations-sha2.lock" "${tables[@]}" "$shared"
 awk '/^name = "sha2"$/ {m=1} m && /^version = "0.11.3"$/ {print "version = \"0.12.0\""; m=0; next} /^name = / && !/"sha2"/ {m=0} {print}' "$integrations_lock" > "$dir/integrations-sha2-012.lock"
 grep -q '^version = "0.12.0"$' "$dir/integrations-sha2-012.lock"
-expect fail "sha2 0.12.0 instead of 0.11.3 (a shared crate on another line), with --only-file" "$dir/integrations-sha2-012.lock" "$shared"
+expect fail "sha2 0.12.0 instead of 0.11.3 (a shared crate on another line), with --only-file" "$dir/integrations-sha2-012.lock" "${tables[@]}" "$shared"
 awk '/^\[\[package\]\]$/ {if (blk != "" && blk !~ /name = "hybrid-array"\n/) printf "%s", blk; blk=""} {blk = blk $0 "\n"} END {if (blk !~ /name = "hybrid-array"\n/) printf "%s", blk}' "$integrations_lock" > "$dir/integrations-no-hybrid-array.lock"
 if grep -q '^name = "hybrid-array"$' "$dir/integrations-no-hybrid-array.lock"; then echo "check-pq-pins-test: hybrid-array not removed"; exit 1; fi
-expect fail "a shared crate removed, with --only-file" "$dir/integrations-no-hybrid-array.lock" "$shared"
+expect fail "a shared crate removed, with --only-file" "$dir/integrations-no-hybrid-array.lock" "${tables[@]}" "$shared"
 grep -v '^hybrid-array@' "$list" > "$dir/stale.txt"
-expect fail "a stale list (a shared row the file does not name)" "$integrations_lock" "--only-file=$dir/stale.txt"
+expect fail "a stale list (a shared row the file does not name)" "$integrations_lock" "${tables[@]}" "--only-file=$dir/stale.txt"
 { cat "$list"; echo "sha2@0.12"; } > "$dir/unknown.txt"
 rc=0
-out="$(bash "$check" "--only-file=$dir/unknown.txt" "$integrations_lock" 2>&1)" || rc=$?
+out="$(bash "$check" "${tables[@]}" "--only-file=$dir/unknown.txt" "$integrations_lock" 2>&1)" || rc=$?
 if [[ $rc -ne 2 || $out != *"sha2@0.12 is no row of docs/pq-pins.md"* ]]; then
   echo "check-pq-pins-test: a name that is no row of the table: expected exit 2 naming it, got exit $rc"; echo "$out"; exit 1
 fi
 echo "ok: a name that is no row of the table (usage error)"
+grep -v '^signature@' "$list" > "$dir/no-signature.txt"
+expect fail "a stale list (signature@3, a row of the version 2 envelope's table)" "$integrations_lock" "${tables[@]}" "--only-file=$dir/no-signature.txt"
+usage_error() { # <name> <list file> <message>
+  local rc=0 out
+  out="$(bash "$check" "${tables[@]}" "--only-file=$2" "$integrations_lock" 2>&1)" || rc=$?
+  if [[ $rc -ne 2 || $out != *"$3"* ]]; then
+    echo "check-pq-pins-test: $1: expected exit 2 with \"$3\", got exit $rc"; echo "$out"; exit 1
+  fi
+  echo "ok: $1 (usage error)"
+}
+: > "$dir/empty.txt"
+usage_error "an empty list file" "$dir/empty.txt" "names no row"
+printf '# only a comment\n\n   # another\n' > "$dir/comments.txt"
+usage_error "a list file of comments only" "$dir/comments.txt" "names no row"
+usage_error "a list file that does not exist" "$dir/none.txt" "no such file"
 
 echo "check-pq-pins-test: all fixtures behave"

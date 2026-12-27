@@ -15,15 +15,15 @@
 #
 # Commercial licensing: see COMMERCIAL-LICENSE.md.
 #
-# Fixtures for check-curve25519-floor.sh: the repository's lock files pass (`--tracked`); a copy
-# with an older release (4.1.3, 5.0.0, a 5.1.0 pre-release) beside or instead of 5.1.0 fails, so
-# does one from another source (git) or none (a path), and a missing lock file; a lock file
-# without curve25519-dalek passes.
+# Fixtures for check-curve25519-floor.sh: the repository's lock files pass (`--tracked`). The
+# other fixtures are synthetic lock files (independent of the versions the repository resolves):
+# an older release (4.1.3, 5.0.0, a 5.1.0 pre-release) beside or instead of 5.1.0 fails, so does
+# a release from another source (git) or none (a path), and a missing lock file; newer releases
+# and a lock file without curve25519-dalek pass.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 check="$root/scripts/check-curve25519-floor.sh"
-lock="$root/gateway/Cargo.lock"
 dir="$(mktemp -d)"
 trap 'rm -rf "$dir"' EXIT
 
@@ -37,28 +37,46 @@ expect() { # <pass|fail> <name> <lock file>...
   echo "ok: $name ($want)"
 }
 
-package() { # <version>
-  printf '\n[[package]]\nname = "curve25519-dalek"\nversion = "%s"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "%s"\n' "$1" "$(printf 'e%.0s' {1..64})"
+package() { # <name> <version> [<source line>, empty: none]
+  local source="${3-source = \"registry+https://github.com/rust-lang/crates.io-index\"}"
+  printf '\n[[package]]\nname = "%s"\nversion = "%s"\n' "$1" "$2"
+  [[ -n "$source" ]] && printf '%s\n' "$source"
+  printf 'checksum = "%s"\n' "$(printf 'e%.0s' {1..64})"
+}
+# A lock file of a few packages, curve25519-dalek among them at <version>.
+synthetic() { # <curve25519-dalek version> [<its source line>]
+  printf '# synthetic\nversion = 4\n'
+  package ed25519-dalek 3.0.0
+  package curve25519-dalek "$1" "${2-source = \"registry+https://github.com/rust-lang/crates.io-index\"}"
+  package subtle 2.6.1
 }
 
 expect pass "the repository's lock files" --tracked
-expect pass "the repository's lock files and one more" --tracked "$lock"
+synthetic 5.1.0 > "$dir/base.lock"
+expect pass "the repository's lock files and one more" --tracked "$dir/base.lock"
+expect pass "a synthetic lock file with 5.1.0" "$dir/base.lock"
 for old in 4.1.3 5.0.0 5.1.0-rc.1; do
-  { cat "$lock"; package "$old"; } > "$dir/beside-$old.lock"
+  { cat "$dir/base.lock"; package curve25519-dalek "$old"; } > "$dir/beside-$old.lock"
   expect fail "curve25519-dalek $old beside 5.1.0" "$dir/beside-$old.lock"
-  sed "/^name = \"curve25519-dalek\"$/{n;s/^version = \"5\.1\.0\"$/version = \"$old\"/}" "$lock" > "$dir/instead-$old.lock"
-  grep -q "^version = \"$old\"$" "$dir/instead-$old.lock"
+  synthetic "$old" > "$dir/instead-$old.lock"
   expect fail "curve25519-dalek $old instead of 5.1.0" "$dir/instead-$old.lock"
 done
-{ cat "$lock"; package 5.2.0; } > "$dir/newer.lock"
-expect pass "a newer release beside 5.1.0" "$dir/newer.lock"
-expect fail "a missing lock file" "$lock" "$dir/none.lock"
-expect pass "a lock file without curve25519-dalek" "$root/relay-simulator/Cargo.lock"
-sed '/^name = "curve25519-dalek"$/{n;n;s|^source = .*|source = "git+https://example.invalid/curve25519-dalek#0000000"|}' "$lock" > "$dir/git.lock"
-grep -q '^source = "git+https://example.invalid' "$dir/git.lock"
+for newer in 5.1.1 5.2.0 6.0.0; do
+  synthetic "$newer" > "$dir/newer-$newer.lock"
+  expect pass "curve25519-dalek $newer" "$dir/newer-$newer.lock"
+done
+expect fail "a missing lock file" "$dir/base.lock" "$dir/none.lock"
+{ printf '# synthetic\nversion = 4\n'; package subtle 2.6.1; } > "$dir/without.lock"
+if grep -q '^name = "curve25519-dalek"$' "$dir/without.lock"; then
+  echo "check-curve25519-floor-test: the lock file without curve25519-dalek has it"; exit 1
+fi
+expect pass "a lock file without curve25519-dalek" "$dir/without.lock"
+synthetic 5.1.0 'source = "git+https://example.invalid/curve25519-dalek#0000000"' > "$dir/git.lock"
 expect fail "curve25519-dalek 5.1.0 from git" "$dir/git.lock"
-sed '/^name = "curve25519-dalek"$/{n;n;/^source = /d}' "$lock" > "$dir/path.lock"
-[[ "$(grep -c '^source = ' "$dir/path.lock")" -lt "$(grep -c '^source = ' "$lock")" ]]
+synthetic 5.1.0 '' > "$dir/path.lock"
+if [[ "$(grep -c '^source = ' "$dir/path.lock")" -ne 2 ]]; then
+  echo "check-curve25519-floor-test: the path fixture still has a curve25519-dalek source"; exit 1
+fi
 expect fail "curve25519-dalek 5.1.0 without a source (a path)" "$dir/path.lock"
 expect fail "no lock file named"
 expect fail "an unknown option" --all

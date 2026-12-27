@@ -25,6 +25,10 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   no longer maintained. The stored bytes are the same, and so is what is accepted (bytes after
   the body are ignored, as before): every tier keeps its entries, and gateways of both versions
   share them.
+- A dynamic host source's `signature_keys` entry of small order, with a non-canonical encoding or
+  with a small-order component is refused at startup (no Ed25519 key generation yields such a key;
+  the client refuses the same keys as its signer and relay weights keys). Ed25519 moves to
+  ed25519-dalek 3; signing and verification are unchanged.
 - Final transactions without shielded parts now reach the permanent tier. The tier's unfiltered
   block lists only transactions with shielded parts, so such an answer stayed in the cache tier
   (`final_unconfirmed`). A gateway whose permanent tier takes writes now asks the light client

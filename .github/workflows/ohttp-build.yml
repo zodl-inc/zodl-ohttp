@@ -121,7 +121,7 @@ jobs:
           # The crate the client verifies version 2 relay weights objects with.
           bash scripts/check-pq-pins.sh --relay-weights-v2 client/Cargo.lock
           # The integrations have no suite: the rows of the table they share (sha2, digest, ...).
-          bash scripts/check-pq-pins.sh --only-file=scripts/pq-pins-integrations.txt integrations/Cargo.lock
+          bash scripts/check-pq-pins.sh --envelope-v2 --signer --relay-weights-v2 --only-file=scripts/pq-pins-integrations.txt integrations/Cargo.lock
           bash scripts/check-pq-pins-test.sh
           # curve25519-dalek 5.1.0 or later (RUSTSEC-2026-0620) from crates.io, in every lock file.
           bash scripts/check-curve25519-floor.sh --tracked

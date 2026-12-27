@@ -635,6 +635,20 @@ fn a_wrong_source_configuration_is_a_startup_error() {
             serde_json::json!({ "signature_url": "http://config.example.org/d.sig", "signature_keys": [key] }),
             "https://",
         ),
+        // The identity (small order), y = p + 3 (a non-canonical encoding), and a point with a
+        // small-order component (ed25519-speccheck's case 2 key).
+        (
+            serde_json::json!({ "signature_url": "https://config.example.org/d.sig", "signature_keys": ["AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="] }),
+            "honestly generated",
+        ),
+        (
+            serde_json::json!({ "signature_url": "https://config.example.org/d.sig", "signature_keys": ["8P///////////////////////////////////////38="] }),
+            "honestly generated",
+        ),
+        (
+            serde_json::json!({ "signature_url": "https://config.example.org/d.sig", "signature_keys": ["97rexbir6vaZWDmSIZt7Ij8d8/u+qRmETj98VUpD3UM="] }),
+            "honestly generated",
+        ),
     ] {
         let err = parse_error(base(patch.clone()));
         assert!(err.contains(why), "{patch}: {err}");
