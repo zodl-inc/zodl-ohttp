@@ -141,7 +141,7 @@ base64 = "0.22"
 # Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-prometheus = "0.13"
+prometheus = { version = "0.14", default-features = false }
 lazy_static = "1.5"
 
 # Error handling

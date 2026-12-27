@@ -171,11 +171,11 @@ async fn relay_handler(
 
     // Track in-flight requests
     RELAY_REQUESTS_IN_FLIGHT
-        .with_label_values(&[&network])
+        .with_label_values(&[network.as_str()])
         .inc();
     let _guard = scopeguard::guard((), |_| {
         RELAY_REQUESTS_IN_FLIGHT
-            .with_label_values(&[&network])
+            .with_label_values(&[network.as_str()])
             .dec();
     });
 
@@ -190,7 +190,7 @@ async fn relay_handler(
             "Relay received request with invalid Content-Type (expected message/ohttp-chunked-req)"
         );
         RELAY_REQUESTS_TOTAL
-            .with_label_values(&[&network, "415"])
+            .with_label_values(&[network.as_str(), "415"])
             .inc();
         return Err((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -260,10 +260,10 @@ async fn relay_handler(
     if body.is_empty() {
         warn!(request_id = %request_id, "Relay received empty body");
         RELAY_REQUESTS_TOTAL
-            .with_label_values(&[&network, "400"])
+            .with_label_values(&[network.as_str(), "400"])
             .inc();
         RELAY_REQUEST_DURATION_SECONDS
-            .with_label_values(&[&network])
+            .with_label_values(&[network.as_str()])
             .observe(start.elapsed().as_secs_f64());
         return Err((StatusCode::BAD_REQUEST, "Empty request body".to_string()));
     }
@@ -296,10 +296,10 @@ async fn relay_handler(
             "Relay failed to forward to gateway"
         );
         RELAY_REQUESTS_TOTAL
-            .with_label_values(&[&network, "502"])
+            .with_label_values(&[network.as_str(), "502"])
             .inc();
         RELAY_REQUEST_DURATION_SECONDS
-            .with_label_values(&[&network])
+            .with_label_values(&[network.as_str()])
             .observe(start.elapsed().as_secs_f64());
         (
             StatusCode::BAD_GATEWAY,
@@ -328,10 +328,10 @@ async fn relay_handler(
             "Relay: gateway returned error"
         );
         RELAY_REQUESTS_TOTAL
-            .with_label_values(&[&network, &gateway_status_str])
+            .with_label_values(&[network.as_str(), gateway_status_str.as_str()])
             .inc();
         RELAY_REQUEST_DURATION_SECONDS
-            .with_label_values(&[&network])
+            .with_label_values(&[network.as_str()])
             .observe(start.elapsed().as_secs_f64());
         // The gateway's status with the headers a Relay forwards (ZIP "Relay behaviour" rule 3):
         // Retry-After is the back-off hint of a 429/503.
@@ -375,10 +375,10 @@ async fn relay_handler(
     }
 
     RELAY_REQUESTS_TOTAL
-        .with_label_values(&[&network, &gateway_status_str])
+        .with_label_values(&[network.as_str(), gateway_status_str.as_str()])
         .inc();
     RELAY_REQUEST_DURATION_SECONDS
-        .with_label_values(&[&network])
+        .with_label_values(&[network.as_str()])
         .observe(start.elapsed().as_secs_f64());
 
     // Return with proper OHTTP response content type

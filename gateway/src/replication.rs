@@ -848,14 +848,14 @@ mod tests {
         crate::health::REGISTRY
             .gather()
             .iter()
-            .find(|f| f.get_name() == name)?
+            .find(|f| f.name() == name)?
             .get_metric()
             .iter()
             .find(|m| {
                 labels.iter().all(|(k, v)| {
                     m.get_label()
                         .iter()
-                        .any(|l| l.get_name() == *k && l.get_value() == *v)
+                        .any(|l| l.name() == *k && l.value() == *v)
                 })
             })
             .map(|m| m.get_gauge().get_value() + m.get_counter().get_value())

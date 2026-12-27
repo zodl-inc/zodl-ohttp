@@ -460,7 +460,7 @@ fn fallback(network: &str, path: &str, result: &str) -> f64 {
     zodl_ohttp_gateway::health::REGISTRY
         .gather()
         .iter()
-        .find(|f| f.get_name() == "ohttp_replay_write_fallback_total")
+        .find(|f| f.name() == "ohttp_replay_write_fallback_total")
         .and_then(|f| {
             f.get_metric()
                 .iter()
@@ -468,7 +468,7 @@ fn fallback(network: &str, path: &str, result: &str) -> f64 {
                     let has = |n: &str, v: &str| {
                         m.get_label()
                             .iter()
-                            .any(|l| l.get_name() == n && l.get_value() == v)
+                            .any(|l| l.name() == n && l.value() == v)
                     };
                     has("network", network) && has("path", path) && has("result", result)
                 })
@@ -525,12 +525,12 @@ fn standby_connected(network: &str) -> bool {
     zodl_ohttp_gateway::health::REGISTRY
         .gather()
         .iter()
-        .find(|f| f.get_name() == "ohttp_replay_standby_connected")
+        .find(|f| f.name() == "ohttp_replay_standby_connected")
         .is_some_and(|f| {
             f.get_metric().iter().any(|m| {
                 m.get_label()
                     .iter()
-                    .any(|l| l.get_name() == "network" && l.get_value() == network)
+                    .any(|l| l.name() == "network" && l.value() == network)
                     && m.get_gauge().get_value() == 1.0
             })
         })
@@ -769,7 +769,7 @@ fn stage_count(network: &str, stage: &str, result: &str) -> u64 {
     zodl_ohttp_gateway::health::REGISTRY
         .gather()
         .iter()
-        .find(|f| f.get_name() == "ohttp_write_stage_duration_seconds")
+        .find(|f| f.name() == "ohttp_write_stage_duration_seconds")
         .and_then(|f| {
             f.get_metric()
                 .iter()
@@ -777,7 +777,7 @@ fn stage_count(network: &str, stage: &str, result: &str) -> u64 {
                     let has = |n: &str, v: &str| {
                         m.get_label()
                             .iter()
-                            .any(|l| l.get_name() == n && l.get_value() == v)
+                            .any(|l| l.name() == n && l.value() == v)
                     };
                     has("network", network) && has("stage", stage) && has("result", result)
                 })

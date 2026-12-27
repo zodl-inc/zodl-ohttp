@@ -171,7 +171,7 @@ pub fn write_forward_connections(network: &str, client_cert: &str, result: &str)
             let has = |n: &str, v: &str| {
                 m.get_label()
                     .iter()
-                    .any(|l| l.get_name() == n && l.get_value() == v)
+                    .any(|l| l.name() == n && l.value() == v)
             };
             has("network", network) && has("client_cert", client_cert) && has("result", result)
         })
@@ -204,7 +204,7 @@ pub fn write_forward_client_connections(network: &str, transport: &str, result: 
             let has = |n: &str, v: &str| {
                 m.get_label()
                     .iter()
-                    .any(|l| l.get_name() == n && l.get_value() == v)
+                    .any(|l| l.name() == n && l.value() == v)
             };
             has("network", network) && has("transport", transport) && has("result", result)
         })
@@ -433,7 +433,7 @@ pub fn write_stage_series(labels: &[(&str, &str)]) -> Vec<prometheus::proto::Met
             labels.iter().all(|(n, v)| {
                 m.get_label()
                     .iter()
-                    .any(|l| l.get_name() == *n && l.get_value() == *v)
+                    .any(|l| l.name() == *n && l.value() == *v)
             })
         })
         .collect()
@@ -445,8 +445,8 @@ pub fn label_value(metric: &prometheus::proto::Metric, name: &str) -> Option<Str
     metric
         .get_label()
         .iter()
-        .find(|l| l.get_name() == name)
-        .map(|l| l.get_value().to_string())
+        .find(|l| l.name() == name)
+        .map(|l| l.value().to_string())
 }
 
 lazy_static::lazy_static! {
@@ -2923,10 +2923,10 @@ pub fn lwd_backend_tip_lag(network: &str, position: usize) -> Option<i64> {
             let labels = m.get_label();
             labels
                 .iter()
-                .any(|l| l.get_name() == "network" && l.get_value() == network)
+                .any(|l| l.name() == "network" && l.value() == network)
                 && labels
                     .iter()
-                    .any(|l| l.get_name() == "position" && l.get_value() == position.to_string())
+                    .any(|l| l.name() == "position" && l.value() == position.to_string())
         })
         .map(|m| m.get_gauge().get_value() as i64)
 }
@@ -3372,10 +3372,10 @@ pub fn final_repair_instance_labelled(network: &str, address: &str) -> bool {
             let labels = m.get_label();
             labels
                 .iter()
-                .any(|l| l.get_name() == "network" && l.get_value() == network)
+                .any(|l| l.name() == "network" && l.value() == network)
                 && labels
                     .iter()
-                    .any(|l| l.get_name() == "address" && l.get_value() == address)
+                    .any(|l| l.name() == "address" && l.value() == address)
         })
 }
 
@@ -3500,8 +3500,8 @@ pub fn dynamic_host_pq_series(network: &str, source: &str) -> Vec<(String, i64)>
                 metric
                     .get_label()
                     .iter()
-                    .find(|l| l.get_name() == name)
-                    .map(|l| l.get_value().to_string())
+                    .find(|l| l.name() == name)
+                    .map(|l| l.value().to_string())
                     .unwrap_or_default()
             };
             if label("network") == network && label("source") == source {
@@ -3715,7 +3715,7 @@ mod tests {
             super::REGISTRY
                 .gather()
                 .iter()
-                .find(|f| f.get_name() == name)
+                .find(|f| f.name() == name)
                 .and_then(|f| {
                     f.get_metric()
                         .iter()
@@ -3869,12 +3869,12 @@ mod tests {
         let family = REGISTRY
             .gather()
             .into_iter()
-            .find(|f| f.get_name() == "ohttp_write_stage_duration_seconds")
+            .find(|f| f.name() == "ohttp_write_stage_duration_seconds")
             .expect("registered");
         let mut labels: Vec<String> = family.get_metric()[0]
             .get_label()
             .iter()
-            .map(|l| l.get_name().to_string())
+            .map(|l| l.name().to_string())
             .collect();
         labels.sort();
         assert_eq!(
@@ -4210,7 +4210,7 @@ mod tests {
         REGISTRY
             .gather()
             .iter()
-            .filter(|f| f.get_name() == name)
+            .filter(|f| f.name() == name)
             .flat_map(|f| f.get_metric().iter())
             .filter(|m| label_value(m, "network").as_deref() == Some(net))
             .filter(|m| label.is_none_or(|(k, v)| label_value(m, k).as_deref() == Some(v)))
@@ -4301,7 +4301,7 @@ mod tests {
         let families = REGISTRY.gather();
         let histogram = families
             .iter()
-            .find(|f| f.get_name() == "ohttp_request_duration_seconds")
+            .find(|f| f.name() == "ohttp_request_duration_seconds")
             .expect("histogram not registered");
 
         let metrics: Vec<_> = histogram
@@ -4310,7 +4310,7 @@ mod tests {
             .filter(|m| {
                 m.get_label()
                     .iter()
-                    .any(|l| l.get_name() == "network" && l.get_value() == "testnet")
+                    .any(|l| l.name() == "network" && l.value() == "testnet")
             })
             .collect();
 
@@ -4320,8 +4320,8 @@ mod tests {
             .filter_map(|m| {
                 m.get_label()
                     .iter()
-                    .find(|l| l.get_name() == "rpc")
-                    .map(|l| l.get_value())
+                    .find(|l| l.name() == "rpc")
+                    .map(|l| l.value())
             })
             .collect();
 
@@ -4335,8 +4335,8 @@ mod tests {
             let rpc = m
                 .get_label()
                 .iter()
-                .find(|l| l.get_name() == "rpc")
-                .map(|l| l.get_value())
+                .find(|l| l.name() == "rpc")
+                .map(|l| l.value())
                 .unwrap();
             let count = m.get_histogram().get_sample_count();
             assert_eq!(count, 1, "Expected 1 sample for rpc={}", rpc);
@@ -4359,13 +4359,13 @@ mod tests {
         ] {
             let family = families
                 .iter()
-                .find(|f| f.get_name() == name)
+                .find(|f| f.name() == name)
                 .unwrap_or_else(|| panic!("{name} not registered"));
             let bounds: Vec<f64> = family.get_metric()[0]
                 .get_histogram()
                 .get_bucket()
                 .iter()
-                .map(|b| b.get_upper_bound())
+                .map(|b| b.upper_bound())
                 .collect();
             assert_eq!(bounds, DURATION_BUCKETS.to_vec(), "{name}");
             for old in [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0] {
@@ -4377,7 +4377,7 @@ mod tests {
         // 0.4 s falls between 0.35 and 0.5, not into a 0.25..0.5 bucket.
         let family = families
             .iter()
-            .find(|f| f.get_name() == "ohttp_request_duration_seconds")
+            .find(|f| f.name() == "ohttp_request_duration_seconds")
             .unwrap();
         let m = family
             .get_metric()
@@ -4385,19 +4385,19 @@ mod tests {
             .find(|m| {
                 m.get_label()
                     .iter()
-                    .any(|l| l.get_name() == "rpc" && l.get_value() == "SendTransaction")
+                    .any(|l| l.name() == "rpc" && l.value() == "SendTransaction")
                     && m.get_label()
                         .iter()
-                        .any(|l| l.get_name() == "network" && l.get_value() == "buckets-test")
+                        .any(|l| l.name() == "network" && l.value() == "buckets-test")
             })
             .unwrap();
         let at = |le: f64| {
             m.get_histogram()
                 .get_bucket()
                 .iter()
-                .find(|b| b.get_upper_bound() == le)
+                .find(|b| b.upper_bound() == le)
                 .unwrap()
-                .get_cumulative_count()
+                .cumulative_count()
         };
         assert!(at(0.5) > at(0.35));
     }
@@ -4420,26 +4420,26 @@ mod tests {
         let series = |name: &str, network: &str| {
             families
                 .iter()
-                .find(|f| f.get_name() == name)
+                .find(|f| f.name() == name)
                 .unwrap_or_else(|| panic!("{name} not registered"))
                 .get_metric()
                 .iter()
                 .find(|m| {
                     m.get_label()
                         .iter()
-                        .any(|l| l.get_name() == "network" && l.get_value() == network)
+                        .any(|l| l.name() == "network" && l.value() == network)
                 })
                 .map(|m| {
                     let labels: Vec<(String, String)> = m
                         .get_label()
                         .iter()
-                        .map(|l| (l.get_name().to_string(), l.get_value().to_string()))
+                        .map(|l| (l.name().to_string(), l.value().to_string()))
                         .collect();
                     let buckets: Vec<(f64, u64)> = m
                         .get_histogram()
                         .get_bucket()
                         .iter()
-                        .map(|b| (b.get_upper_bound(), b.get_cumulative_count()))
+                        .map(|b| (b.upper_bound(), b.cumulative_count()))
                         .collect();
                     (labels, buckets, m.get_histogram().get_sample_count())
                 })
@@ -4606,8 +4606,9 @@ mod tests {
         for (name, (label, value)) in cases {
             let family = families
                 .iter()
-                .find(|f| f.get_name() == name)
+                .find(|f| f.name() == name)
                 .unwrap_or_else(|| panic!("{name} not registered"));
+            let histogram = family.get_field_type() == prometheus::proto::MetricType::HISTOGRAM;
             let count = |kem: &str| -> u64 {
                 family
                     .get_metric()
@@ -4617,7 +4618,7 @@ mod tests {
                             && label_value(m, "kem").as_deref() == Some(kem)
                     })
                     .map(|m| {
-                        if m.has_histogram() {
+                        if histogram {
                             m.get_histogram().get_sample_count()
                         } else {
                             m.get_counter().get_value() as u64
@@ -4728,7 +4729,7 @@ mod tests {
         ] {
             let mut kems: Vec<String> = families
                 .iter()
-                .find(|f| f.get_name() == name)
+                .find(|f| f.name() == name)
                 .unwrap_or_else(|| panic!("{name} not registered"))
                 .get_metric()
                 .iter()
@@ -4922,18 +4923,18 @@ mod multi_origin_tests {
         let family = REGISTRY
             .gather()
             .into_iter()
-            .find(|f| f.get_name() == "ohttp_requests_total")
+            .find(|f| f.name() == "ohttp_requests_total")
             .expect("ohttp_requests_total registered");
         let series: Vec<(String, String)> = family
             .get_metric()
             .iter()
-            .filter(|m| m.get_label().iter().any(|l| l.get_value() == net))
+            .filter(|m| m.get_label().iter().any(|l| l.value() == net))
             .map(|m| {
                 let label = |name: &str| {
                     m.get_label()
                         .iter()
-                        .find(|l| l.get_name() == name)
-                        .map(|l| l.get_value().to_string())
+                        .find(|l| l.name() == name)
+                        .map(|l| l.value().to_string())
                         .unwrap_or_else(|| panic!("no {name} label"))
                 };
                 (label("status"), label("relay"))
@@ -4947,10 +4948,10 @@ mod multi_origin_tests {
         for m in REGISTRY
             .gather()
             .into_iter()
-            .filter(|f| f.get_name() == "ohttp_requests_total")
+            .filter(|f| f.name() == "ohttp_requests_total")
             .flat_map(|f| f.get_metric().to_vec())
         {
-            assert!(m.get_label().iter().any(|l| l.get_name() == "relay"));
+            assert!(m.get_label().iter().any(|l| l.name() == "relay"));
         }
     }
 
@@ -4968,16 +4969,16 @@ mod multi_origin_tests {
         let find = |name: &str| {
             families
                 .iter()
-                .find(|f| f.get_name() == name)
+                .find(|f| f.name() == name)
                 .unwrap_or_else(|| panic!("{name} not registered"))
                 .get_metric()
                 .iter()
-                .filter(|m| m.get_label().iter().any(|l| l.get_value() == "info-test"))
+                .filter(|m| m.get_label().iter().any(|l| l.value() == "info-test"))
                 .map(|m| {
                     let mut labels: Vec<(String, String)> = m
                         .get_label()
                         .iter()
-                        .map(|l| (l.get_name().to_string(), l.get_value().to_string()))
+                        .map(|l| (l.name().to_string(), l.value().to_string()))
                         .collect();
                     labels.sort();
                     (
@@ -5020,16 +5021,16 @@ mod multi_origin_tests {
         let find = |name: &str| {
             families
                 .iter()
-                .find(|f| f.get_name() == name)
+                .find(|f| f.name() == name)
                 .unwrap_or_else(|| panic!("{name} not registered"))
                 .get_metric()
                 .iter()
-                .filter(|m| m.get_label().iter().any(|l| l.get_value() == "info-test"))
+                .filter(|m| m.get_label().iter().any(|l| l.value() == "info-test"))
                 .map(|m| {
                     let labels: Vec<(String, String)> = m
                         .get_label()
                         .iter()
-                        .map(|l| (l.get_name().to_string(), l.get_value().to_string()))
+                        .map(|l| (l.name().to_string(), l.value().to_string()))
                         .collect();
                     (
                         labels,

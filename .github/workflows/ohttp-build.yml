@@ -93,6 +93,23 @@ jobs:
       - name: Start the failover test stores (Redis primary + replica)
         run: docker compose -f gateway/tests/failover/docker-compose.yml up -d --wait
 
+      # `cargo update --workspace` (re-resolves the workspace members only, changes no version)
+      # must leave every lock file as it is. It fails when a lock file no longer matches its
+      # manifest (a dependency added, removed or changed without the lock file) or when cargo
+      # would rewrite it on that run. It cannot detect hand edits that cargo leaves alone: edges
+      # between versions already in the lock file, which cargo keeps on a run like this one and
+      # re-picks only on a real resolution change.
+      - name: Check that cargo leaves the lock files as they are
+        run: |
+          set -euo pipefail
+          for lock in */Cargo.lock; do
+            (cd "$(dirname "$lock")" && cargo update --workspace --quiet)
+          done
+          if ! git diff --exit-code -- '*/Cargo.lock'; then
+            echo "::error title=lock files::cargo rewrites a lock file (diff above): regenerate it with cargo"
+            exit 1
+          fi
+
       # The construction crates of the hybrid suite in every lock file (docs/pq-pins.md).
       - name: Check the construction pins
         run: |
@@ -133,6 +150,14 @@ jobs:
           # tests/store_failover.rs: promotion of a real replica under a WRITE load.
           OHTTP_FAILOVER_REDIS: "1"
         run: cargo test --locked
+
+      # No deprecated API in the gateway, its tests included (a dependency update that deprecates
+      # something the gateway uses shows here instead of as a warning nobody reads).
+      - name: Gateway without deprecated APIs
+        working-directory: gateway
+        env:
+          RUSTFLAGS: "-D deprecated"
+        run: cargo check --all-targets --locked
 
       # The gateway only opens requests: hpke's own random source (its `getrandom` feature) is
       # for the tests, enabled by a dev-dependency, and must not reach the release build.

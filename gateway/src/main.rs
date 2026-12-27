@@ -4440,13 +4440,13 @@ mod handler_tests {
         health::REGISTRY
             .gather()
             .iter()
-            .filter(|f| f.get_name() == name)
+            .filter(|f| f.name() == name)
             .flat_map(|f| f.get_metric().iter())
             .filter(|m| {
                 labels.iter().all(|(n, v)| {
                     m.get_label()
                         .iter()
-                        .any(|l| l.get_name() == *n && l.get_value() == *v)
+                        .any(|l| l.name() == *n && l.value() == *v)
                 })
             })
             .map(|m| m.get_counter().get_value())
@@ -4826,13 +4826,13 @@ mod handler_tests {
         health::REGISTRY
             .gather()
             .iter()
-            .filter(|f| f.get_name() == "ohttp_decapsulate_duration_seconds")
+            .filter(|f| f.name() == "ohttp_decapsulate_duration_seconds")
             .flat_map(|f| f.get_metric().iter())
             .filter(|m| {
                 labels.iter().all(|(n, v)| {
                     m.get_label()
                         .iter()
-                        .any(|l| l.get_name() == *n && l.get_value() == *v)
+                        .any(|l| l.name() == *n && l.value() == *v)
                 })
             })
             .map(|m| m.get_histogram().get_sample_count())
@@ -4893,15 +4893,10 @@ mod handler_tests {
         let series: Vec<Vec<String>> = health::REGISTRY
             .gather()
             .iter()
-            .filter(|f| f.get_name() == "ohttp_decapsulate_duration_seconds")
+            .filter(|f| f.name() == "ohttp_decapsulate_duration_seconds")
             .flat_map(|f| f.get_metric().iter())
-            .filter(|m| m.get_label().iter().any(|l| l.get_value() == net))
-            .map(|m| {
-                m.get_label()
-                    .iter()
-                    .map(|l| l.get_name().to_string())
-                    .collect()
-            })
+            .filter(|m| m.get_label().iter().any(|l| l.value() == net))
+            .map(|m| m.get_label().iter().map(|l| l.name().to_string()).collect())
             .collect();
         assert_eq!(series.len(), 5, "{series:?}");
         for names in series {
@@ -5127,16 +5122,16 @@ mod handler_tests {
         let relays: std::collections::BTreeSet<String> = health::REGISTRY
             .gather()
             .iter()
-            .filter(|f| f.get_name() == "ohttp_requests_total")
+            .filter(|f| f.name() == "ohttp_requests_total")
             .flat_map(|f| f.get_metric().iter())
             .filter(|m| {
                 m.get_label()
                     .iter()
-                    .any(|l| l.get_name() == "network" && l.get_value() == net)
+                    .any(|l| l.name() == "network" && l.value() == net)
             })
             .flat_map(|m| m.get_label().iter())
-            .filter(|l| l.get_name() == "relay")
-            .map(|l| l.get_value().to_string())
+            .filter(|l| l.name() == "relay")
+            .map(|l| l.value().to_string())
             .collect();
         assert_eq!(
             relays,
@@ -5426,7 +5421,7 @@ mod handler_tests {
             health::REGISTRY
                 .gather()
                 .iter()
-                .filter(|f| f.get_name() == "ohttp_request_duration_seconds")
+                .filter(|f| f.name() == "ohttp_request_duration_seconds")
                 .flat_map(|f| f.get_metric().iter())
                 .filter(|m| {
                     health::label_value(m, "network").as_deref() == Some(net)
@@ -5621,7 +5616,7 @@ mod handler_tests {
         health::REGISTRY
             .gather()
             .iter()
-            .filter(|f| f.get_name() == name)
+            .filter(|f| f.name() == name)
             .flat_map(|f| f.get_metric().iter())
             .filter(|m| health::label_value(m, "network").as_deref() == Some(net))
             .filter(|m| label.is_none_or(|(k, v)| health::label_value(m, k).as_deref() == Some(v)))
@@ -5637,15 +5632,18 @@ mod handler_tests {
         health::REGISTRY
             .gather()
             .iter()
-            .filter(|f| f.get_name() == name)
-            .flat_map(|f| f.get_metric().iter())
-            .filter(|m| {
+            .filter(|f| f.name() == name)
+            .flat_map(|f| {
+                let histogram = f.get_field_type() == prometheus::proto::MetricType::HISTOGRAM;
+                f.get_metric().iter().map(move |m| (histogram, m))
+            })
+            .filter(|(_, m)| {
                 labels
                     .iter()
                     .all(|(k, v)| health::label_value(m, k).as_deref() == Some(*v))
             })
-            .map(|m| {
-                if m.has_histogram() {
+            .map(|(histogram, m)| {
+                if histogram {
                     m.get_histogram().get_sample_count()
                 } else {
                     m.get_counter().get_value() as u64
@@ -8114,7 +8112,7 @@ mod handler_tests {
             health::REGISTRY
                 .gather()
                 .iter()
-                .filter(|f| f.get_name() == "ohttp_request_duration_seconds")
+                .filter(|f| f.name() == "ohttp_request_duration_seconds")
                 .flat_map(|f| f.get_metric().iter())
                 .filter(|m| {
                     health::label_value(m, "network").as_deref() == Some(net)
@@ -8313,7 +8311,7 @@ mod handler_tests {
         let mut durations: Vec<(String, String)> = health::REGISTRY
             .gather()
             .into_iter()
-            .filter(|f| f.get_name() == "ohttp_request_duration_seconds")
+            .filter(|f| f.name() == "ohttp_request_duration_seconds")
             .flat_map(|f| f.get_metric().to_vec())
             .filter(|m| health::label_value(m, "network").as_deref() == Some(net))
             .map(|m| {

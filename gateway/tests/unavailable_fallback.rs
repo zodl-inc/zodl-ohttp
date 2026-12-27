@@ -687,7 +687,7 @@ fn counter(name: &str, labels: &[(&str, &str)]) -> f64 {
     zodl_ohttp_gateway::health::REGISTRY
         .gather()
         .iter()
-        .find(|f| f.get_name() == name)
+        .find(|f| f.name() == name)
         .and_then(|f| {
             f.get_metric()
                 .iter()
@@ -695,7 +695,7 @@ fn counter(name: &str, labels: &[(&str, &str)]) -> f64 {
                     labels.iter().all(|(n, v)| {
                         m.get_label()
                             .iter()
-                            .any(|l| l.get_name() == *n && l.get_value() == *v)
+                            .any(|l| l.name() == *n && l.value() == *v)
                     })
                 })
                 .map(|m| m.get_counter().get_value())
@@ -721,12 +721,12 @@ fn gauge(name: &str, network: &str) -> bool {
     zodl_ohttp_gateway::health::REGISTRY
         .gather()
         .iter()
-        .find(|f| f.get_name() == name)
+        .find(|f| f.name() == name)
         .is_some_and(|f| {
             f.get_metric().iter().any(|m| {
                 m.get_label()
                     .iter()
-                    .any(|l| l.get_name() == "network" && l.get_value() == network)
+                    .any(|l| l.name() == "network" && l.value() == network)
                     && m.get_gauge().get_value() == 1.0
             })
         })

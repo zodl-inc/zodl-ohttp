@@ -300,15 +300,13 @@ fn gauge(net: &str, name: &str, peer: &str) -> Option<f64> {
     zodl_ohttp_gateway::health::REGISTRY
         .gather()
         .iter()
-        .find(|f| f.get_name() == name)?
+        .find(|f| f.name() == name)?
         .get_metric()
         .iter()
         .find(|m| {
             let l = m.get_label();
-            l.iter()
-                .any(|l| l.get_name() == "network" && l.get_value() == net)
-                && l.iter()
-                    .any(|l| l.get_name() == "peer" && l.get_value() == peer)
+            l.iter().any(|l| l.name() == "network" && l.value() == net)
+                && l.iter().any(|l| l.name() == "peer" && l.value() == peer)
         })
         .map(|m| m.get_gauge().get_value())
 }
