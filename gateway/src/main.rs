@@ -1186,7 +1186,7 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
                 };
                 async move {
                     let resp = proxy::forward_to_backend(&st, &req).await?;
-                    Ok(bincode::serialize(&resp)?)
+                    Ok(resp.encode())
                 }
             });
         }
@@ -3925,7 +3925,7 @@ async fn handle_ohttp_request(
             .await
         {
             cache::CacheLookup::Hit(bytes) => {
-                match bincode::deserialize::<ohttp::InnerResponse>(&bytes) {
+                match ohttp::InnerResponse::decode(&bytes) {
                     Ok(mut resp) => {
                         // An entry stored before the `upstream_meta` rules is returned under them.
                         resp.headers = upstream_meta::returned_fields(resp.headers);
@@ -3963,20 +3963,14 @@ async fn handle_ohttp_request(
 
     // The cache's write path, run by the shared upstream call when the response ends cleanly.
     let on_complete: Option<singleflight::OnComplete> = match (state.cache.clone(), cache_miss) {
-        (Some(cache), Some(ticket)) => {
-            let path = inner_request.path.clone();
-            Some(rpc_cache::on_answer(
-                ticket,
-                move |ticket, resp: ohttp::InnerResponse| {
-                    tokio::spawn(async move {
-                        match bincode::serialize(&resp) {
-                            Ok(bytes) => cache.store(ticket, &bytes).await,
-                            Err(e) => warn!(path, error = %e, "cache serialization error"),
-                        }
-                    });
-                },
-            ))
-        }
+        (Some(cache), Some(ticket)) => Some(rpc_cache::on_answer(
+            ticket,
+            move |ticket, resp: ohttp::InnerResponse| {
+                tokio::spawn(async move {
+                    cache.store(ticket, &resp.encode()).await;
+                });
+            },
+        )),
         _ => None,
     };
 
@@ -7704,9 +7698,7 @@ mod handler_tests {
             ],
             body: body.to_vec(),
         };
-        cache
-            .store(ticket, &bincode::serialize(&legacy).unwrap())
-            .await;
+        cache.store(ticket, &legacy.encode()).await;
     }
 
     /// A `GetTreeState` by a random block hash (cached as it is, no chain needed): the gRPC

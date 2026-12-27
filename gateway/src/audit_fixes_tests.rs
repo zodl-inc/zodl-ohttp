@@ -143,13 +143,19 @@ mod cache_storage {
             json_bytes.len() as f64 / body.len() as f64
         );
 
-        // After fix: use bincode or raw bytes (no inflation)
-        let bincode_bytes = bincode::serialize(&body).unwrap();
+        // After fix: the stored form carries the body as raw bytes (no inflation)
+        let len = body.len();
+        let stored = crate::ohttp::InnerResponse {
+            status: 200,
+            headers: vec![],
+            body,
+        }
+        .encode();
         assert!(
-            bincode_bytes.len() < ((body.len() as f64 * 1.1) as usize),
-            "Bincode should be close to original size: {} bytes -> {} bytes",
-            body.len(),
-            bincode_bytes.len()
+            stored.len() < ((len as f64 * 1.1) as usize),
+            "The stored form should be close to the body's size: {} bytes -> {} bytes",
+            len,
+            stored.len()
         );
     }
 }

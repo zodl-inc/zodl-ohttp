@@ -465,12 +465,11 @@ impl Inner {
             rpc_cache::on_answer(miss, move |miss, resp: crate::ohttp::InnerResponse| {
                 tokio::spawn(async move {
                     let size = resp.body.len();
-                    if let Ok(bytes) = bincode::serialize(&resp) {
-                        let rpc = miss.rpc.clone();
-                        if rpc_cache::should_admit(&bytes, true) {
-                            rpc_cache::store(&*store, &network, miss, &bytes).await;
-                            crate::health::record_cache_request(&network, &rpc, "prefetched");
-                        }
+                    let bytes = resp.encode();
+                    let rpc = miss.rpc.clone();
+                    if rpc_cache::should_admit(&bytes, true) {
+                        rpc_cache::store(&*store, &network, miss, &bytes).await;
+                        crate::health::record_cache_request(&network, &rpc, "prefetched");
                     }
                     let _ = tx.send(size);
                 });
@@ -1042,7 +1041,7 @@ mod tests {
             headers: vec![("grpc-status".to_string(), "0".to_string())],
             body: grpc_frame(&[0x38, 0x80, 0x07]),
         };
-        r.store.put(&key, bincode::serialize(&lagging).unwrap());
+        r.store.put(&key, lagging.encode());
         // Nothing poisoned: the next run (or a Client) caches the right answer.
         r.lwd.tip_height.store(1000, Ordering::SeqCst);
         r.prefetch.run(&r.tip).await;

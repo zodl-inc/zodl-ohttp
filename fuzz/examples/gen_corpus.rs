@@ -252,6 +252,32 @@ fn main() {
     grpc.push(cat(&[3], &frames[0][..frames[0].len() - 1]));
     write(dir, "gateway_grpc_frames", &grpc);
 
+    let stored = |status: u16, headers: &[(&str, &str)], body: &[u8]| {
+        zodl_ohttp_gateway::ohttp::InnerResponse {
+            status,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: body.to_vec(),
+        }
+        .encode()
+    };
+    write(
+        dir,
+        "gateway_stored_response",
+        &[
+            stored(200, &[("grpc-status", "0")], &frames[0]),
+            stored(
+                200,
+                &[("content-type", "application/grpc"), ("grpc-status", "0")],
+                &frames.concat(),
+            ),
+            stored(503, &[], &[]),
+            cat(&stored(200, &[("grpc-status", "5")], b""), &[0xff]),
+        ],
+    );
+
     write(
         dir,
         "gateway_outer_headers",

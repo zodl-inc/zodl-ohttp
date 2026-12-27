@@ -292,7 +292,7 @@ impl ThirdParty {
 
     async fn cached(&self, cache: &ResponseCache, key: &str) -> Option<InnerResponse> {
         let bytes = cache.get_third_party(key).await?;
-        match bincode::deserialize::<InnerResponse>(&bytes) {
+        match InnerResponse::decode(&bytes) {
             // An entry stored before the `upstream_meta` rules is returned under them.
             Ok(mut r) => {
                 r.headers = crate::upstream_meta::returned_fields(r.headers);
@@ -353,10 +353,7 @@ impl ThirdParty {
                 match fetch().await {
                     Ok(resp) => {
                         if resp.status == 200 && method.eq_ignore_ascii_case("GET") {
-                            match bincode::serialize(&resp) {
-                                Ok(bytes) => cache.put_third_party(&key, &bytes, ttl).await,
-                                Err(e) => warn!(error = %e, "third-party answer not serialisable"),
-                            }
+                            cache.put_third_party(&key, &resp.encode(), ttl).await;
                         }
                         resp
                     }
@@ -743,9 +740,7 @@ mod tests {
             "/v1/x",
             cache.current_epoch(),
         );
-        cache
-            .put_third_party(&key, &bincode::serialize(&legacy).unwrap(), 60)
-            .await;
+        cache.put_third_party(&key, &legacy.encode(), 60).await;
         let fetch = || async { Err::<InnerResponse, _>(anyhow!("a hit: not called")) };
         let hit = tp
             .answer(

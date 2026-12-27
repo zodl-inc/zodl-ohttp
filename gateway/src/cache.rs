@@ -5080,7 +5080,7 @@ impl ResponseCache {
         if !rpc_cache::should_admit(response, true) {
             return false;
         }
-        let Ok(resp) = bincode::deserialize::<crate::ohttp::InnerResponse>(response) else {
+        let Ok(resp) = crate::ohttp::InnerResponse::decode(response) else {
             return false;
         };
         let Some(msg) = grpc_message(&resp.body) else {
@@ -6623,7 +6623,7 @@ impl ResponseCache {
     }
 
     /// Serve from cache, or call `fetch`, store and return (the collecting proxy path).
-    /// `fetch` returns a bincode `InnerResponse`.
+    /// `fetch` returns a stored `InnerResponse` (`InnerResponse::encode`).
     #[allow(clippy::too_many_arguments)]
     pub async fn get_or_fetch<F, Fut>(
         &self,
@@ -6731,7 +6731,7 @@ impl ResponseCache {
         }
     }
 
-    /// The write half: admit `response` (a bincode `InnerResponse`) under the miss ticket and
+    /// The write half: admit `response` (a stored `InnerResponse`) under the miss ticket and
     /// write it through to the pinned tier when the request was pinned.
     pub async fn store(&self, miss: CacheMiss, response: &[u8]) {
         let pinned_height = miss.pinned_height;
@@ -6799,7 +6799,7 @@ impl ResponseCache {
 /// The block a pinned `GetTreeState` answer of `height` belongs to (`TreeState.hash`, decoded
 /// from hex), if it is one.
 fn pinned_tree_state_block(response: &[u8], height: u64) -> Option<Vec<u8>> {
-    let resp = bincode::deserialize::<crate::ohttp::InnerResponse>(response).ok()?;
+    let resp = crate::ohttp::InnerResponse::decode(response).ok()?;
     let ts: TreeStateHead = prost::Message::decode(grpc_message(&resp.body)?).ok()?;
     if ts.height != height {
         return None;
@@ -11681,13 +11681,13 @@ mod tests {
             .unwrap();
 
         let path = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo";
-        let response = bincode::serialize(&crate::ohttp::InnerResponse {
+        let response = crate::ohttp::InnerResponse {
             status: 200,
             headers: vec![("grpc-status".to_string(), "0".to_string())],
             // LightdInfo { blockHeight: 100 }: an answer at the tip (tip-scoped answers must match it).
             body: vec![0, 0, 0, 0, 2, 0x38, 100],
-        })
-        .unwrap();
+        }
+        .encode();
         let sem = tokio::sync::Semaphore::new(4);
         let fetches = std::sync::atomic::AtomicUsize::new(0);
         let fetch = || async {
@@ -11750,22 +11750,22 @@ mod tests {
         let mut body = vec![0u8];
         body.extend_from_slice(&(msg.len() as u32).to_be_bytes());
         body.extend_from_slice(&msg);
-        bincode::serialize(&crate::ohttp::InnerResponse {
+        crate::ohttp::InnerResponse {
             status: 200,
             headers: vec![("grpc-status".to_string(), "0".to_string())],
             body,
-        })
-        .unwrap()
+        }
+        .encode()
     }
 
     /// A gRPC error answer with status `code` (HTTP 200, no message).
     fn grpc_error_answer(code: u32) -> Vec<u8> {
-        bincode::serialize(&crate::ohttp::InnerResponse {
+        crate::ohttp::InnerResponse {
             status: 200,
             headers: vec![("grpc-status".to_string(), code.to_string())],
             body: vec![],
-        })
-        .unwrap()
+        }
+        .encode()
     }
 
     fn unique_network(s: &str) -> String {
@@ -14496,12 +14496,12 @@ mod tests {
         let mut body = vec![0u8];
         body.extend_from_slice(&(msg.len() as u32).to_be_bytes());
         body.extend_from_slice(&msg);
-        bincode::serialize(&crate::ohttp::InnerResponse {
+        crate::ohttp::InnerResponse {
             status: 200,
             headers: vec![("grpc-status".to_string(), "0".to_string())],
             body,
-        })
-        .unwrap()
+        }
+        .encode()
     }
 
     /// The repair's pinned tier on a real store: a tree state of another block is deleted, the
@@ -14609,12 +14609,12 @@ mod tests {
         let mut body = vec![0u8];
         body.extend_from_slice(&(msg.len() as u32).to_be_bytes());
         body.extend_from_slice(&msg);
-        bincode::serialize(&crate::ohttp::InnerResponse {
+        crate::ohttp::InnerResponse {
             status: 200,
             headers: vec![("grpc-status".to_string(), "0".to_string())],
             body,
-        })
-        .unwrap()
+        }
+        .encode()
     }
 
     /// A far-away store for the repair's pinned reads: a proxy to database `db` of the test
@@ -15310,12 +15310,12 @@ mod tests {
         use crate::block_cache::grpc_frame;
         let tx_path = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction";
         let tx_body = grpc_frame(&[&[0x1a, 32][..], &[7u8; 32][..]].concat()).to_vec();
-        let tx_answer = bincode::serialize(&crate::ohttp::InnerResponse {
+        let tx_answer = crate::ohttp::InnerResponse {
             status: 200,
             headers: vec![("grpc-status".to_string(), "0".to_string())],
             body: grpc_frame(&[0x0a, 1, 0x55, 0x10, 0xee, 0x05]).to_vec(),
-        })
-        .unwrap();
+        }
+        .encode();
         let tx_key = rpc_cache::test_permanent_tx_key(&network, &tx_body);
         assert!(
             perm.set(

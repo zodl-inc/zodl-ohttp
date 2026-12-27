@@ -21,6 +21,10 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- Cached responses are read and written by the gateway's own code instead of bincode 1, which is
+  no longer maintained. The stored bytes are the same, and so is what is accepted (bytes after
+  the body are ignored, as before): every tier keeps its entries, and gateways of both versions
+  share them.
 - Final transactions without shielded parts now reach the permanent tier. The tier's unfiltered
   block lists only transactions with shielded parts, so such an answer stayed in the cache tier
   (`final_unconfirmed`). A gateway whose permanent tier takes writes now asks the light client

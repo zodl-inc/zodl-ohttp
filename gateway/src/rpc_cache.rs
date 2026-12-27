@@ -72,7 +72,7 @@
 //!   own upstream and stores it with these same checks ([`fill_hinted`]). No byte of the answer
 //!   the replica's gateway got is taken.
 //!
-//! Values are bincode `InnerResponse`s (validated ones behind a small header). The keys sit
+//! Values are stored `InnerResponse`s (`InnerResponse::encode`) (validated ones behind a small header). The keys sit
 //! under the epoch/version/policy prefix, so an epoch bump or a policy change still flushes.
 //! The Redis plumbing (connections, pinned tier, replay, epoch) is `cache::ResponseCache`,
 //! which implements the [`CacheStore`] this module works against.
@@ -243,7 +243,7 @@ pub struct CacheMiss {
 
 pub enum CacheLookup {
     Bypass,
-    /// A bincode-serialized `InnerResponse`.
+    /// A stored `InnerResponse` (`InnerResponse::encode`).
     Hit(Vec<u8>),
     Miss(CacheMiss),
 }
@@ -390,13 +390,13 @@ pub fn decode_validated(value: &[u8]) -> Option<(u64, &[u8], &[u8])> {
     Some((height, hash, payload))
 }
 
-/// Whether `response` (bincode `InnerResponse`) is a success worth caching: status 200,
+/// Whether `response` (a stored `InnerResponse`) is a success worth caching: status 200,
 /// `grpc-status 0` for gRPC, at most [`MAX_CACHEABLE_SIZE`] bytes.
 pub fn should_admit(response_bytes: &[u8], is_grpc: bool) -> bool {
     if response_bytes.len() > MAX_CACHEABLE_SIZE {
         return false;
     }
-    match bincode::deserialize::<InnerResponse>(response_bytes) {
+    match InnerResponse::decode(response_bytes) {
         Ok(resp) => {
             if resp.status != 200 {
                 return false;
@@ -461,12 +461,11 @@ fn checks_tip(rpc: &str) -> bool {
     matches!(rpc, "GetLightdInfo" | "GetLatestTreeState")
 }
 
-/// Whether a stored tip-scoped entry `value` (bincode `InnerResponse`) of the RPC at `path` may
+/// Whether a stored tip-scoped entry `value` (a stored `InnerResponse`) of the RPC at `path` may
 /// be served for `tip`: always for answers without a chain position, else [`matches_tip`].
 pub fn tip_scoped_entry_matches(path: &str, value: &[u8], tip: &Tip) -> bool {
     let rpc = path.rsplit('/').next().unwrap_or("");
-    !checks_tip(rpc)
-        || bincode::deserialize::<InnerResponse>(value).is_ok_and(|r| matches_tip(rpc, &r, tip))
+    !checks_tip(rpc) || InnerResponse::decode(value).is_ok_and(|r| matches_tip(rpc, &r, tip))
 }
 
 /// How a stored validated entry (`encode_validated`) stands against the index and `tip`; None
@@ -805,7 +804,7 @@ async fn permanent_lookup(
     {
         return None;
     }
-    let positioned = bincode::deserialize::<InnerResponse>(payload)
+    let positioned = InnerResponse::decode(payload)
         .ok()
         .and_then(|r| chain_position(HashSource::Index, &r))
         .is_some_and(|(h, _)| h == height);
@@ -910,7 +909,7 @@ impl PermanentPut {
     }
 }
 
-/// Write the `GetTransaction` answer `response` (bincode `InnerResponse`, as the backend sent it)
+/// Write the `GetTransaction` answer `response` (a stored `InnerResponse`, as the backend sent it)
 /// mined at `height` to the permanent tier under `p` when it is final against a fresh tip, at or
 /// above the tier's floor, the tier takes writes, the tier's block at that height (unfiltered
 /// pool) lists the requested txid, the index names that block (or, with no index entry, the
@@ -1433,9 +1432,7 @@ pub async fn fill_hinted(
     else {
         return "fetch_failed";
     };
-    let Ok(bytes) = bincode::serialize(&resp) else {
-        return "error";
-    };
+    let bytes = resp.encode();
     // Not a success (an error status of the server): nothing was learnt about the transaction.
     if !should_admit(&bytes, true) {
         return "fetch_failed";
@@ -1501,7 +1498,7 @@ impl std::fmt::Debug for FinalTxHint {
     }
 }
 
-/// Store `response` (bincode `InnerResponse`) under the miss ticket. A final transaction the
+/// Store `response` (a stored `InnerResponse`) under the miss ticket. A final transaction the
 /// permanent tier did not take because it is a read-only replica is returned, so that the
 /// gateway at the hub can store it ([`fill_hinted`]).
 pub async fn store(
@@ -1579,7 +1576,7 @@ async fn store_cache_tier(
     let value: Vec<u8> = match miss.validate {
         None => response.to_vec(),
         Some(source) => {
-            let resp = bincode::deserialize::<InnerResponse>(response).ok()?;
+            let resp = InnerResponse::decode(response).ok()?;
             let Some((height, mut hash)) = chain_position(source, &resp) else {
                 debug!(
                     path,
@@ -1665,12 +1662,12 @@ mod tests {
     #[test]
     fn only_grpc_status_0_is_admitted() {
         let answer = |status: &str| {
-            bincode::serialize(&InnerResponse {
+            InnerResponse {
                 status: 200,
                 headers: vec![("grpc-status".to_string(), status.to_string())],
                 body: frame(b"x"),
-            })
-            .unwrap()
+            }
+            .encode()
         };
         assert!(should_admit(&answer("0"), true));
         assert!(!should_admit(&answer("00"), true));
@@ -1678,15 +1675,15 @@ mod tests {
     }
 
     fn ok_response(body: Vec<u8>) -> Vec<u8> {
-        bincode::serialize(&InnerResponse {
+        InnerResponse {
             status: 200,
             headers: vec![
                 ("content-type".to_string(), CT.to_string()),
                 ("grpc-status".to_string(), "0".to_string()),
             ],
             body,
-        })
-        .unwrap()
+        }
+        .encode()
     }
 
     #[derive(Clone, PartialEq, prost::Message)]
@@ -1971,12 +1968,12 @@ mod tests {
         assert_eq!(lookup_hit(&s, &p, &req_h).await, resp);
         // A failed response is never stored.
         let miss = lookup_miss(&s, &p, &grpc_block_id(901, &[])).await;
-        let failed = bincode::serialize(&InnerResponse {
+        let failed = InnerResponse {
             status: 200,
             headers: vec![("grpc-status".to_string(), "5".to_string())],
             body: vec![],
-        })
-        .unwrap();
+        }
+        .encode();
         store(&*s, "testnet", miss, &failed).await;
         assert!(s
             .get(&format!("{}treestate:901", s.key_prefix(42)))
@@ -2246,13 +2243,7 @@ mod tests {
         let store_ = s.clone();
         let on_complete: OnComplete = on_answer(ticket, move |ticket, resp| {
             tokio::spawn(async move {
-                store(
-                    &*store_,
-                    "testnet-flights",
-                    ticket,
-                    &bincode::serialize(&resp).unwrap(),
-                )
-                .await;
+                store(&*store_, "testnet-flights", ticket, &resp.encode()).await;
                 let _ = done.send(());
             });
         });
@@ -2373,7 +2364,7 @@ mod permanent_tx_tests {
 
     /// The backend's answer for a transaction mined at `height`.
     fn answer(height: u64) -> Vec<u8> {
-        bincode::serialize(&InnerResponse {
+        InnerResponse {
             status: 200,
             headers: vec![
                 ("content-type".to_string(), CT.to_string()),
@@ -2386,8 +2377,8 @@ mod permanent_tx_tests {
                 }
                 .encode_to_vec(),
             ),
-        })
-        .unwrap()
+        }
+        .encode()
     }
 
     fn block_hash(height: u64, fork: u8) -> Vec<u8> {

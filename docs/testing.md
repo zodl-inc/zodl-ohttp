@@ -93,6 +93,7 @@ lightwalletd or a third-party backend:
 | `gateway_chunked_request` | chunked Encapsulated Requests |
 | `gateway_inner_request` | Binary HTTP inner requests |
 | `gateway_grpc_frames` | gRPC frames from upstream |
+| `gateway_stored_response` | cached responses as read back from a store (`InnerResponse::decode`) |
 | `gateway_outer_headers` | outer request headers |
 | `gateway_dynamic_hosts` | dynamic host source documents |
 | `gateway_config_equivalence` | policy environments: the configuration file export round trip |
