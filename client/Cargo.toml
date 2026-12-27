@@ -233,3 +233,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.block-buffer]
 opt-level = 3
+# The Ed25519 key checks (a scalar multiplication per signer check) in the tests that open many
+# envelopes (`tests/no_panics.rs`).
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
