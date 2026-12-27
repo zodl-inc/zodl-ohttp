@@ -25,7 +25,7 @@ sha2 = "0.10"
 zeroize = "1"
 # The wallet's signature of a coinbase session request: secp256k1 ECDSA public key recovery
 # (k256) and the HASH160 of the recovered key (RIPEMD-160 of its SHA-256).
-k256 = { version = "0.13", default-features = false, features = ["ecdsa"], optional = true }
+k256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
 ripemd = { version = "0.1", optional = true }
 
 [features]

@@ -215,7 +215,7 @@ fn sign(key: &[u8; 32], address: &str, timestamp: u64) -> String {
     use zodl_ohttp_integrations::coinbase::signature;
     let key = k256::ecdsa::SigningKey::from_slice(key).unwrap();
     let digest = signature::message_hash(signature::message(address, timestamp).as_bytes());
-    let (sig, recovery) = key.sign_prehash_recoverable(&digest).unwrap();
+    let (sig, recovery) = key.sign_prehash_recoverable(&digest);
     let mut bytes = vec![31 + recovery.to_byte()];
     bytes.extend_from_slice(&sig.to_bytes());
     base64::engine::general_purpose::STANDARD.encode(bytes)

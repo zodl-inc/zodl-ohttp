@@ -191,7 +191,7 @@ tokio = { version = "1.42", features = ["full", "test-util"] }
 # (a test-only feature: the gateway itself only opens requests).
 hpke = { version = "=0.15.2", default-features = false, features = ["getrandom"] }
 # The wallet's signature of a coinbase session request in the tests (the integrations' k256).
-k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+k256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 # The benchmarks of the two suites (`benches/`), classic against hybrid.
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
 # A second, independent implementation of the hybrid suite for the interoperability tests
