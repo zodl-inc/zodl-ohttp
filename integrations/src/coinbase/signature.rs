@@ -33,7 +33,9 @@
 //! order (a malleated copy of a valid signature): signers produce the low form.
 
 use base64::Engine;
+use k256::ecdsa::signature::hazmat::PrehashVerifier;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+use k256::elliptic_curve::scalar::IsHigh;
 use ripemd::Ripemd160;
 use sha2::{Digest, Sha256};
 
@@ -130,8 +132,7 @@ pub fn verify(address: &str, timestamp: u64, signature: &str) -> Result<(), Sign
     let compressed = header >= 31;
     let recovery = RecoveryId::from_byte((header - 27) & 3).ok_or(SignatureError::Header)?;
     let sig = Signature::from_slice(&bytes[1..]).map_err(|_| SignatureError::Scalars)?;
-    // `normalize_s` gives the low form of a high `s` only.
-    if sig.normalize_s().is_some() {
+    if bool::from(sig.s().is_high()) {
         return Err(SignatureError::HighS);
     }
     let payload = base58check(address).ok_or(SignatureError::Address)?;
@@ -142,7 +143,11 @@ pub fn verify(address: &str, timestamp: u64, signature: &str) -> Result<(), Sign
     let digest = message_hash(message(address, timestamp).as_bytes());
     let key = VerifyingKey::recover_from_prehash(&digest, &sig, recovery)
         .map_err(|_| SignatureError::Recovery)?;
-    let encoded = key.to_encoded_point(compressed);
+    // Defence in depth: the recovered key must verify the signature (key recovery itself does
+    // not check it).
+    key.verify_prehash(&digest, &sig)
+        .map_err(|_| SignatureError::Recovery)?;
+    let encoded = key.to_sec1_point(compressed);
     if hash160(encoded.as_bytes()) == *hash {
         Ok(())
     } else {
@@ -154,7 +159,6 @@ pub fn verify(address: &str, timestamp: u64, signature: &str) -> Result<(), Sign
 mod tests {
     use super::*;
     use k256::ecdsa::SigningKey;
-    use k256::elliptic_curve::scalar::IsHigh;
 
     /// The published test vector (a key made for it; see CONFIG.md).
     pub(crate) const VECTOR_KEY: &str =
@@ -189,7 +193,7 @@ mod tests {
 
     /// The base58check P2PKH address of `key` in the encoding `compressed` says.
     fn address(key: &SigningKey, compressed: bool) -> String {
-        let point = key.verifying_key().to_encoded_point(compressed);
+        let point = key.verifying_key().to_sec1_point(compressed);
         let mut data = [ZCASH_MAINNET_P2PKH, &hash160(point.as_bytes())].concat();
         let check = Sha256::digest(Sha256::digest(&data));
         data.extend_from_slice(&check[..4]);
@@ -222,7 +226,7 @@ mod tests {
     /// `compressed`.
     fn sign_bytes(key: &SigningKey, address: &str, timestamp: u64, compressed: bool) -> [u8; 65] {
         let digest = message_hash(message(address, timestamp).as_bytes());
-        let (sig, recovery) = key.sign_prehash_recoverable(&digest).unwrap();
+        let (sig, recovery) = key.sign_prehash_recoverable(&digest);
         let mut out = [0u8; 65];
         out[0] = 27 + recovery.to_byte() + if compressed { 4 } else { 0 };
         out[1..].copy_from_slice(&sig.to_bytes());
@@ -243,7 +247,7 @@ mod tests {
     fn the_published_vector() {
         let k = key(VECTOR_KEY);
         assert_eq!(
-            k.verifying_key().to_encoded_point(true).as_bytes(),
+            k.verifying_key().to_sec1_point(true).as_bytes(),
             hex(VECTOR_PUBLIC_KEY).as_slice()
         );
         assert_eq!(address(&k, true), VECTOR_ADDRESS);
@@ -419,15 +423,28 @@ mod tests {
         let bytes = sign_bytes(&key(VECTOR_KEY), VECTOR_ADDRESS, VECTOR_TIMESTAMP, true);
         let sig = Signature::from_slice(&bytes[1..]).unwrap();
         assert!(!bool::from(sig.s().is_high()));
+        // The low-S original is accepted.
+        assert_eq!(
+            verify(VECTOR_ADDRESS, VECTOR_TIMESTAMP, &b64(&bytes)),
+            Ok(())
+        );
         // (r, n - s) with the other y parity is the same signature, malleated: its low form is
-        // exactly the original, whose own header recovers the vector key.
+        // exactly the original.
         let s: k256::Scalar = *sig.s().as_ref();
         let mut malleated = bytes;
         malleated[0] = other_parity(bytes[0]);
         malleated[33..].copy_from_slice(&(-s).to_bytes());
         let high = Signature::from_slice(&malleated[1..]).unwrap();
         assert!(bool::from(high.s().is_high()));
-        assert_eq!(high.normalize_s(), Some(sig));
+        assert_eq!(high.normalize_s(), sig);
+        // The high-S copy is refused with this stable error, by the explicit check before
+        // recovery, whatever the curve library's recovery or verification does with a high s.
+        assert_eq!(
+            verify(VECTOR_ADDRESS, VECTOR_TIMESTAMP, &b64(&malleated)),
+            Err(SignatureError::HighS)
+        );
+        // The original's own header recovers the vector key, and that key verifies the
+        // signature over this message's hash, and not over another's.
         let digest = message_hash(message(VECTOR_ADDRESS, VECTOR_TIMESTAMP).as_bytes());
         let recovered = VerifyingKey::recover_from_prehash(
             &digest,
@@ -436,12 +453,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&recovered, key(VECTOR_KEY).verifying_key());
-        // The explicit low-S check is defence in depth: whatever the curve library's own
-        // verification does with a high s, the answer is this stable error, before recovery.
-        assert_eq!(
-            verify(VECTOR_ADDRESS, VECTOR_TIMESTAMP, &b64(&malleated)),
-            Err(SignatureError::HighS)
-        );
+        assert!(recovered.verify_prehash(&digest, &sig).is_ok());
+        let other = message_hash(message(VECTOR_ADDRESS, VECTOR_TIMESTAMP + 1).as_bytes());
+        assert!(recovered.verify_prehash(&other, &sig).is_err());
     }
 
     #[test]

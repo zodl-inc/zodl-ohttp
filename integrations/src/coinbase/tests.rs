@@ -106,7 +106,7 @@ fn req<'a>(method: &'a str, path: &'a str, body: &'a [u8]) -> RequestView<'a> {
 fn sign(key: &[u8; 32], address: &str, timestamp: u64) -> String {
     let key = k256::ecdsa::SigningKey::from_slice(key).unwrap();
     let digest = signature::message_hash(signature::message(address, timestamp).as_bytes());
-    let (sig, recovery) = key.sign_prehash_recoverable(&digest).unwrap();
+    let (sig, recovery) = key.sign_prehash_recoverable(&digest);
     let mut bytes = vec![31 + recovery.to_byte()];
     bytes.extend_from_slice(&sig.to_bytes());
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -624,7 +624,7 @@ fn a_session_request_is_signed_by_the_key_of_its_address() {
     const T1_UNCOMPRESSED: &str = "t1cJfqUTpZiKZ2r7vLUgQFhuj1yAmtcoDhE";
     let key = k256::ecdsa::SigningKey::from_slice(&T1_KEY).unwrap();
     let digest = signature::message_hash(signature::message(T1_UNCOMPRESSED, NOW).as_bytes());
-    let (sig, recovery) = key.sign_prehash_recoverable(&digest).unwrap();
+    let (sig, recovery) = key.sign_prehash_recoverable(&digest);
     let mut own = vec![27 + recovery.to_byte()];
     own.extend_from_slice(&sig.to_bytes());
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
