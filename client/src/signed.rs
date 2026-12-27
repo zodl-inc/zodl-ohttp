@@ -166,12 +166,60 @@ pub enum Base64Decoding {
 pub enum SignatureCheck {
     /// `verify_strict`: also refuses a weak (small-order) key or signature point.
     Strict,
-    /// RFC 8032 verification, as `ed25519-dalek`'s `verify`, BouncyCastle and CryptoKit do.
+    /// RFC 8032 verification, as `ed25519-dalek`'s `verify`, BouncyCastle and CryptoKit do. It
+    /// relies on an honestly generated key, from any Ed25519 key generation (a library, a KMS, an
+    /// HSM); for a small-order key it accepts forgeries. The crate refuses every other key before
+    /// any signature is checked: the signer passed to [`verify_signed_config_with`],
+    /// [`crate::open_signed_config`] and `Client::new`, the keys of [`crate::OhttpConfig`] (the
+    /// relay weights checks take no key of their own, they use its relay weights key) and those of
+    /// `EnvelopeV2Keys`.
     Standard,
 }
 
+/// Why `key` cannot be a signer or relay weights key, or `None`. An honestly generated key passes
+/// every check, whatever generated it (this crate, another Ed25519 library, a KMS or an HSM: the
+/// base point times a scalar is in the prime-order subgroup, encoded canonically); refused are a
+/// small-order point (for which forgeries are easy under the standard check), a non-canonical
+/// encoding of a point (bytes that are not the point's own encoding), and a point with a
+/// small-order component (not in the prime-order subgroup). The text completes "the key ...".
+pub(crate) fn ed25519_key_defect(key: &VerifyingKey) -> Option<&'static str> {
+    // A key verified again (the configured signer of every envelope) is not checked again: the
+    // last key that passed, on this thread, is kept. Only a key that passed is kept, so a
+    // defective key is refused every time; the same bytes decode to the same point.
+    if LAST_GOOD_KEY.with(|last| last.get() == Some(*key.as_bytes())) {
+        return None;
+    }
+    let defect = key_defect_of(key);
+    if defect.is_none() {
+        LAST_GOOD_KEY.with(|last| last.set(Some(*key.as_bytes())));
+    }
+    defect
+}
+
+thread_local! {
+    /// The last key [`ed25519_key_defect`] found no defect in, on this thread.
+    static LAST_GOOD_KEY: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`ed25519_key_defect`] without the memory of the last good key.
+fn key_defect_of(key: &VerifyingKey) -> Option<&'static str> {
+    let point = key.to_edwards();
+    if key.is_weak() {
+        Some("is a weak (small-order) Ed25519 public key")
+    } else if point.compress().as_bytes() != key.as_bytes() {
+        Some("is a non-canonical encoding of an Ed25519 public key")
+    } else if !point.is_torsion_free() {
+        Some("is an Ed25519 public key with a small-order component")
+    } else {
+        None
+    }
+}
+
 /// The rules [`verify_signed_config`] applies beyond the signature. Where the three wallet
-/// clients differed when this was written, each has a preset ([`crate::ClientProfile`]).
+/// clients differed when this was written, each has a preset ([`crate::ClientProfile`]). Every
+/// preset differs from the native verifier it follows in one way: the signer is refused when no
+/// Ed25519 key generation yields it (small order, a non-canonical encoding, a small-order
+/// component), under every signature check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignedConfigPolicy {
     /// Seconds of clock skew allowed on both ends of the validity window.
@@ -268,7 +316,9 @@ pub struct SignedKeys {
 
 /// The key configurations in the envelope `json`, once it is checked: version 1, signed for
 /// `network` by `signer`, valid at `now` (Unix seconds), for a day at most and ending at most
-/// a day from now. The rules are [`SignedConfigPolicy::LIBRARY`].
+/// a day from now. The rules are [`SignedConfigPolicy::LIBRARY`]. A `signer` that no honest key
+/// generation yields (small order, a non-canonical encoding, a small-order component) is
+/// refused with [`Error::KeyConfig`] before the envelope is read.
 pub fn open_signed_config(
     json: &[u8],
     network: &str,
@@ -297,7 +347,8 @@ pub fn verify_signed_config(
 ) -> Result<SignedKeys, Error> {
     let config = networks.require(network)?;
     let keys =
-        verify_signed_config_with(json, network.as_str(), config.signing_pubkey(), now, policy)?;
+        // The configured key was checked when the configuration was built (`OhttpConfig::new`).
+        verify_signed_config_unchecked(json, network.as_str(), config.signing_pubkey(), now, policy)?;
     // The relay weights block the envelope may carry: taken when it checks out, else ignored.
     // Either way the key configuration stands.
     let _ = crate::weights::take_from_envelope(config, json, network, now, policy.signature);
@@ -305,8 +356,25 @@ pub fn verify_signed_config(
 }
 
 /// [`verify_signed_config`] against a `signer` of the caller's choosing, for tests that sign
-/// with a key of their own.
+/// with a key of their own. The `signer` is refused as [`open_signed_config`] refuses it, under
+/// every policy.
 pub fn verify_signed_config_with(
+    json: &[u8],
+    network: &str,
+    signer: &VerifyingKey,
+    now: u64,
+    policy: &SignedConfigPolicy,
+) -> Result<SignedKeys, Error> {
+    // Under every policy: the standard check accepts forgeries for some such keys.
+    if let Some(why) = ed25519_key_defect(signer) {
+        return Err(Error::KeyConfig(format!("signer {why}")));
+    }
+    verify_signed_config_unchecked(json, network, signer, now, policy)
+}
+
+/// [`verify_signed_config_with`] for a `signer` already checked by [`ed25519_key_defect`] (the
+/// key of an [`OhttpConfig`](crate::OhttpConfig), checked when it was built).
+fn verify_signed_config_unchecked(
     json: &[u8],
     network: &str,
     signer: &VerifyingKey,
@@ -480,6 +548,39 @@ pub(crate) fn top_level_keys(json: &[u8]) -> Result<Vec<String>, serde_json::Err
 mod tests {
     use super::*;
 
+    /// The memory of the last good key never lets a defective key through, whatever came before
+    /// it, and gives the same answer as the full check.
+    #[test]
+    fn the_last_good_key_memory_never_admits_a_defective_key() {
+        let key = |hex: &str| {
+            VerifyingKey::from_bytes(&hex::decode(hex).unwrap().try_into().unwrap()).unwrap()
+        };
+        let good = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let other = ed25519_dalek::SigningKey::from_bytes(&[8; 32]).verifying_key();
+        let bad = [
+            key("0100000000000000000000000000000000000000000000000000000000000000"),
+            key("f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+            key("f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43"),
+        ];
+        for round in 0..3 {
+            assert_eq!(ed25519_key_defect(&good), None, "{round}");
+            assert_eq!(ed25519_key_defect(&good), None, "{round}");
+            for b in &bad {
+                // Right after a good key, twice, and right after itself.
+                assert_eq!(ed25519_key_defect(b), key_defect_of(b));
+                assert!(ed25519_key_defect(b).is_some());
+                assert!(ed25519_key_defect(b).is_some());
+                assert_eq!(ed25519_key_defect(&other), None);
+                assert!(ed25519_key_defect(b).is_some());
+            }
+            // A refused key leaves the memory as it was: the good key is still taken.
+            assert_eq!(
+                LAST_GOOD_KEY.with(|last| last.get()),
+                Some(*other.as_bytes())
+            );
+        }
+    }
+
     /// `docs/signed-configs-test-vector.json`, as the crate ships it (`tests/workspace.rs` checks
     /// that the two are the same).
     const VECTOR: &str = include_str!("../testdata/signed-configs-test-vector.json");
@@ -627,6 +728,44 @@ mod tests {
             else {
                 panic!("an envelope opened under a key not configured for it");
             };
+        }
+    }
+
+    /// The configured key skips the key check (it was checked when the configuration was built);
+    /// the result is the same as through the checking entry, under every policy, for the vector
+    /// and a tampered copy of it.
+    #[test]
+    fn the_configured_path_equals_the_checking_path() {
+        let v = vector();
+        let mut tampered = BASE64.decode(&v.signature_base64).unwrap();
+        tampered[0] ^= 1;
+        let network = Network::from_name(&v.network).unwrap();
+        let config = crate::OhttpConfig::new(crate::OhttpConfigParams {
+            gateway_host: "ohttp-gateway-testnet.example",
+            relay_url: "https://relay-testnet.example/relay",
+            keys_dns_name: "testnet.ohttp-keys.example",
+            signing_pubkey: &v.public_key_hex,
+        })
+        .unwrap();
+        let networks = OhttpNetworks::new(None, Some(config)).unwrap();
+        for json in [
+            envelope(&v, &v.network, &v.signature_base64),
+            envelope(&v, &v.network, &BASE64.encode(tampered.as_slice())),
+        ] {
+            for policy in [
+                SignedConfigPolicy::LIBRARY,
+                SignedConfigPolicy::ANDROID,
+                SignedConfigPolicy::IOS,
+                SignedConfigPolicy::SLIPSTREAM,
+            ] {
+                for now in [v.not_before + 60, 0, u64::MAX] {
+                    let configured = verify_signed_config(&networks, &json, network, now, &policy);
+                    let direct =
+                        verify_signed_config_with(&json, &v.network, &signer(&v), now, &policy);
+                    assert_eq!(configured.as_ref().ok(), direct.as_ref().ok());
+                    assert_eq!(configured.is_ok(), direct.is_ok());
+                }
+            }
         }
     }
 }

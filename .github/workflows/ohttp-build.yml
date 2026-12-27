@@ -120,7 +120,12 @@ jobs:
           bash scripts/check-pq-pins.sh --signer gateway/Cargo.lock fuzz/Cargo.lock
           # The crate the client verifies version 2 relay weights objects with.
           bash scripts/check-pq-pins.sh --relay-weights-v2 client/Cargo.lock
+          # The integrations have no suite: the rows of the table they share (sha2, digest, ...).
+          bash scripts/check-pq-pins.sh --envelope-v2 --signer --relay-weights-v2 --only-file=scripts/pq-pins-integrations.txt integrations/Cargo.lock
           bash scripts/check-pq-pins-test.sh
+          # curve25519-dalek 5.1.0 or later (RUSTSEC-2026-0620) from crates.io, in every lock file.
+          bash scripts/check-curve25519-floor.sh --tracked
+          bash scripts/check-curve25519-floor-test.sh
 
       # The SLH-DSA known-answer vectors of the client's and the gateway's tests: re-extracted
       # from NIST's ACVP files at the pinned commit (each checked against its SHA-256) and
@@ -260,6 +265,7 @@ jobs:
           # (docs/pq-pins.md): pinned exactly in the manifest, checked in the lock file cargo
           # package wrote.
           bash "$GITHUB_WORKSPACE/scripts/check-pq-pins.sh" --envelope-v2 --relay-weights-v2 Cargo.lock
+          bash "$GITHUB_WORKSPACE/scripts/check-curve25519-floor.sh" Cargo.lock
           test "$(cargo tree --locked -e normal -i hpke | sed -n 1p)" = 'hpke v0.15.2'
           # The lock file cargo package wrote for the crate (dev-dependency on the gateway
           # stripped): the published crate's tests run on exactly the versions it resolved.
@@ -285,12 +291,14 @@ jobs:
           export RUSTUP_TOOLCHAIN
           cargo generate-lockfile
           bash "$GITHUB_WORKSPACE/scripts/check-pq-pins.sh" Cargo.lock
+          bash "$GITHUB_WORKSPACE/scripts/check-curve25519-floor.sh" Cargo.lock
           cargo check --locked
           # With the version 2 envelope (feature unstable-anti-rollback): its crates too.
           sed -i 's/default-features = false }/default-features = false, features = ["unstable-anti-rollback"] }/' Cargo.toml
           rm Cargo.lock
           cargo generate-lockfile
           bash "$GITHUB_WORKSPACE/scripts/check-pq-pins.sh" --envelope-v2 Cargo.lock
+          bash "$GITHUB_WORKSPACE/scripts/check-curve25519-floor.sh" Cargo.lock
           cargo check --locked
 
       - name: Build and test e2e-client

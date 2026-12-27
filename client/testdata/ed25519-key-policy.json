@@ -1,0 +1,45 @@
+{
+ "description": "The Ed25519 public-key policy shared by the client (signer and relay weights keys: client/tests/key_checks.rs) and the gateway (dynamic host source signature keys: gateway/src/dynamic_hosts_tests.rs): a key is taken only when it is what Ed25519 key generation yields. Each entry: the key (64 hex digits) and the reason it is refused (a text both components' messages contain), or null when it is taken; \"not a point\" means VerifyingKey::from_bytes refuses it. The checks run in this order: decoding, small order, canonical encoding, small-order component.",
+ "keys": [
+  {
+   "name": "the Ed25519 base point",
+   "key": "5866666666666666666666666666666666666666666666666666666666666666",
+   "refused": null
+  },
+  {
+   "name": "the public key of the seed [7; 32]",
+   "key": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+   "refused": null
+  },
+  {
+   "name": "the identity point",
+   "key": "0100000000000000000000000000000000000000000000000000000000000000",
+   "refused": "weak (small-order)"
+  },
+  {
+   "name": "a small-order point (ed25519-speccheck case 0's key)",
+   "key": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+   "refused": "weak (small-order)"
+  },
+  {
+   "name": "y = p + 1, a non-canonical encoding of the identity: small order is reported first",
+   "key": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+   "refused": "weak (small-order)"
+  },
+  {
+   "name": "y = p + 3, a non-canonical encoding of a point with a small-order component",
+   "key": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+   "refused": "non-canonical encoding"
+  },
+  {
+   "name": "a canonical point with a small-order component (ed25519-speccheck case 2's key)",
+   "key": "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43",
+   "refused": "small-order component"
+  },
+  {
+   "name": "not a point on the curve",
+   "key": "0200000000000000000000000000000000000000000000000000000000000000",
+   "refused": "not a point"
+  }
+ ]
+}

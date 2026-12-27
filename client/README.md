@@ -69,3 +69,7 @@ interact with it over a network.
 Commercial licenses are available, see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md). No App
 Store distribution permission is granted to AGPL licensees, see
 [LICENSE-EXCEPTIONS.md](LICENSE-EXCEPTIONS.md).
+
+The test vectors in `tests/vectors/ed25519-speccheck.json` come from
+[ed25519-speccheck](https://github.com/novifinancial/ed25519-speccheck) under the Apache License
+2.0; see [NOTICE](NOTICE).

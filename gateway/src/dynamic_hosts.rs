@@ -2357,9 +2357,13 @@ fn parse_source(raw: RawSource, insecure_source_urls: bool) -> Result<SourceConf
                             "Invalid DYNAMIC_HOST_SOURCES '{name}': signature_keys entries are base64 Ed25519 public keys (32 bytes)"
                         )
                     })?;
-                keys.push(ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| {
+                let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| {
                     anyhow!("Invalid DYNAMIC_HOST_SOURCES '{name}': signature_keys entry is not an Ed25519 public key")
-                })?);
+                })?;
+                if let Some(why) = key_defect(&key) {
+                    bail!("Invalid DYNAMIC_HOST_SOURCES '{name}': signature_keys entry {why}");
+                }
+                keys.push(key);
             }
             Some(SignatureConfig { url, keys })
         }
@@ -2565,6 +2569,24 @@ impl ClassifyText for serde_json::Error {
             serde_json::error::Category::Data => "unexpected data",
             serde_json::error::Category::Eof => "unexpected end",
         }
+    }
+}
+
+/// Why `key` is not what Ed25519 key generation yields, or `None`: of small order, a
+/// non-canonical encoding, or with a small-order component (outside the prime-order subgroup).
+/// The client refuses the same keys as its signer and relay weights keys, with the same texts
+/// (both suites check `client/testdata/ed25519-key-policy.json`). The text completes "the key
+/// ...".
+pub(crate) fn key_defect(key: &ed25519_dalek::VerifyingKey) -> Option<&'static str> {
+    let point = key.to_edwards();
+    if key.is_weak() {
+        Some("is a weak (small-order) Ed25519 public key")
+    } else if point.compress().as_bytes() != key.as_bytes() {
+        Some("is a non-canonical encoding of an Ed25519 public key")
+    } else if !point.is_torsion_free() {
+        Some("is an Ed25519 public key with a small-order component")
+    } else {
+        None
     }
 }
 

@@ -224,8 +224,8 @@ pub struct OhttpConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RelayWeightsKeyError {
-    /// Not a raw Ed25519 public key as 64 hex digits, a point on the curve and not of small
-    /// order.
+    /// Not a raw Ed25519 public key as 64 hex digits, the canonical encoding of a point in the
+    /// prime-order subgroup.
     #[error("OHTTP configuration: relay_weights_pubkey {0}")]
     Invalid(&'static str),
     /// The key-configuration signing key: the two keys must differ.
@@ -1377,8 +1377,9 @@ fn check_host_name(value: &str) -> Result<(), &'static str> {
     }
 }
 
-/// Parses a signing key: 32 bytes of raw Ed25519 public key as 64 hex digits, a point on the
-/// curve and not of small order. The error completes "`signing_pubkey` ...".
+/// Parses a signing key: 32 bytes of raw Ed25519 public key as 64 hex digits, the canonical
+/// encoding of a point on the curve in the prime-order subgroup (so not of small order and
+/// without a small-order component). The error completes "`signing_pubkey` ...".
 fn parse_signing_pubkey(value: &str) -> Result<VerifyingKey, &'static str> {
     let malformed = "must be a raw Ed25519 public key as 64 hex digits";
     if value.len() != 64 {
@@ -1389,8 +1390,8 @@ fn parse_signing_pubkey(value: &str) -> Result<VerifyingKey, &'static str> {
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or(malformed)?;
     let key = VerifyingKey::from_bytes(&bytes).map_err(|_| "is not a valid Ed25519 public key")?;
-    if key.is_weak() {
-        return Err("is a weak (small-order) Ed25519 public key");
+    if let Some(why) = crate::signed::ed25519_key_defect(&key) {
+        return Err(why);
     }
     Ok(key)
 }

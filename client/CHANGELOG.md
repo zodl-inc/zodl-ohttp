@@ -4,6 +4,44 @@
 
 ## Unreleased
 
+## 3.0.0
+
+A breaking release: the Ed25519 dependency moves to a new major version, and signer and relay
+weights keys that no honest key generation yields are refused (a new error path). Signing,
+signature verification and the wire format are byte for byte as before.
+
+### Breaking changes / migration
+
+- **BREAKING:** `ed25519-dalek` 3 (was 2), with the traits crate `signature` 3 (was 2), so
+  `curve25519-dalek` 4 is no longer in this crate's dependency tree, and the crate requires
+  `curve25519-dalek` 5.1 or later (RUSTSEC-2026-0620). That does not remove a separate
+  `curve25519-dalek` 4 that a wallet pulls in through other dependencies: check with
+  `cargo tree -i curve25519-dalek@4`. The re-exported `VerifyingKey` (the signer of
+  `open_signed_config` and `KeyConfigSource::Signed`, `OhttpConfig::signing_pubkey`,
+  `OhttpConfig::relay_weights_key`) is now ed25519-dalek 3's type, and its `Verifier` impl is
+  signature 3's. Code that passes a key built with its own ed25519-dalek 2 must build it with
+  `zodl_ohttp_client::VerifyingKey` (or ed25519-dalek 3) instead; code that calls `verify` on it
+  through signature 2's `Verifier` (or ed25519-dalek 2's re-export of it) must import signature
+  3's (`ed25519_dalek::Verifier` of version 3). `from_bytes`, `to_bytes` and `as_bytes` are
+  unchanged.
+- **BREAKING:** a signer or relay weights key is refused when it is of small order, a
+  non-canonical encoding of a point, or a point with a small-order component (outside the
+  prime-order subgroup); honestly generated keys are never any of these, whatever generated them
+  (this crate, another Ed25519 library, a KMS or an HSM: a public key is the base point times a
+  scalar, so it is in the prime-order subgroup and encoded canonically). A deployment key that is
+  refused now was not produced by Ed25519 key generation: replace it, and check a new key against
+  the gateway before upgrading. Before, only a small-order key was refused, and only by
+  `OhttpConfig::new`, `with_relay_weights_key` and `EnvelopeV2Keys::new`; the non-canonical and
+  small-order-component checks are new there, and every check is new in `Client::new`,
+  `open_signed_config` and `verify_signed_config_with`. Where: `OhttpConfig::new`
+  (`ConfigError::Invalid`, field `signing_pubkey`), `OhttpConfig::with_relay_weights_key`
+  (`RelayWeightsKeyError::Invalid`), `Client::new` with `KeyConfigSource::Signed` (`Error::Setup`,
+  `what` = `key-configuration signer`), `open_signed_config` and `verify_signed_config_with` under
+  every policy (`Error::KeyConfig`, before the envelope is read), and `EnvelopeV2Keys::new`
+  (`Error::Setup`). The signature checks themselves (`SignatureCheck::Strict` = `verify_strict`,
+  `SignatureCheck::Standard` = `verify`) are unchanged; the standard one relies on an honest key,
+  which these checks now ensure.
+
 ### Fixed
 
 - Documentation only, no change in behaviour: the 2.7.0 note on `CarriedServers::choose` says

@@ -16,7 +16,7 @@ url = "2.5"
 
 [dev-dependencies]
 # The tests of the binary (tests/e2e_tool.rs) sign the envelopes their local server serves.
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 sha2 = "0.10"
 base64 = "0.22"
 # The version 2 envelopes of those tests: their SLH-DSA-SHA2-256s signature, and the hybrid

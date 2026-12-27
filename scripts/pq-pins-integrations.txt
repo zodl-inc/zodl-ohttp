@@ -1,0 +1,29 @@
+# The rows of docs/pq-pins.md that the integrations' lock file shares with the suite, checked by
+# `check-pq-pins.sh --envelope-v2 --signer --relay-weights-v2
+# --only-file=scripts/pq-pins-integrations.txt integrations/Cargo.lock` (CI and
+# scripts/check-pq-pins-test.sh; every table is loaded, so that a row of any of them the lock file
+# gains and this file does not name fails): crate@line, one per line.
+sha2@0.10
+sha2@0.11
+digest@0.10
+digest@0.11
+block-buffer@0.10
+block-buffer@0.12
+crypto-common@0.1
+crypto-common@0.2
+generic-array@0.14
+hybrid-array@0.4
+subtle@2
+ctutils@0.4
+cmov@0.5
+hmac@0.13
+fiat-crypto@0.3
+crypto-bigint@0.7
+ff@0.14
+group@0.14
+wnaf@0.14
+sec1@0.8
+primefield@0.14
+primeorder@0.14
+elliptic-curve@0.14
+signature@3

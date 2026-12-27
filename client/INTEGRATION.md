@@ -57,7 +57,7 @@ impl OhttpNetworks {
 | `gateway_host` | the gateway host name, which is also the inner `:authority` of light client server requests; a lower-case bare DNS host name (no scheme, port, path or trailing dot) |
 | `relay_url` | the relay URL sealed requests are posted to; `https://`, a host (DNS name or IP address, not a gateway host), an optional numeric port and an optional path; ASCII, no userinfo, query, fragment, backslash, whitespace, control characters, encoded `/` or `\\` (`%2F`, `%5C`) or empty path segment (`//`). Kept canonical: one trailing `/` removed, host in lower case, IP addresses in standard form, no `:443`, dot segments resolved, percent-encoding normalized. Or a list of relays ("Several relays" below) |
 | `keys_dns_name` | the DNS TXT name of the signed key configuration, a last-resort source (section 2); a lower-case bare DNS host name |
-| `signing_pubkey` | the gateway's key-configuration signing key, raw Ed25519 as 64 hex digits, a valid point not of small order |
+| `signing_pubkey` | the gateway's key-configuration signing key, raw Ed25519 as 64 hex digits, the canonical encoding of a point in the prime-order subgroup (not of small order, no small-order component) |
 
 The values are named fields of `OhttpConfigParams`, so two of the same form (the gateway host
 and the keys DNS name) cannot be swapped by position. `OhttpConfig::new` requires all four

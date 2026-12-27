@@ -18,7 +18,7 @@ base64 = "0.22"
 serde = { version = "1.0", features = ["derive"] }
 toml = "1"
 # The Ed25519 key of a signed credential (JWT per request).
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 # The double SHA-256 checksum of base58check values.
 sha2 = "0.10"
 # Key material wiped when dropped.

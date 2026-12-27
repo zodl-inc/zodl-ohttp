@@ -69,7 +69,8 @@ pub enum KeyConfigSource {
         url: String,
         /// The network the envelope must name.
         network: Network,
-        /// The gateway's configuration-signing key.
+        /// The gateway's configuration-signing key: [`Client::new`] refuses one of small order,
+        /// a non-canonical encoding or one with a small-order component.
         signer: VerifyingKey,
     },
     /// The gateway's version 2 envelope, signed with Ed25519 and SLH-DSA-SHA2-256s, checked by
@@ -655,8 +656,14 @@ impl Client {
                     rule: "must be signed (the unsigned one is for tests only)",
                 })
             }
-            KeyConfigSource::Signed { url, .. } => {
+            KeyConfigSource::Signed { url, signer, .. } => {
                 check_https_url(url, "key-configuration URL")?;
+                if let Some(rule) = crate::signed::ed25519_key_defect(signer) {
+                    return Err(Error::Setup {
+                        what: "key-configuration signer",
+                        rule,
+                    });
+                }
             }
             #[cfg(feature = "unstable-anti-rollback")]
             KeyConfigSource::SignedV2(_) => return Err(v2_source_refused()),

@@ -168,7 +168,7 @@ arc-swap = "1.7"
 moka = { version = "0.12", features = ["sync"] }
 
 # Ed25519 signing for config attestation
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 # The second signature of the version 2 key-configuration envelope (/ohttp-configs/signed/v2):
 # SLH-DSA-SHA2-256s, FIPS 205. The gateway signs with `fips205` (key generation from the stored
 # seeds and deterministic pure signing with a context; constant-time by its own claim, the private
