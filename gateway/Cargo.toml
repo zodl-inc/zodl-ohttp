@@ -20,7 +20,6 @@ tokio-util = "0.7"
 # HTTP server
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace", "timeout", "cors"] }
 hyper = { version = "1.5", features = ["full"] }
 # Used directly by `server.rs` (TokioTimer, auto::Builder, TowerToHyperService); these features
 # are already enabled through axum/tonic, listed here so the lock does not change.

@@ -2068,7 +2068,7 @@ mod tests {
         assert!(e.contains("key_id 9 and key_id 10"), "{e}");
         assert!(!e.contains(HYBRID_SEED), "{e}");
         let e = refused(
-            &[classic.clone()],
+            std::slice::from_ref(&classic),
             &[
                 (8, hybrid(&"c3".repeat(32))),
                 (10, hybrid(&"c3".repeat(32))),

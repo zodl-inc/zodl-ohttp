@@ -545,10 +545,10 @@ impl HedgeRate {
         now.saturating_duration_since(self.epoch).as_secs()
     }
 
-    fn current<'a>(
-        buckets: &'a mut std::collections::VecDeque<(u64, u64, u64)>,
+    fn current(
+        buckets: &mut std::collections::VecDeque<(u64, u64, u64)>,
         sec: u64,
-    ) -> &'a mut (u64, u64, u64) {
+    ) -> &mut (u64, u64, u64) {
         let window = HEDGE_RATE_WINDOW.as_secs();
         while buckets.front().is_some_and(|(s, _, _)| s + window <= sec) {
             buckets.pop_front();
@@ -2524,7 +2524,7 @@ where
         // Frames that are always ready never let this task wait: it gives way to the others
         // now and then.
         frames = frames.wrapping_add(1);
-        if frames % DETACHED_DRAIN_YIELD_EVERY == 0 {
+        if frames.is_multiple_of(DETACHED_DRAIN_YIELD_EVERY) {
             tokio::task::yield_now().await;
         }
         match tokio::time::timeout_at(end, body.frame()).await {

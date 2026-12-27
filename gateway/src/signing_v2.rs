@@ -780,7 +780,7 @@ fn slh_dsa_key(stored: &[u8]) -> (f205::PrivateKey, [u8; 64]) {
         b
     };
     let (sk_seed, sk_prf, pk_seed) = (seed(0), seed(1), seed(2));
-    let (public, private) = f205::KG::keygen_from_seed(&*sk_seed, &*sk_prf, &*pk_seed);
+    let (public, private) = f205::KG::keygen_from_seed(&sk_seed, &sk_prf, &pk_seed);
     (private, public.into_bytes())
 }
 

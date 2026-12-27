@@ -3366,11 +3366,9 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
- "tokio",
  "tower 0.5.3",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 
@@ -4184,7 +4182,6 @@ dependencies = [
  "toml",
  "tonic",
  "tower 0.5.3",
- "tower-http",
  "tracing",
  "tracing-subscriber",
  "universal-hash 0.5.1",

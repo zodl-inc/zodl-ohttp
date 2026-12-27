@@ -60,7 +60,7 @@ fn gateway() -> KeyState {
             (7, "a1".repeat(32)),
             (9, format!("mlkem1024-p384.hpkepq04:{SEED}")),
         ],
-        &[(0u8, String::new()); 0],
+        &[] as &[(u8, String)],
     )
     .unwrap()
 }
@@ -274,7 +274,8 @@ fn mutated_encapsulated_keys_are_decided_alike() {
     }
     // The P-384 point.
     let point = 1568;
-    let mutations: [(&str, Box<dyn Fn(&mut Vec<u8>)>); 4] = [
+    type Mutation<'a> = Box<dyn Fn(&mut Vec<u8>) + 'a>;
+    let mutations: [(&str, Mutation<'_>); 4] = [
         (
             "off the curve",
             Box::new(|e: &mut Vec<u8>| e[point + 96] ^= 1),

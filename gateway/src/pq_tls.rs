@@ -117,6 +117,7 @@ impl ProbeOutcome {
 static ROOTS: LazyLock<openssl_probe::ProbeResult> = LazyLock::new(openssl_probe::probe);
 
 /// Where the roots come from: the file and the directories `openssl-probe` found.
+#[allow(dead_code, reason = "library API, unused by the binary")]
 pub fn root_locations() -> (Option<std::path::PathBuf>, Vec<std::path::PathBuf>) {
     (ROOTS.cert_file.clone(), ROOTS.cert_dir.clone())
 }

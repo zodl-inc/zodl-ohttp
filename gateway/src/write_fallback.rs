@@ -436,7 +436,7 @@ pub fn spawn_write_back(fb: Arc<WriteFallback>, sink: Arc<dyn WriteBackSink>) {
                 WriteBackResult::Failed(m) => m,
             };
             failed_in_a_row += 1;
-            if failed_in_a_row % WRITE_BACK_WARN_EVERY == 0 {
+            if failed_in_a_row.is_multiple_of(WRITE_BACK_WARN_EVERY) {
                 warn!(network = %fb.network, attempts = failed_in_a_row, pending = fb.pending_len(), error = %failure, "Write-back of replay nonces admitted through another store still failing");
             } else {
                 debug!(network = %fb.network, pending = fb.pending_len(), error = %failure, "Write-back not done, retrying");

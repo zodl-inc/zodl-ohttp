@@ -1066,8 +1066,8 @@ pub(crate) fn build_validated_uri(
 /// 1. Validate authority structurally (malformed, including upper case → generic 403)
 /// 2. Validate path structurally (malformed → 400)
 /// 3. Exact match of the lowercase authority in the backends map → mapped backend
-/// 3b. A dynamic host (`DYNAMIC_HOST_SOURCES`) that is neither a backends alias nor a gateway
-///     host → that host itself (`https://host[:port]`)
+///    3b. A dynamic host (`DYNAMIC_HOST_SOURCES`) that is neither a backends alias nor a
+///    gateway host → that host itself (`https://host[:port]`)
 /// 4. Empty authority → 403
 /// 5. If GATEWAY_HOSTS not configured (empty) → LWD fallback (permissive; the binary refuses to
 ///    start in ohttp mode without GATEWAY_HOSTS, so only a `Config` built in code reaches this)

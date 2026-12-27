@@ -100,11 +100,13 @@ impl Decapsulations {
     }
 
     /// Requests waiting for a slot now.
+    #[allow(dead_code, reason = "library API, unused by the binary")]
     pub fn waiting(&self) -> usize {
         self.waiting.load(Ordering::SeqCst)
     }
 
     /// Slots free now.
+    #[allow(dead_code, reason = "library API, unused by the binary")]
     pub fn available(&self) -> usize {
         self.permits.available_permits()
     }
@@ -306,11 +308,13 @@ impl BodyBudget {
     }
 
     /// Bytes charged now.
+    #[allow(dead_code, reason = "library API, unused by the binary")]
     pub fn used(&self) -> usize {
         self.used_units() * UNIT
     }
 
     /// Bytes of the general share not charged now.
+    #[allow(dead_code, reason = "library API, unused by the binary")]
     pub fn general_available(&self) -> usize {
         self.general.available_permits() * UNIT
     }
@@ -1080,7 +1084,7 @@ mod tests {
         let budget = leaked_shares(256 << 20, 32 << 20);
         let limit = 10 << 20;
         let deadline = crate::enforcement::BODY_READ_DEADLINE;
-        let mut reads: Vec<_> = (0..26)
+        let reads: Vec<_> = (0..26)
             .map(|_| {
                 let body = trickle(limit, 512 * UNIT, Duration::from_secs(1));
                 tokio::spawn(read_body(body, limit, deadline, budget))

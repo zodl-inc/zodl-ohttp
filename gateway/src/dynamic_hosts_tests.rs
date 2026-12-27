@@ -210,8 +210,7 @@ fn parse_error(config: serde_json::Value) -> String {
         Reserved::default(),
         Settings::new("testnet", 4),
     )
-    .err()
-    .expect("refused")
+    .expect_err("refused")
     .to_string()
 }
 
@@ -433,7 +432,7 @@ async fn the_resolver_hands_out_public_addresses_only() {
     use std::str::FromStr;
     let mut resolver = PublicResolver;
     let refused = tower::Service::call(&mut resolver, Name::from_str("localhost").unwrap()).await;
-    let error = refused.err().expect("localhost has no public address");
+    let error = refused.expect_err("localhost has no public address");
     // Where the name resolves at all (to loopback), it is the filter that refused it.
     if tokio::net::lookup_host(("localhost", 0)).await.is_ok() {
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
@@ -787,7 +786,7 @@ async fn every_failure_keeps_the_last_known_good_hosts() {
 
     let oversized = {
         let mut doc = document(&["https://c.example.org"]);
-        doc.extend(std::iter::repeat(b' ').take(8192));
+        doc.extend(std::iter::repeat_n(b' ', 8192));
         doc
     };
     // After each broken answer: the expected result, and the hosts of the last accepted document.
