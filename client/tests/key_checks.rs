@@ -17,6 +17,8 @@
 //! Every public entry point that takes a signer or relay weights key refuses a key that no
 //! honest key generation yields: of small order, a non-canonical encoding, or with a
 //! small-order component. Honestly generated keys (the base point, a key from a seed) pass.
+//! The relay weights checks (version 1 and 2) take no key from a caller: they are internal and
+//! use the configuration's key ([`OhttpConfig::with_relay_weights_key`], checked here).
 
 use ed25519_dalek::SigningKey;
 use zodl_ohttp_client::{

@@ -23,9 +23,12 @@
 # With `--envelope-v2` the crates of the version 2 envelope (table "Crates of the version 2
 # envelope") are checked too: for the lock files of builds with the client's feature
 # `unstable-anti-rollback`, and the gateway's; with `--signer` the crate the gateway signs it with
-# (table "Crate of the version 2 envelope's signer"), for the gateway's lock files.
+# (table "Crate of the version 2 envelope's signer"), for the gateway's lock files. With
+# `--present-only` a row whose crate line is not in the lock file at all is skipped, for a build
+# that shares some of the crates without the suite (the integrations): what it has must still be
+# exactly the pinned release.
 #
-#   check-pq-pins.sh [--envelope-v2] [--signer] [--relay-weights-v2] <Cargo.lock>...
+#   check-pq-pins.sh [--envelope-v2] [--signer] [--relay-weights-v2] [--present-only] <Cargo.lock>...
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,6 +41,7 @@ if [[ -z "$pins" ]]; then
   exit 1
 fi
 added=""
+present_only=0
 add() { # <heading>, once
   local rows
   [[ "$added" == *"[$1]"* ]] && return
@@ -51,11 +55,12 @@ while [[ "${1:-}" == --* ]]; do
     --envelope-v2) add "## Crates of the version 2 envelope" ;;
     --signer) add "## Crate of the version 2 envelope's signer" ;;
     --relay-weights-v2) add "## Crate of the version 2 relay weights object" ;;
-    *) echo "usage: check-pq-pins.sh [--envelope-v2] [--signer] [--relay-weights-v2] <Cargo.lock>..." >&2; exit 2 ;;
+    --present-only) present_only=1 ;;
+    *) echo "usage: check-pq-pins.sh [--envelope-v2] [--signer] [--relay-weights-v2] [--present-only] <Cargo.lock>..." >&2; exit 2 ;;
   esac
   shift
 done
-[[ $# -gt 0 ]] || { echo "usage: check-pq-pins.sh [--envelope-v2] [--signer] [--relay-weights-v2] <Cargo.lock>..." >&2; exit 2; }
+[[ $# -gt 0 ]] || { echo "usage: check-pq-pins.sh [--envelope-v2] [--signer] [--relay-weights-v2] [--present-only] <Cargo.lock>..." >&2; exit 2; }
 
 # The semver-compatible line of a version: 0.0.z, 0.y, or x.
 line() {
@@ -82,6 +87,7 @@ for lock in "$@"; do
     while read -r n v c; do
       [[ -n "$n" && "$(line "$v")" == "$want" ]] && found+="${found:+, }$n $v $c"
     done < <(printf '%s\n' "$packages" | awk -v n="$name" '$1 == n')
+    [[ -z "$found" && "$present_only" -eq 1 ]] && continue
     if [[ "$found" != "$name $version $checksum" ]]; then
       echo "::error title=pq-pins::${lock}: ${name} must be exactly ${version} (${checksum}), found: ${found:-none}"
       status=1

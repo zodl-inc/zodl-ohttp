@@ -22,7 +22,9 @@ signature verification and the wire format are byte for byte as before.
 - **BREAKING:** a signer or relay weights key is refused when it is of small order, a
   non-canonical encoding of a point, or a point with a small-order component (outside the
   prime-order subgroup); honestly generated keys are never any of these. Before, only a
-  small-order key was refused, and only by `OhttpConfig::new` and `with_relay_weights_key`.
+  small-order key was refused, and only by `OhttpConfig::new`, `with_relay_weights_key` and
+  `EnvelopeV2Keys::new`; the non-canonical and small-order-component checks are new there, and
+  every check is new in `Client::new`, `open_signed_config` and `verify_signed_config_with`.
   Where: `OhttpConfig::new` (`ConfigError::Invalid`, field `signing_pubkey`),
   `OhttpConfig::with_relay_weights_key` (`RelayWeightsKeyError::Invalid`), `Client::new` with
   `KeyConfigSource::Signed` (`Error::Setup`, `what` = `key-configuration signer`),

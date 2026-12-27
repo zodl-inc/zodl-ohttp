@@ -168,7 +168,10 @@ pub enum SignatureCheck {
     Strict,
     /// RFC 8032 verification, as `ed25519-dalek`'s `verify`, BouncyCastle and CryptoKit do.
     /// It relies on an honestly generated key (for a small-order one it accepts forgeries): the
-    /// crate refuses every other key before any signature is checked.
+    /// crate refuses every other key before any signature is checked: the signer passed to
+    /// [`verify_signed_config_with`], [`crate::open_signed_config`] and `Client::new`, the keys
+    /// of [`crate::OhttpConfig`] (the relay weights checks take no key of their own, they use
+    /// its relay weights key) and those of `EnvelopeV2Keys`.
     Standard,
 }
 

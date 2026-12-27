@@ -304,6 +304,48 @@ fn a_weak_key_is_refused_by_every_policy() {
 }
 
 #[test]
+fn an_identity_r_under_an_honest_key_passes_the_standard_signature_check_only() {
+    // An honest key and a signature whose R is the identity point, with S = H(R || A || M) * a:
+    // RFC 8032's equation holds ([S]B = R + [H]A), so `verify` accepts it, while `verify_strict`
+    // refuses the small-order R. Only the library's own policy runs `verify_strict`.
+    use curve25519_dalek::Scalar;
+    use sha2::Sha512;
+    let spec = Spec::default();
+    let mut message = b"zodl-ohttp-configs-v1\0testnet\0".to_vec();
+    message.extend_from_slice(&spec.not_before.to_be_bytes());
+    message.extend_from_slice(&spec.not_after.to_be_bytes());
+    message.extend_from_slice(&spec.configs);
+    let key = signer();
+    let mut r = [0u8; 32];
+    r[0] = 1;
+    let h = Sha512::new()
+        .chain_update(r)
+        .chain_update(key.verifying_key().as_bytes())
+        .chain_update(&message)
+        .finalize();
+    let h: [u8; 64] = h.as_slice().try_into().unwrap();
+    let s = Scalar::from_bytes_mod_order_wide(&h) * key.to_scalar();
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&r);
+    sig[32..].copy_from_slice(s.as_bytes());
+    let sig = ed25519_dalek::Signature::from_bytes(&sig);
+    assert!(key.verifying_key().verify(&message, &sig).is_ok());
+    assert!(key.verifying_key().verify_strict(&message, &sig).is_err());
+    let json = format!(
+        r#"{{"v":1,"network":"testnet","configs":"{}","not_before":{},"not_after":{},"key_id":"{}","sig":"{}"}}"#,
+        STANDARD.encode(&spec.configs),
+        spec.not_before,
+        spec.not_after,
+        key_id(&key.verifying_key()),
+        STANDARD.encode(sig.to_bytes())
+    );
+    assert_eq!(
+        accepting(json.as_bytes(), NOW),
+        ["android", "ios", "slipstream"]
+    );
+}
+
+#[test]
 fn the_wrong_network_key_or_signature_is_refused_by_all() {
     let key = signer().verifying_key();
     let json = envelope(&Spec::default());

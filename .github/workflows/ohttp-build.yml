@@ -120,7 +120,14 @@ jobs:
           bash scripts/check-pq-pins.sh --signer gateway/Cargo.lock fuzz/Cargo.lock
           # The crate the client verifies version 2 relay weights objects with.
           bash scripts/check-pq-pins.sh --relay-weights-v2 client/Cargo.lock
+          # The integrations have no suite: the pinned crates they share (sha2, digest, ...).
+          bash scripts/check-pq-pins.sh --present-only integrations/Cargo.lock
           bash scripts/check-pq-pins-test.sh
+          # curve25519-dalek 5.1.0 or later in every lock file (RUSTSEC-2026-0620).
+          if grep -A1 -h '^name = "curve25519-dalek"$' */Cargo.lock | grep -E '^version = "([0-4]\.|5\.0\.)'; then
+            echo "::error title=curve25519-dalek::a lock file resolves curve25519-dalek older than 5.1.0"
+            exit 1
+          fi
 
       # The SLH-DSA known-answer vectors of the client's and the gateway's tests: re-extracted
       # from NIST's ACVP files at the pinned commit (each checked against its SHA-256) and

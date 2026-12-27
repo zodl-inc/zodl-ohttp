@@ -77,4 +77,13 @@ grep -v '^name = "ml-dsa"$' "$client_lock" > "$dir/no-ml-dsa.lock"
 expect pass "a lock file without the version 2 relay weights object (a wallet build)" "$dir/no-ml-dsa.lock"
 expect fail "the version 2 relay weights object's crate missing" "$dir/no-ml-dsa.lock" --relay-weights-v2
 
+integrations_lock="$root/integrations/Cargo.lock"
+expect fail "the integrations' lock file (without the suite) under the full check" "$integrations_lock"
+expect pass "the integrations' lock file, the crates it has" "$integrations_lock" --present-only
+{ cat "$integrations_lock"; package sha2 0.11.4 "$(printf 'd%.0s' {1..64})"; } > "$dir/integrations-sha2.lock"
+expect fail "a second sha2 0.11 release, with --present-only" "$dir/integrations-sha2.lock" --present-only
+awk '/^name = "sha2"$/ {m=1} m && /^version = "0.11.3"$/ {print "version = \"0.11.4\""; m=0; next} /^name = / && !/"sha2"/ {m=0} {print}' "$integrations_lock" > "$dir/integrations-sha2-only.lock"
+grep -q '^version = "0.11.4"$' "$dir/integrations-sha2-only.lock"
+expect fail "sha2 0.11.4 instead of 0.11.3, with --present-only" "$dir/integrations-sha2-only.lock" --present-only
+
 echo "check-pq-pins-test: all fixtures behave"

@@ -289,11 +289,22 @@ fn the_gateway_envelope_is_accepted_and_checked_by_a_second_implementation() {
 /// The time the committed envelope (`testdata/envelope-v2-committed.b64`) was issued at.
 const COMMITTED_AT: u64 = 1_800_000_000;
 
+/// The committed envelope's length and SHA-256 (of the decoded bytes), so that any rewrite of
+/// the file fails this test.
+const COMMITTED_LEN: usize = 31_709;
+const COMMITTED_SHA256: &str = "c125a74bd753f413195593a01cff1f5735467109cf957a645b174c3606e7bfab";
+
 /// A version 2 envelope as the gateway issued it with ed25519-dalek 2.2.0, committed in
-/// `testdata/envelope-v2-committed.b64` (base64; written by this test when
-/// `OHTTP_RECORD_ENVELOPE_V2=1` is set): the client accepts the committed bytes, and the signer
-/// of this revision issues the same bytes from the same keys and time (both signatures are
-/// deterministic).
+/// `testdata/envelope-v2-committed.b64` (base64): the client accepts the committed bytes, and the
+/// signer of this revision issues the same bytes from the same keys and time (both signatures
+/// are deterministic). The file was written, on a revision with ed25519-dalek 2.2.0, by this
+/// test's own issuance:
+///
+/// ```text
+/// let issued = signer(1, 1).sign_at(COMMITTED_AT).unwrap();
+/// let text = base64::engine::general_purpose::STANDARD.encode(&issued);
+/// std::fs::write(path, format!("{text}\n")).unwrap();
+/// ```
 #[test]
 fn the_committed_envelope_opens_and_is_issued_again_byte_for_byte() {
     let path = concat!(
@@ -301,13 +312,11 @@ fn the_committed_envelope_opens_and_is_issued_again_byte_for_byte() {
         "/testdata/envelope-v2-committed.b64"
     );
     let issued = signer(1, 1).sign_at(COMMITTED_AT).unwrap();
-    if std::env::var_os("OHTTP_RECORD_ENVELOPE_V2").is_some() {
-        let text = base64::engine::general_purpose::STANDARD.encode(&issued);
-        std::fs::write(path, format!("{text}\n")).unwrap();
-    }
     let committed = base64::engine::general_purpose::STANDARD
         .decode(std::fs::read_to_string(path).unwrap().trim())
         .unwrap();
+    assert_eq!(committed.len(), COMMITTED_LEN);
+    assert_eq!(hex::encode(Sha256::digest(&committed)), COMMITTED_SHA256);
     assert!(bench_open_envelope_v2(
         &committed,
         &client_keys(1),
