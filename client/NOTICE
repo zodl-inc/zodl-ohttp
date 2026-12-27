@@ -1,0 +1,13 @@
+zodl-ohttp-client
+Copyright © 2026 Znewco, Inc. (d/b/a Zcash Open Development Lab)
+
+Licensed under the GNU Affero General Public License, version 3 only (LICENSE).
+
+Third-party material in this crate's tests:
+
+tests/vectors/ed25519-speccheck.json holds the Ed25519 test vectors of ed25519-speccheck
+(https://github.com/novifinancial/ed25519-speccheck, cases.json at commit
+65519336fda78a3d016e947df6d82848aca0c9da): their messages, public keys and signatures are
+copied unchanged and are licensed under the Apache License, Version 2.0, copyright the
+ed25519-speccheck authors; the licence text is tests/vectors/LICENSE-ed25519-speccheck. The
+file's layout, comments and expected outcomes are this crate's.

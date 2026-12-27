@@ -49,7 +49,17 @@ fn regen_envelope_v2_fixture() {
 }
 RS
 (cd "$work/tree/client" && OHTTP_ENVELOPE_V2_OUT="$work/regenerated.b64" \
-  cargo test --locked --features unstable-anti-rollback --test envelope_v2 -- --exact regen_envelope_v2_fixture)
+  cargo test --locked --features unstable-anti-rollback --test envelope_v2 -- --exact regen_envelope_v2_fixture) \
+  2>&1 | tee "$work/test.log"
+# Exactly the one generating test ran and passed, and it wrote an envelope.
+if ! grep -q '^test result: ok\. 1 passed; 0 failed;' "$work/test.log"; then
+  echo "regen-envelope-v2-fixture: the generating test did not run exactly once and pass" >&2
+  exit 1
+fi
+if [[ ! -s "$work/regenerated.b64" ]] || [[ "$(base64 -d < "$work/regenerated.b64" | wc -c)" -eq 0 ]]; then
+  echo "regen-envelope-v2-fixture: the generating test wrote no envelope" >&2
+  exit 1
+fi
 
 digest() { base64 -d < "$1" | sha256sum | cut -d' ' -f1; }
 echo "revision:        $rev (ed25519-dalek ${dalek:-none})"
