@@ -118,5 +118,7 @@ usage_error "an empty list file" "$dir/empty.txt" "names no row"
 printf '# only a comment\n\n   # another\n' > "$dir/comments.txt"
 usage_error "a list file of comments only" "$dir/comments.txt" "names no row"
 usage_error "a list file that does not exist" "$dir/none.txt" "no such file"
+{ cat "$list"; echo "sha2@0.11  # again"; } > "$dir/twice.txt"
+usage_error "a list file that names a row twice" "$dir/twice.txt" "names twice: sha2@0.11"
 
 echo "check-pq-pins-test: all fixtures behave"

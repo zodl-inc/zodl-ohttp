@@ -29,7 +29,7 @@
 # line as crate and semver line (`sha2@0.11`; `#` starts a comment): each must be in the lock file
 # at its version and checksum, alone on its line. A row the file does not name is skipped, unless
 # the lock file has a release on its line: then the list is stale, and that fails too. A name that
-# is no row of the table is a usage error (exit 2).
+# is no row of the table, or a row named twice, is a usage error (exit 2).
 #
 #   check-pq-pins.sh [--envelope-v2] [--signer] [--relay-weights-v2] [--only-file=<file>] <Cargo.lock>...
 set -euo pipefail
@@ -64,6 +64,8 @@ while [[ "${1:-}" == --* ]]; do
       [[ -f "$only_file" ]] || { echo "check-pq-pins.sh: --only-file: no such file: $only_file" >&2; exit 2; }
       only="$(awk '{sub(/#.*/, ""); gsub(/[[:space:]]/, "")} $0 != "" {printf "%s%s", sep, $0; sep=","}' "$only_file")"
       [[ -n "$only" ]] || { echo "check-pq-pins.sh: --only-file: $only_file names no row" >&2; exit 2; }
+      twice="$(tr , '\n' <<< "$only" | sort | uniq -d | paste -sd, -)"
+      [[ -z "$twice" ]] || { echo "check-pq-pins.sh: --only-file: $only_file names twice: $twice" >&2; exit 2; }
       ;;
     *) echo "usage: check-pq-pins.sh [--envelope-v2] [--signer] [--relay-weights-v2] [--only-file=<file>] <Cargo.lock>..." >&2; exit 2 ;;
   esac
