@@ -619,4 +619,65 @@ mod tests {
             );
         }
     }
+
+    /// The `/metrics` exposition of the simulator's registry after a fixed set of updates,
+    /// byte for byte, against a committed expected text (written by prometheus 0.13): only the
+    /// series of the network `golden`, which no other test uses, with their `# HELP` and
+    /// `# TYPE` lines. To rewrite the text after an intended change, run with
+    /// `METRICS_GOLDEN_WRITE=1` (refused under `CI`) and review the diff.
+    #[test]
+    fn the_metrics_exposition_is_unchanged() {
+        init_metrics();
+        RELAY_REQUESTS_TOTAL
+            .with_label_values(&["golden", "200"])
+            .inc_by(3);
+        RELAY_REQUESTS_TOTAL
+            .with_label_values(&["golden", "502"])
+            .inc();
+        for d in [0.001, 0.07, 0.3, 2.0, 9.0] {
+            RELAY_REQUEST_DURATION_SECONDS
+                .with_label_values(&["golden"])
+                .observe(d);
+        }
+        RELAY_REQUESTS_IN_FLIGHT
+            .with_label_values(&["golden"])
+            .set(2);
+        let encoder = TextEncoder::new();
+        assert_eq!(encoder.format_type(), "text/plain; version=0.0.4");
+        let mut buffer = Vec::new();
+        encoder.encode(&REGISTRY.gather(), &mut buffer).unwrap();
+        let text = String::from_utf8(buffer).unwrap();
+        let mut actual = String::new();
+        let mut header = String::new();
+        let mut kept = false;
+        for line in text.lines() {
+            if line.starts_with("# HELP ") {
+                header = format!("{line}\n");
+                kept = false;
+            } else if line.starts_with("# TYPE ") {
+                header.push_str(line);
+                header.push('\n');
+            } else if line.contains("network=\"golden\"") {
+                if !kept {
+                    actual.push_str(&header);
+                    kept = true;
+                }
+                actual.push_str(line);
+                actual.push('\n');
+            }
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/metrics_exposition.txt");
+        if std::env::var_os("METRICS_GOLDEN_WRITE").is_some() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "METRICS_GOLDEN_WRITE under CI: the expected text is compared there, never written"
+            );
+            std::fs::write(&path, &actual).unwrap();
+            return;
+        }
+        let expected = std::fs::read_to_string(&path).unwrap();
+        assert!(!expected.is_empty(), "{}: empty", path.display());
+        assert_eq!(actual, expected, "{} differs", path.display());
+    }
 }
