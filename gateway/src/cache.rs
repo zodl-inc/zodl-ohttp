@@ -9586,7 +9586,10 @@ mod lease_tests {
     /// The switch to exclusive leasing with shared work still on the connections (callers that
     /// gave up included): a lease is taken only on a drained connection, and a leased connection
     /// is never used for shared work, also after the exclusive mode ended.
-    #[tokio::test]
+    ///
+    /// On the paused test clock: the short deadlines here only pass once every task is idle, so
+    /// a slow scheduler cannot expire a command before it went out.
+    #[tokio::test(start_paused = true)]
     async fn exclusive_leases_wait_for_shared_work_to_drain() {
         let pool = LeasePool::new(2, 100);
         // Shared commands in flight on both connections; their callers give up.
@@ -9632,8 +9635,8 @@ mod lease_tests {
     }
 
     /// A caller that stops waiting (its budget, or it went away) does not give the connection
-    /// back while its command is still on it.
-    #[tokio::test]
+    /// back while its command is still on it. On the paused test clock, as above.
+    #[tokio::test(start_paused = true)]
     async fn a_leased_connection_stays_busy_until_its_command_is_done() {
         let pool = LeasePool::new(1, 100);
         pool.observe(WaitOutcome::Slow, Duration::ZERO);
@@ -9707,8 +9710,9 @@ mod lease_tests {
 
     /// Exclusive mode with every open connection leased: the saturated path (`Busy`), although
     /// a closed connection is free; with no open connection at all: `NoneOpen`. A deadline that
-    /// has passed is not waited for.
-    #[tokio::test]
+    /// has passed is not waited for. On the paused test clock, so the waits are measured
+    /// exactly.
+    #[tokio::test(start_paused = true)]
     async fn a_partial_pool_outage_never_hands_out_a_closed_connection() {
         let pool = LeasePool::new(3, 100);
         pool.observe(WaitOutcome::Slow, Duration::ZERO);
@@ -9716,7 +9720,7 @@ mod lease_tests {
         let a = pool.acquire(soon(50), open).await.slot().unwrap();
         let b = pool.acquire(soon(50), open).await.slot().unwrap();
         assert!(a.index() != 2 && b.index() != 2);
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         assert!(matches!(pool.acquire(soon(50), open).await, Acquired::Busy));
         assert!(started.elapsed() >= Duration::from_millis(40));
         assert!(matches!(
@@ -9724,12 +9728,12 @@ mod lease_tests {
             Acquired::NoneOpen
         ));
         // The deadline has passed: decided at once.
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         assert!(matches!(
             pool.acquire(tokio::time::Instant::now(), open).await,
             Acquired::Busy
         ));
-        assert!(started.elapsed() < Duration::from_millis(20));
+        assert_eq!(started.elapsed(), Duration::ZERO);
         drop(a);
         assert!(
             pool.acquire(tokio::time::Instant::now(), open)
@@ -9743,7 +9747,10 @@ mod lease_tests {
 
     /// A shared caller that gave up (or went away) while its WAIT was slow still switches the
     /// pool to exclusive: the outcome is recorded by the task that owns the command.
-    #[tokio::test]
+    ///
+    /// On the paused test clock: the caller and its command task run before the clock moves, so
+    /// the command always goes out before its deadline and the caller always goes away first.
+    #[tokio::test(start_paused = true)]
     async fn a_cancelled_caller_still_records_its_slow_wait() {
         let pool = LeasePool::new(2, 100);
         assert!(!pool.exclusive());
