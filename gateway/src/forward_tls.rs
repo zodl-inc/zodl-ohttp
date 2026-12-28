@@ -102,16 +102,33 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
-/// Install ring as the process default provider, once (and never over another one already
-/// installed). Two providers are compiled in: ring, which the crates already in the tree use,
-/// and aws-lc-rs, which this link names explicitly; with both, a caller that relies on the
-/// process default would find none. Called by `main` at startup and wherever this module builds
-/// a TLS configuration.
-pub fn install_default_provider() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+/// The process default provider, which every rustls user that names no provider of its own
+/// takes (the Redis store connections): rustls's aws-lc-rs provider with the classical key
+/// exchange groups X25519, P-256 and P-384, in this order, and its default TLS 1.3 cipher
+/// suites only (no TLS 1.2, whatever features rustls is built with).
+pub fn process_default_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    let provider = default_provider();
+    rustls::crypto::CryptoProvider {
+        cipher_suites: provider
+            .cipher_suites
+            .iter()
+            .filter(|s| s.tls13().is_some())
+            .copied()
+            .collect(),
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..provider
+    }
+}
+
+/// Install [`process_default_provider`] as the process default, once (and never over another
+/// one already installed). Called by `main` at startup, before anything uses TLS, and wherever
+/// this module builds a TLS configuration. `true` when this call or an earlier one installed it;
+/// `false` when another provider was the process default first (for example one rustls
+/// installed by itself for a configuration built before): `main` refuses to start then.
+pub fn install_default_provider() -> bool {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(|| process_default_provider().install_default().is_ok())
 }
 
 /// The `group` label of a negotiated key exchange group: a fixed set of names.

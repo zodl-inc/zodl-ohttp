@@ -530,7 +530,7 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   with a first probe after 30 s idle, then every 10 s, 3 probes (before: the system's timing;
   interval and count set on Linux, Android, macOS, iOS, FreeBSD and NetBSD as socket2 has them,
   checked on Linux). A `rediss://` store uses the process default TLS provider, which the
-  gateway always installs at start (ring, `forward_tls::install_default_provider`), so the
+  gateway always installs at start (`forward_tls::install_default_provider`), so the
   gateway itself never lacks one. The checks guard embedders of the library crate: a store
   client for a `rediss://` URL is refused without a provider (`store_conn::client`,
   `store_conn::validate_store_urls` names the setting; `redis://` stores need none), and a
@@ -584,12 +584,9 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   to the cache-down alert. On the security stores the same refusals fail closed: a refused `AUTH`
   fails the start or, on a reconnect, keeps the store unusable until it is accepted (a failover
   signal, retried); a command refused with `NOAUTH` or `NOPERM` fails that command (the replay
-  check refuses), with no reconnect. Store TLS keeps TLS 1.2 and 1.3, RSA and ECDSA
-  certificates. Store TLS now takes its key exchange groups and cipher suites from the process
-  default provider, so a change of that default changes store TLS too. The gateway's default
-  is ring (`forward_tls::install_default_provider`): groups X25519, P-256 and P-384 (in that
-  order), the TLS 1.3 AES-GCM and ChaCha20-Poly1305 suites and the TLS 1.2 ECDHE ones with the
-  same ciphers.
+  check refuses), with no reconnect. Store TLS keeps RSA and ECDSA certificates. Store TLS
+  now takes its key exchange groups and cipher suites from the process default provider, so a
+  change of that default changes store TLS too (the gateway's default: the next entry).
   Lock files only: the fuzz crate's lock (it builds the gateway) changes as the client's
   (client/CHANGELOG.md): `redis` 0.25.5, `rustls` 0.22.4, `rustls-webpki` 0.102.8,
   `tokio-rustls` 0.25.0, `webpki-roots` 0.26.11, `rustls-native-certs` 0.7.3, `tokio-retry`,
@@ -598,6 +595,22 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   (`getrandom` 0.4.3 no longer depends on `rand_core` 0.10.1); redis 1.8.6's dependencies come in
   (`arcstr`, `async-lock`, `backon`, `event-listener`, `event-listener-strategy`, `parking`,
   `xxhash-rust`, `rustls-native-certs` 0.8.5). The fuzz crate does not ship.
+- **Store connections are TLS 1.3 only.** A `rediss://` store (`REDIS_URL`,
+  `REDIS_SECURITY_URL`, `REPLAY_PEER_URLS`, `REPLAY_STANDBY_URLS`, `PERMANENT_REDIS_URL`,
+  `REDIS_PINNED_URL`, `REDIS_PINNED_WRITE_URL`) that offers TLS 1.2 at most now fails the
+  handshake, a TLS error like any store that cannot be connected to. Before upgrading, check
+  that every `rediss://` store accepts TLS 1.3 (for example `openssl s_client -tls1_3 -connect
+  <host>:<port>`); `redis://` stores are not affected. The rustls process default provider,
+  which store connections take, is now aws-lc-rs instead of ring
+  (`forward_tls::process_default_provider`), with the same key exchange groups (X25519, P-256,
+  P-384, in that order) and TLS 1.3 cipher suites (AES-256-GCM, AES-128-GCM,
+  ChaCha20-Poly1305); the certificate signature algorithms it accepts are a superset of
+  ring's. The WRITE forwarding link is unchanged (aws-lc-rs, X25519MLKEM768 first, TLS 1.3).
+  rustls is built without ring and without TLS 1.2. For embedders of the library crate,
+  `forward_tls::install_default_provider` now returns whether its own install took place (on
+  this call or an earlier one; `false` when another provider was the process default first);
+  the binary refuses to start then. tonic, a dependency no code used, is removed, with the crates only it pulled in (the
+  gateway's, the fuzz crate's and the client's lock files).
 
 ### e2e client
 

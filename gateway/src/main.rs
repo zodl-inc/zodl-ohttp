@@ -119,10 +119,11 @@ fn main() -> anyhow::Result<()> {
     // Secrets come from secret files only: a secret variable in the environment refuses the
     // start, checked here on the one thread of the process, before the runtime exists.
     config_source::refuse_secret_environment(&command.cli.action)?;
-    // Two rustls providers are compiled in (ring for the crates that already used it, aws-lc-rs
-    // for the WRITE forwarding link, which names it explicitly): a caller that relies on the
-    // process default keeps ring, as before, instead of finding no default.
-    forward_tls::install_default_provider();
+    // The rustls process default (`forward_tls::process_default_provider`, aws-lc-rs), taken by
+    // the Redis store connections; the WRITE forwarding link names its own provider.
+    if !forward_tls::install_default_provider() {
+        anyhow::bail!("another rustls process default provider is installed than the gateway's");
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

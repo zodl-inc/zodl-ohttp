@@ -21,9 +21,9 @@ tokio-util = "0.7"
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 hyper = { version = "1.5", features = ["full"] }
-# Used directly by `server.rs` (TokioTimer, auto::Builder, TowerToHyperService); these features
-# are already enabled through axum/tonic, listed here so the lock does not change.
-hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+# Used directly by `server.rs` (TokioTimer, auto::Builder, TowerToHyperService) and by the HTTP
+# clients (`client::legacy`: `forward_tls.rs`, the upstream connectors), with both HTTP versions.
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service", "client-legacy", "http1", "http2"] }
 hyper-tls = "0.6"
 # The post-quantum probe of dynamic hosts and the connector of `require_pq` integrations
 # (`pq_tls.rs`): OpenSSL's own API for the key exchange groups, which native-tls does not expose.
@@ -38,9 +38,9 @@ openssl-probe = "0.2"
 http-body-util = "0.1"
 # TLS on the WRITE forwarding link (`forward_tls.rs`): rustls with the aws-lc-rs provider and its
 # defaults, which offer the hybrid X25519MLKEM768 first (`prefer-post-quantum`); TLS 1.3 only.
-# The link names its provider explicitly; `ring`, which the crates already in the tree enable,
-# is installed as the process default at startup (`main`), as it was the only provider before.
-rustls = { version = "0.23.45", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "ring", "std", "logging"] }
+# The process default installed at startup (`main`), which the Redis store connections take, is
+# the same provider with the classical groups only. Neither ring nor TLS 1.2 is compiled in.
+rustls = { version = "0.23.45", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false }
 
 # OHTTP / HPKE: the classic suite (`x25519`, `aes`) and the hybrid MLKEM1024-P384, HKDF-SHA384,
@@ -126,8 +126,7 @@ async-stream = "0.3"
 # gateway uses it by this name, so it is not among the `pin-` entries above).
 subtle = "=2.6.1"
 
-# gRPC client (for lightwalletd backend)
-tonic = { version = "0.12", features = ["tls", "gzip"] }
+# The light client server's messages the gateway decodes itself (`block_cache.rs`).
 prost = "0.13"
 
 # Serialization
