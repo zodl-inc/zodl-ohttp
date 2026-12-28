@@ -149,6 +149,11 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// when it is discarded: the refused request is returned as [`Error::Refused`] (never sent
 /// again, since an outer status does not prove that it did not run) and the next request
 /// fetches a fresh configuration. No redirect is followed, and only `https://` is spoken.
+///
+/// **TLS:** every connection of the client (relays, key-configuration URLs) uses its own TLS
+/// configuration (`relay_tls_config`): TLS 1.3, the post-quantum hybrid key exchange
+/// X25519MLKEM768 only, the web PKI root certificates. A server without X25519MLKEM768 is
+/// refused (a TLS error). No process-wide TLS state is read or changed.
 pub struct Client {
     relays: Relays,
     keys: KeyConfigSource,
@@ -681,7 +686,12 @@ impl Client {
         if matches!(keys, KeyConfigSource::SignedV2(_)) {
             return Err(v2_source_refused());
         }
+        let tls = relay_tls_config().map_err(|_| Error::Setup {
+            what: "TLS backend",
+            rule: "could not be initialized",
+        })?;
         let http = builder
+            .use_preconfigured_tls(tls)
             .redirect(redirect::Policy::none())
             // No retries inside the HTTP stack either (by default it sends a request again
             // after an HTTP/2 refusal the peer asserts, such as REFUSED_STREAM): whether a
@@ -1394,6 +1404,49 @@ async fn read_limited(mut resp: reqwest::Response, mut guard: SizeGuard) -> Resu
     Ok(body)
 }
 
+/// The rustls provider of the relay connections: aws-lc-rs, with the TLS 1.3 cipher suites
+/// and the one key exchange group named here, the post-quantum hybrid X25519MLKEM768 (no
+/// classical group: a server without the hybrid is refused).
+fn relay_tls_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
+    rustls::crypto::CryptoProvider {
+        cipher_suites: vec![
+            cipher_suite::TLS13_AES_256_GCM_SHA384,
+            cipher_suite::TLS13_AES_128_GCM_SHA256,
+            cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ],
+        kx_groups: vec![kx_group::X25519MLKEM768],
+        ..aws_lc_rs::default_provider()
+    }
+}
+
+/// The TLS configuration of every connection of a [`Client`], handed to reqwest
+/// (`use_preconfigured_tls`, which takes it as it is): `relay_tls_provider`, TLS 1.3 only, the
+/// web PKI root certificates (the set of reqwest's `rustls-tls-webpki-roots`), no client
+/// certificate, SNI on, ALPN `http/1.1` only. It is the client's own: the rustls process default
+/// provider is neither read nor installed. The tests' builds also trust the test root.
+///
+/// Public with the feature `unstable-relay-tls` (crate root), for this repository's e2e client,
+/// which speaks to relays as a `Client` does: unstable, not covered by semantic versioning.
+pub fn relay_tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
+    let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+    #[cfg(test)]
+    let roots = {
+        let mut roots = roots;
+        roots.add(rustls::pki_types::CertificateDer::from(
+            tests::tls::material().root.clone(),
+        ))?;
+        roots
+    };
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(relay_tls_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 /// Checks that `value`, the `what` of a client, is an `https://` URL (the scheme written in
 /// lower case) with a host and without userinfo (not even an empty one, `https://@host/`, which
 /// the URL parser drops).
@@ -1661,6 +1714,12 @@ mod tests {
             pub(crate) key: Vec<u8>,
         }
 
+        /// The test servers' provider: aws-lc-rs with its defaults (the hybrid group among
+        /// them), so that the client's hybrid-only connections complete.
+        pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+        }
+
         pub(crate) fn material() -> &'static Material {
             static MATERIAL: OnceLock<Material> = OnceLock::new();
             MATERIAL.get_or_init(|| {
@@ -1692,10 +1751,11 @@ mod tests {
             })
         }
 
-        /// An HTTP stack that trusts the test root (and the public ones).
+        /// An HTTP stack for the test servers. Its TLS is the client's (`relay_tls_config`,
+        /// which trusts the test root in test builds): reqwest's own TLS settings would be
+        /// ignored, the configuration being handed to it as it is.
         pub(crate) fn builder() -> reqwest::ClientBuilder {
             reqwest::Client::builder()
-                .add_root_certificate(reqwest::Certificate::from_der(&material().root).unwrap())
         }
 
         /// What a server answers a request for `path` with: the raw HTTP/1.1 response, or
@@ -1729,14 +1789,12 @@ mod tests {
                 let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
                     rustls::pki_types::PrivatePkcs8KeyDer::from(material.key.clone()),
                 );
-                let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .unwrap();
+                let config = rustls::ServerConfig::builder_with_provider(provider())
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(certs, key)
+                    .unwrap();
                 tokio_rustls::TlsAcceptor::from(Arc::new(config))
             });
             tokio::spawn(async move {
@@ -3019,16 +3077,46 @@ mod tests {
         assert_eq!(cache.kept.as_ref().unwrap().config, k3.config);
     }
 
-    /// An HTTP/2 relay that takes a request and then refuses its stream (`REFUSED_STREAM`)
-    /// may have delivered it: the HTTP stack must not send it again on its own. The crate's own
-    /// build speaks HTTP/1.1 only, but an application whose other dependencies turn on
-    /// reqwest's `http2` gets HTTP/2 to relays (cargo merges features), so the test runs with
-    /// it on (a dev-dependency): keep it.
-    #[tokio::test]
-    async fn an_http2_refused_stream_is_not_sent_again() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let (envelope, signer) = signed_envelope();
-        let posts = std::sync::Arc::new(AtomicUsize::new(0));
+    /// The TLS configuration handed to reqwest: X25519MLKEM768 only, the TLS 1.3 cipher suites,
+    /// ALPN `http/1.1`.
+    #[test]
+    fn the_relay_tls_is_hybrid_only() {
+        use rustls::{CipherSuite, NamedGroup};
+        let config = relay_tls_config().unwrap();
+        let provider = config.crypto_provider();
+        assert_eq!(
+            provider
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect::<Vec<_>>(),
+            [NamedGroup::X25519MLKEM768]
+        );
+        assert_eq!(
+            provider
+                .cipher_suites
+                .iter()
+                .map(|s| s.suite())
+                .collect::<Vec<_>>(),
+            [
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+                CipherSuite::TLS13_AES_128_GCM_SHA256,
+                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            ]
+        );
+        assert_eq!(config.alpn_protocols, [b"http/1.1".to_vec()]);
+    }
+
+    /// A TLS handshake of a `Client`'s HTTP stack with a server that has the key exchange
+    /// `groups` only: the server's view of it (handshake kind and negotiated group, or why it
+    /// failed) and what the client's request returned.
+    async fn handshake_with(
+        groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> (
+        Result<(Option<rustls::HandshakeKind>, Option<rustls::NamedGroup>), String>,
+        Result<reqwest::StatusCode, Error>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let material = tls::material();
@@ -3038,77 +3126,90 @@ mod tests {
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(material.key.clone()),
         );
-        let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
-        let counter = posts.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((tcp, _)) = listener.accept().await else {
-                    return;
-                };
-                let acceptor = acceptor.clone();
-                let counter = counter.clone();
-                let envelope = envelope.clone();
-                tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(tcp).await else {
-                        return;
-                    };
-                    let Ok(mut connection) = h2::server::handshake(tls).await else {
-                        return;
-                    };
-                    // Every stream in a task of its own, so that the connection keeps being
-                    // driven (frames of a request body arrive through it) while one is read.
-                    while let Some(Ok((request, mut respond))) = connection.accept().await {
-                        let counter = counter.clone();
-                        let envelope = envelope.clone();
-                        tokio::spawn(async move {
-                            if request.method() == http::Method::GET {
-                                let response = http::Response::builder()
-                                    .status(200)
-                                    .header("content-type", "application/json")
-                                    .body(())
-                                    .unwrap();
-                                let mut send = respond.send_response(response, false).unwrap();
-                                let _ = send.send_data(bytes::Bytes::from(envelope.clone()), true);
-                            } else {
-                                // Read the whole request, as a relay that forwarded it would.
-                                let mut body = request.into_body();
-                                while let Some(Ok(chunk)) = body.data().await {
-                                    let _ = body.flow_control().release_capacity(chunk.len());
-                                }
-                                counter.fetch_add(1, Ordering::SeqCst);
-                                respond.send_reset(h2::Reason::REFUSED_STREAM);
-                            }
-                        });
-                    }
-                });
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: groups,
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let config = std::sync::Arc::new(
+            rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        );
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = match tokio_rustls::TlsAcceptor::from(config).accept(tcp).await {
+                Ok(stream) => stream,
+                Err(e) => return Err(e.to_string()),
+            };
+            let (_, conn) = stream.get_ref();
+            let seen = (
+                conn.handshake_kind(),
+                conn.negotiated_key_exchange_group().map(|g| g.name()),
+            );
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).await.unwrap_or(0) == 1 {
+                head.push(byte[0]);
             }
+            let _ = stream.write_all(&tls::response("200 OK", &[], b"")).await;
+            let _ = stream.shutdown().await;
+            Ok(seen)
         });
-        let base = format!("https://localhost:{port}");
-        let client = Client::checked(
-            format!("{base}/relay"),
-            signed_at(format!("{base}/ohttp-configs/signed"), signer),
+        let (_, signer) = signed_envelope();
+        let client = Client::assemble(
+            format!("https://localhost:{port}/relay"),
+            signed_at(
+                format!("https://localhost:{port}/ohttp-configs/signed"),
+                signer,
+            ),
             tls::builder(),
+            true,
         )
         .unwrap();
-        let request = Request::new("POST", "backend.example", "/v1/write").body(vec![1; 64]);
-        assert!(client
-            .send(&request, Duration::from_secs(10))
+        let answer = client
+            .http
+            .get(format!("https://localhost:{port}/probe"))
+            .send()
             .await
-            .is_err());
+            .map(|r| r.status())
+            .map_err(Error::from);
+        let seen = tokio::time::timeout(Duration::from_secs(20), server)
+            .await
+            .expect("no handshake within 20 s")
+            .unwrap();
+        (seen, answer)
+    }
+
+    /// A relay with the hybrid group: a full handshake on X25519MLKEM768 (the client's one key
+    /// share), no HelloRetryRequest.
+    #[tokio::test]
+    async fn a_hybrid_relay_gets_x25519mlkem768() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let (seen, answer) = handshake_with(vec![kx_group::X25519MLKEM768, kx_group::X25519]).await;
         assert_eq!(
-            posts.load(Ordering::SeqCst),
-            1,
-            "sent again after REFUSED_STREAM"
+            seen,
+            Ok((
+                Some(rustls::HandshakeKind::Full),
+                Some(rustls::NamedGroup::X25519MLKEM768),
+            ))
         );
+        assert_eq!(answer.unwrap(), reqwest::StatusCode::OK);
+    }
+
+    /// A classical relay (X25519 only) is refused: no group in common, the handshake fails on
+    /// both sides and the request is a TLS error.
+    #[tokio::test]
+    async fn a_classical_relay_is_refused() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let (seen, answer) = handshake_with(vec![kx_group::X25519]).await;
+        assert!(seen.is_err(), "{seen:?}");
+        match answer {
+            Err(Error::Http(e)) => assert_eq!(e.kind(), HttpErrorKind::Tls, "{e:?}"),
+            other => panic!("not a TLS error: {other:?}"),
+        }
     }
 
     #[test]

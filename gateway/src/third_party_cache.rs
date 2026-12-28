@@ -698,8 +698,8 @@ mod tests {
         use crate::store::test_support::{store_missing, STORE_CONNECT_TIMEOUT};
         let url = "redis://127.0.0.1:6379/0";
         let reachable = async {
-            let client = redis::Client::open(url)?;
-            redis::aio::ConnectionManager::new(client).await
+            let client = crate::store_conn::client(url)?;
+            crate::store_conn::manager(client).await
         };
         match tokio::time::timeout(STORE_CONNECT_TIMEOUT, reachable).await {
             Ok(Ok(_)) => {}

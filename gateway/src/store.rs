@@ -610,8 +610,8 @@ pub(crate) mod test_support {
         const B: &str = "redis://127.0.0.1:6392";
         async fn primary(url: &str) -> Option<bool> {
             let ask = async {
-                let client = redis::Client::open(url).ok()?;
-                let mut c = redis::aio::ConnectionManager::new(client).await.ok()?;
+                let client = crate::store_conn::client(url).ok()?;
+                let mut c = crate::store_conn::manager(client).await.ok()?;
                 let v: redis::Value = redis::cmd("ROLE").query_async(&mut c).await.ok()?;
                 crate::store_conn::parse_role(&v)
             };

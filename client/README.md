@@ -33,6 +33,14 @@ Wallet → Relay (independent operator) → OHTTP Gateway → lightwalletd / all
 HPKE suite: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM. Minimum supported Rust version:
 1.89.
 
+## Building
+
+The feature `client` (default) uses rustls with the aws-lc-rs provider for the relay connections
+(TLS 1.3, the post-quantum hybrid X25519MLKEM768 only), so it builds the AWS-LC C library (crate
+`aws-lc-sys`): a C compiler and archiver for the target are needed. `--no-default-features` (the
+sans-IO build) does not build aws-lc-sys; CI checks that. CI builds and tests the crate on x86_64 Linux; for other targets
+aws-lc-sys's documentation is the reference.
+
 ## Usage
 
 The crate carries no endpoint, host name or key: the application passes the OHTTP configuration

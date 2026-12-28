@@ -1,0 +1,6 @@
+/.github/ @y4ssi
+/scripts/check-client-dependency-graph.sh @y4ssi
+/scripts/check-client-dependency-graph-test.sh @y4ssi
+/client/Cargo.toml @y4ssi
+/client/Cargo.lock @y4ssi
+/client/dependency-graph.txt @y4ssi

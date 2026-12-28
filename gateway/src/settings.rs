@@ -89,14 +89,18 @@ pub enum SecretUse {
     Required,
 }
 
-/// One setting.
+/// One setting. Built only by this module's constructors (`#[non_exhaustive]`: a new field is
+/// no breaking change for other crates).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Setting {
     /// The variable.
     pub env: &'static str,
     pub place: Place,
     pub kind: Kind,
     pub secret: SecretUse,
+    /// A store URL (`store`): a Redis-protocol store the gateway connects to.
+    pub store: bool,
 }
 
 impl Setting {
@@ -120,6 +124,7 @@ const fn tuning(env: &'static str, kind: Kind) -> Setting {
         env,
         place: Place::Common,
         kind,
+        store: false,
         secret: SecretUse::Never,
     }
 }
@@ -129,6 +134,7 @@ const fn deployment(env: &'static str, kind: Kind) -> Setting {
         env,
         place: Place::Host,
         kind,
+        store: false,
         secret: SecretUse::Never,
     }
 }
@@ -138,6 +144,7 @@ const fn store(env: &'static str, kind: Kind) -> Setting {
         env,
         place: Place::Host,
         kind,
+        store: true,
         secret: SecretUse::Allowed,
     }
 }
@@ -151,6 +158,12 @@ pub fn secret_variables() -> impl Iterator<Item = &'static str> {
         .map(|s| s.env)
 }
 
+/// The store URL settings (`store`): every Redis-protocol store the gateway connects to, as the
+/// one table of settings lists them (a URL that may carry a password through a secret).
+pub fn store_url_settings() -> impl Iterator<Item = &'static Setting> {
+    SETTINGS.iter().filter(|s| s.store)
+}
+
 /// Whether `var` is the variable of a secret setting ([`secret_variables`]).
 pub fn is_secret_variable(var: &str) -> bool {
     secret_variables().any(|v| v == var)
@@ -161,6 +174,7 @@ const fn secret(env: &'static str, place: Place) -> Setting {
         env,
         place,
         kind: Kind::Str,
+        store: false,
         secret: SecretUse::Required,
     }
 }

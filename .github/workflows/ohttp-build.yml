@@ -256,6 +256,9 @@ jobs:
           cargo test --locked
           # The tests against a local gateway use the unsigned source (insecure-plain-key-config).
           cargo test --locked --all-features
+          # The sans-IO build (no feature `client`, what wallet SDKs link) does not build aws-lc-sys.
+          tree="$(cargo tree --locked --no-default-features --target all -e normal,build --prefix none)"
+          if grep -q '^aws-lc-sys ' <<< "$tree"; then echo "::error::the sans-IO build compiles aws-lc-sys"; exit 1; fi
 
       - name: Free the client build
         run: rm -rf client/target

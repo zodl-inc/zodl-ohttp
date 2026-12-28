@@ -1276,10 +1276,12 @@ fn transport_failure(error: &reqwest::Error) -> String {
 }
 
 /// The HTTP stack of every exchange: as a wallet's, it follows no redirect (a 3xx is an answer,
-/// and a failure of the run). Unlike a wallet's it speaks plain HTTP too, for an origin checked
+/// and a failure of the run), and its TLS is a wallet `Client`'s (`relay_tls_config`: TLS 1.3,
+/// X25519MLKEM768 only). Unlike a wallet's it speaks plain HTTP too, for an origin checked
 /// directly.
 fn http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
+        .use_preconfigured_tls(zodl_ohttp_client::relay_tls_config()?)
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .redirect(reqwest::redirect::Policy::none())
         .build()?)
@@ -1377,10 +1379,7 @@ mod tests {
 
     #[test]
     fn a_transport_failure_is_printed_without_its_url() {
-        let http = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap();
+        let http = http_client(5).unwrap();
         // Port 0, which no server listens on (a connection to it is refused, and no other test
         // can take it), and a query naming a DNS name.
         let error = http

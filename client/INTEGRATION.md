@@ -393,6 +393,20 @@ exists only with the cargo feature `insecure-plain-key-config` and is accepted o
 its network as a `Network`. No constructor panics: a TLS backend that cannot be initialized is
 `Error::Setup`.
 
+TLS: every connection of a `Client` (relays, key-configuration URLs) uses the client's own TLS
+configuration: TLS 1.3, the post-quantum hybrid key exchange X25519MLKEM768 only (a relay without
+it is refused, `HttpErrorKind::Tls`), the web PKI root certificates, ALPN `http/1.1`. The rustls
+process default provider is neither read nor installed. This TLS is not configurable.
+
+What this changes for an application that uses rustls or reqwest itself: the feature `client`
+turns on rustls's `aws_lc_rs` provider, and no longer reqwest's `rustls-tls`. A build that also
+has ring's provider has two, so rustls picks no process default by itself: install one
+(`CryptoProvider::install_default`) before any `ClientConfig::builder()`, or that call panics.
+An application's own reqwest that got its TLS from this crate's `rustls-tls` still compiles, but
+building its client panics at run time ("No provider set"), with one provider or two: turn on
+`rustls-tls` (or a provider and roots) on that reqwest, or install a process default and give
+that reqwest roots (`rustls-tls-webpki-roots-no-provider` or `add_root_certificate`).
+
 ## 4. The sans-IO loop
 
 A caller that owns the transport runs this sequence with its `ClientProfile` (each profile

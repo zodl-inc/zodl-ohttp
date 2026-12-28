@@ -152,6 +152,10 @@ pub use chunked::{
     ChunkedResponseDecoder, ChunkedResponseOpener, PreparedChunkedRequest, ResponseEvent, SuitePin,
     CONTENT_TYPE_CHUNKED_REQ, CONTENT_TYPE_CHUNKED_RES,
 };
+/// The TLS configuration of a [`Client`]'s connections (feature `unstable-relay-tls`): unstable,
+/// not covered by semantic versioning; it names rustls types.
+#[cfg(feature = "unstable-relay-tls")]
+pub use client::relay_tls_config;
 #[cfg(all(feature = "client", feature = "unstable-anti-rollback"))]
 pub use client::EnvelopeV2Source;
 #[cfg(feature = "client")]

@@ -1,0 +1,34 @@
+name: Client dependency graph
+
+# The client's dependency graph (scripts/check-client-dependency-graph.sh) must match the
+# checked-in client/dependency-graph.txt. A change to it is reviewed as the diff of that file.
+
+on:
+  pull_request:
+    branches:
+      - main
+      - public-main
+
+permissions:
+  contents: read
+
+jobs:
+  client-graph:
+    name: Client dependency graph
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          bash scripts/check-toolchain.sh rustc
+
+      - name: Compare the client's dependency graph with client/dependency-graph.txt
+        run: bash scripts/check-client-dependency-graph.sh
+
+      - name: Test the checker
+        run: bash scripts/check-client-dependency-graph-test.sh

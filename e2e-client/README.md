@@ -99,6 +99,10 @@ but the scheme; without it an `http://` URL is refused with an error naming the 
 scheme must be written in lower case, `http://` as `https://`: `HTTP://` and `HTTPS://` are
 refused, with or without the opt-in.
 
+Every `https://` connection (relay, key configuration, DNS-over-HTTPS resolvers, an origin checked
+directly) uses a wallet `Client`'s TLS: TLS 1.3 with the post-quantum hybrid key exchange
+X25519MLKEM768 only; a server without it is refused.
+
 The key configuration at `<config_url>` is read as `OHTTP_E2E_KEY_CONFIG_SOURCE` says: `signed`
 (the envelope, verified against the configured signing key of `NETWORK`) or `plain` (the
 unsigned `application/ohttp-keys` document). Unset, the tool guesses as older versions did:

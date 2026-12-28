@@ -164,12 +164,144 @@ const PEER_PING_FAILURES_RECONNECT: u32 = 2;
 /// Upper bound of the peer reconnect backoff: a connect attempt is cheap, and the peer should be
 /// back as soon as its DNS name points at the new primary.
 const PEER_RECONNECT_MAX_BACKOFF_SECS: u64 = 5;
-/// Budget for opening a replay peer connection (TCP, TLS, AUTH). Without it, a connect to an
-/// address that no longer answers (the old primary right after a failover, before its DNS name
-/// moves) waits for the kernel's SYN retries, which can take minutes; the next attempt resolves
-/// the name again. Above the ~6.3 s of ConnectionManager's own retries on a
-/// refused connection, so those still end with their own error.
+/// Budget for opening a replay peer connection (`store_conn::open_checked`: TCP, TLS, AUTH, then
+/// `ROLE`), all of it. A connect to an address that no longer answers (the old primary right
+/// after a failover, before its DNS name moves) is cut here, and the next attempt resolves the
+/// name again. The connection's own retries of a refused connection (`store_conn::open`: 3
+/// retries, 0.47 s to 0.93 s of delays) end well within it with their own error; an address that
+/// does not answer is cut by `store_conn::STORE_OPEN_BUDGET` (the same 10 s) or by this budget,
+/// whichever comes first.
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Budget of one connection attempt to the cache Redis (the first one and each reconnect, with
+/// `ConnectionManager`'s own retries): a connect to an address that does not answer, or a store
+/// that accepts and never answers, must not hold the reconnect loop. Its own value (not
+/// `PEER_CONNECT_TIMEOUT`'s): `CACHE_MANAGER_RETRIES` and `CACHE_ATTEMPT_TIMEOUT` are sized to fit
+/// in it (`the_cache_manager_retries_fit_in_the_cache_budget`).
+const CACHE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// `ConnectionManager`'s own retries for the cache Redis, and the budget of each of its attempts:
+/// all of them, delays included, fit in `CACHE_CONNECT_TIMEOUT` (8.93 s at most), so the budget
+/// never cuts a retry that would still have connected. A cache that refuses connections is
+/// retried for 0.47 s to 0.93 s (100, 200 and 400 ms on average); the cache's own reconnect loop
+/// (`spawn_cache_reconnect_task`) retries after that.
+const CACHE_MANAGER_RETRIES: usize = 3;
+const CACHE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The outcome of one connection attempt to the cache Redis (`open_cache`).
+enum CacheOpen {
+    Open(ConnectionManager),
+    /// `store_conn::is_no_tls_provider`: a fault of the process, never a missing store.
+    NoTlsProvider(redis::RedisError),
+    InvalidUrl(redis::RedisError),
+    /// Not reached or not answering within the budget (the error as logged).
+    Failed(String),
+    /// The store's TLS failed (`store_conn::tls_failure`: its kind): an untrusted certificate,
+    /// a refused handshake. The cache stays fail-open (a performance cache, never a security
+    /// store), but this is logged at warn level on every attempt.
+    TlsFailed(&'static str),
+    /// The store refused the connection's credentials or rights (`store_conn::auth_failure`:
+    /// its kind only, never the user name or the reply text): a configuration fault. Fail-open
+    /// as well, and logged at warn level on every attempt.
+    AuthFailed(&'static str),
+    /// The probe (`open_cache`) got another refusal from the store (its error code only, e.g.
+    /// `ERR`, `LOADING`), or replies no store gives to it ("unexpected reply"): no cache for now
+    /// (fail-open), logged at warn level on every attempt (field `probe`).
+    ProbeRefused(String),
+}
+
+/// Budget of the probe of a cache Redis connection just opened (`open_cache`).
+const CACHE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The namespace of every cache key of `network` and `backend_host` (`ohttp:{network}:
+/// {backend_host}:`): the cached entries (`key_prefix_for_epoch`), the chain state
+/// (`chain_key_prefix`) and the probe key all start with it.
+fn cache_namespace(network: &str, backend_host: &str) -> String {
+    format!("ohttp:{network}:{backend_host}:")
+}
+
+/// The cache's probe key (`open_cache`): in the namespace of its keys (`cache_namespace`), only
+/// read (`MGET`), never written.
+fn cache_probe_key(network: &str, backend_host: &str) -> String {
+    cache_namespace(network, backend_host) + "probe"
+}
+
+/// One connection attempt to the cache Redis at `url`, within `budget`, then a probe within
+/// `CACHE_PROBE_TIMEOUT`: `PING` and an `MGET` of `probe_key` (a key of the cache's namespace,
+/// which need not exist; `MGET` as the cache's own reads). Reads only: the cache must stay usable for reads whatever its writes,
+/// scripts or ACL allow beyond them (refused writes show in the cache error metrics). A
+/// store that accepts the connection but refuses these (a password needed and none given, an
+/// ACL without them: `NOAUTH`, `NOPERM`) is `AuthFailed`; any other refusal `ProbeRefused`
+/// (its code); no answer within the probe's budget `Failed`.
+async fn open_cache(url: &str, probe_key: &str, budget: Duration) -> CacheOpen {
+    let client = match crate::store_conn::client(url) {
+        Ok(client) => client,
+        Err(e) if crate::store_conn::is_no_tls_provider(&e) => return CacheOpen::NoTlsProvider(e),
+        Err(e) => return CacheOpen::InvalidUrl(e),
+    };
+    let manager =
+        crate::store_conn::manager_with(client, CACHE_MANAGER_RETRIES, CACHE_ATTEMPT_TIMEOUT);
+    let conn = match timeout(budget, manager).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => return open_failure(&e),
+        Err(_) => return CacheOpen::Failed(format!("no connection within {budget:?}")),
+    };
+    let mut probe = conn.clone();
+    let checked = timeout(CACHE_PROBE_TIMEOUT, async {
+        let pong = redis::cmd("PING")
+            .query_async::<redis::Value>(&mut probe)
+            .await?;
+        let got = redis::cmd("MGET")
+            .arg(probe_key)
+            .query_async::<redis::Value>(&mut probe)
+            .await?;
+        Ok::<_, redis::RedisError>(probe_replies_expected(&pong, &got))
+    })
+    .await;
+    match checked {
+        Ok(Ok(true)) => CacheOpen::Open(conn),
+        // Answered, but not as a store answers these: no cache (as a refusal, warn, gauge 0).
+        Ok(Ok(false)) => CacheOpen::ProbeRefused("unexpected reply".to_string()),
+        Ok(Err(e)) => match open_failure(&e) {
+            CacheOpen::Failed(_) if e.code().is_some() => CacheOpen::ProbeRefused(probe_code(&e)),
+            other => other,
+        },
+        Err(_) => CacheOpen::Failed(format!(
+            "no answer to the probe within {CACHE_PROBE_TIMEOUT:?}"
+        )),
+    }
+}
+
+/// Whether the probe's replies are what a store answers: `PONG` to `PING`, and to `MGET` of one
+/// key an array of exactly one value, nil or a string (`Vec<Option<Vec<u8>>>` of one element,
+/// as the cache's reads decode it).
+fn probe_replies_expected(pong: &redis::Value, got: &redis::Value) -> bool {
+    use redis::Value;
+    let pong_ok = matches!(pong, Value::SimpleString(s) if s == "PONG");
+    let got_ok = matches!(got, Value::Array(items) if items.len() == 1
+        && matches!(items[0], Value::Nil | Value::BulkString(_)));
+    pong_ok && got_ok
+}
+
+/// The error code of a refusal, for a log line: letters and digits only, at most 32.
+fn probe_code(e: &redis::RedisError) -> String {
+    e.code()
+        .unwrap_or("error")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(32)
+        .collect()
+}
+
+/// The outcome of a failed cache open or probe.
+fn open_failure(e: &redis::RedisError) -> CacheOpen {
+    if let Some(kind) = crate::store_conn::tls_failure(e) {
+        CacheOpen::TlsFailed(kind)
+    } else if let Some(kind) = crate::store_conn::auth_failure(e) {
+        CacheOpen::AuthFailed(kind)
+    } else {
+        CacheOpen::Failed(store_error(e))
+    }
+}
+
 /// Consecutive failed housekeeping PINGs after which the cache Redis connection is dropped and
 /// reopened (a hung connection never errors, so ConnectionManager would keep it). The cache is
 /// fail-open: meanwhile requests are cache misses.
@@ -611,6 +743,7 @@ enum HubFallback {
 }
 
 /// The outcome of the local replica wait of a WRITE nonce.
+#[derive(Debug)]
 enum LocalWait {
     Acked,
     /// The nonce is on the local primary (`SET XX` succeeded) but fewer replicas acknowledged
@@ -1184,12 +1317,15 @@ async fn run_on_slot_with<T: Send + 'static>(
     match tokio::time::timeout_at(deadline, task).await {
         Ok(Ok(Some(r))) => Ok(r),
         Ok(Ok(None)) => Err(elapsed().await),
-        Ok(Err(_)) => Ok(Err(redis::RedisError::from((
-            redis::ErrorKind::IoError,
-            "WAIT command did not complete",
-        )))),
+        Ok(Err(_)) => Ok(Err(wait_task_lost())),
         Err(e) => Err(e),
     }
+}
+
+/// The error of a `WAIT` command whose task ended without an answer: an I/O error (the
+/// connection's command never completed), a failover signal for any store.
+fn wait_task_lost() -> redis::RedisError {
+    redis::RedisError::from((redis::ErrorKind::Io, "WAIT command did not complete"))
 }
 
 /// Two different connections of one store's `WAIT` pool timing out within this long mean the
@@ -1664,6 +1800,12 @@ impl ReplayPeers {
     /// Connect to every peer. A peer that is unreachable now is retried in the background
     /// (and counted as `disconnected` meanwhile), so an outage of the link between origins never stops a gateway
     /// from starting.
+    ///
+    /// Precondition: a `rediss://` peer needs the process default TLS provider installed first
+    /// (`store_conn::client`; the gateway's `main` does, and its start refuses such a URL
+    /// without one: `store_conn::validate_store_urls`). Without it such a peer never
+    /// connects: that is logged at error level and counted in
+    /// `ohttp_store_no_tls_provider_total`, never taken for a store outage silently.
     pub async fn connect(
         urls: &[String],
         network: String,
@@ -1696,6 +1838,25 @@ impl ReplayPeers {
         first_label: usize,
         standby: bool,
     ) -> Self {
+        let (setting, store) = if standby {
+            ("REPLAY_STANDBY_URLS", "replay_standby")
+        } else {
+            ("REPLAY_PEER_URLS", "replay_peer")
+        };
+        for (i, url) in urls.iter().enumerate() {
+            let name = format!("{setting} entry {}", i + 1);
+            match crate::store_conn::client(url.as_str()) {
+                Ok(_) => {}
+                Err(e) if crate::store_conn::is_no_tls_provider(&e) => {
+                    tracing::error!(network = %network, setting = %name, "Replay peers: a rediss:// store without the process default TLS provider (a fault of the process, not an outage of the store): it never connects");
+                    crate::health::record_store_no_tls_provider(&network, store);
+                }
+                // An invalid URL (the start refuses it: `store_conn::validate_store_urls`).
+                Err(_) => {
+                    tracing::error!(network = %network, setting = %name, "Replay peers: not a valid store URL: it never connects");
+                }
+            }
+        }
         let mut peers = Vec::with_capacity(urls.len());
         for (index, url) in urls.iter().enumerate() {
             let index = first_label + index;
@@ -1990,19 +2151,32 @@ impl ReplayPeers {
             attempt += 1;
             let mut c = (*conn).clone();
             let owned_key = key.to_string();
+            // The WAIT's error after a SET that wrote nothing: the connection's failover
+            // handling, as for an error of the pipeline (`failed` below).
+            let wait_failed = {
+                let (links, network, slot, conn) =
+                    (p.links(), self.network.clone(), slot.clone(), conn.clone());
+                move |e: &redis::RedisError| {
+                    links.command_failed(&network, FailedOn::Extra(&slot, &conn), e)
+                }
+            };
             let command = async move {
-                redis::pipe()
-                    .cmd("SET")
-                    .arg(&owned_key)
-                    .arg("1")
-                    .arg("XX")
-                    .arg("EX")
-                    .arg(REPLAY_TTL_SECS)
-                    .cmd("WAIT")
-                    .arg(replicas)
-                    .arg(timeout_ms)
-                    .query_async::<_, (Option<String>, i64)>(&mut c)
-                    .await
+                crate::store_conn::query_set_then_wait::<i64>(
+                    redis::pipe()
+                        .cmd("SET")
+                        .arg(&owned_key)
+                        .arg("1")
+                        .arg("XX")
+                        .arg("EX")
+                        .arg(REPLAY_TTL_SECS)
+                        .cmd("WAIT")
+                        .arg(replicas)
+                        .arg(timeout_ms),
+                    &mut c,
+                    0,
+                    wait_failed,
+                )
+                .await
             };
             let retire = {
                 let (network, index, url, slot, used) = (
@@ -2119,7 +2293,12 @@ impl ReplayPeers {
                     .ignore();
             }
             pipe.cmd("WAIT").arg(replicas).arg(timeout_ms);
-            match timeout(budget, pipe.query_async::<_, (i64,)>(&mut conn)).await {
+            match timeout(
+                budget,
+                crate::store_conn::query_pipe::<(i64,)>(&pipe, &mut conn),
+            )
+            .await
+            {
                 Ok(Ok((acked,))) if acked >= replicas as i64 => WriteBackResult::Acked,
                 Ok(Ok((acked,))) => WriteBackResult::Short(format!(
                     "peer {}: acknowledged by {acked} of {replicas} replica(s)",
@@ -2264,7 +2443,7 @@ impl ReplayPeers {
                 .arg("XX")
                 .arg("EX")
                 .arg(REPLAY_TTL_SECS)
-                .query_async::<_, Option<String>>(&mut conn),
+                .query_async::<Option<String>>(&mut conn),
         )
         .await;
         match r {
@@ -2469,7 +2648,7 @@ impl ReplayPeers {
                 .arg("GET")
                 .arg("EX")
                 .arg(ttl_secs)
-                .query_async::<_, Option<String>>(&mut conn)
+                .query_async::<Option<String>>(&mut conn)
                 .await
         };
         let retire = {
@@ -2567,7 +2746,7 @@ impl ReplayPeers {
                 .arg("NX")
                 .arg("EX")
                 .arg(ttl_secs)
-                .query_async::<_, Option<String>>(&mut conn)
+                .query_async::<Option<String>>(&mut conn)
                 .await
         })
         .await
@@ -2730,19 +2909,32 @@ impl ReplayPeers {
         // a node is not the primary drops all of the peer's connections).
         let mut c = (*conn).clone();
         let (owned_key, owned_value) = (key.to_string(), value.to_string());
+        // The WAIT's error after a SET that wrote nothing (a held nonce): the connection's
+        // failover handling, as for an error of the pipeline (`failed` below).
+        let wait_failed = {
+            let (links, network, slot, conn) =
+                (p.links(), self.network.clone(), slot.clone(), conn.clone());
+            move |e: &redis::RedisError| {
+                links.command_failed(&network, FailedOn::Extra(&slot, &conn), e)
+            }
+        };
         let command = async move {
-            redis::pipe()
-                .cmd("SET")
-                .arg(&owned_key)
-                .arg(&owned_value)
-                .arg("NX")
-                .arg("EX")
-                .arg(ttl_secs)
-                .cmd("WAIT")
-                .arg(replicas)
-                .arg(timeout_ms)
-                .query_async::<_, (Option<String>, i64)>(&mut c)
-                .await
+            crate::store_conn::query_set_then_wait::<i64>(
+                redis::pipe()
+                    .cmd("SET")
+                    .arg(&owned_key)
+                    .arg(&owned_value)
+                    .arg("NX")
+                    .arg("EX")
+                    .arg(ttl_secs)
+                    .cmd("WAIT")
+                    .arg(replicas)
+                    .arg(timeout_ms),
+                &mut c,
+                0,
+                wait_failed,
+            )
+            .await
         };
         // The connection is handled like that of a `confirm_peer` attempt (the command's task:
         // `run_on_slot_with`): an error drops it (a signal about the node the peer's others as
@@ -2848,7 +3040,7 @@ impl ReplayPeers {
                 .arg("GET")
                 .arg("EX")
                 .arg(ttl_secs)
-                .query_async::<_, Option<String>>(&mut conn),
+                .query_async::<Option<String>>(&mut conn),
         )
         .await;
         let taken = || {
@@ -2949,7 +3141,7 @@ impl ReplayPeers {
                 let ok = matches!(
                     timeout(
                         self.timeout,
-                        redis::cmd("PING").query_async::<_, String>(&mut conn)
+                        redis::cmd("PING").query_async::<String>(&mut conn)
                     )
                     .await,
                     Ok(Ok(pong)) if pong == "PONG"
@@ -2984,7 +3176,7 @@ impl ReplayPeers {
         let mut conn = (**used).clone();
         let answer = timeout(
             self.timeout,
-            redis::cmd("ROLE").query_async::<_, redis::Value>(&mut conn),
+            redis::cmd("ROLE").query_async::<redis::Value>(&mut conn),
         )
         .await;
         if let Ok(Ok(v)) = answer {
@@ -3018,7 +3210,7 @@ impl ReplayPeers {
             return;
         };
         let mut conn = (*used).clone();
-        let command = async move { redis::cmd("PING").query_async::<_, String>(&mut conn).await };
+        let command = async move { redis::cmd("PING").query_async::<String>(&mut conn).await };
         let retire = {
             let (network, index, url, slot, used) = (
                 self.network.clone(),
@@ -3082,7 +3274,7 @@ impl ReplayPeer {
     /// A new connection (the name is resolved again), accepted only on a primary: right after
     /// a failover of the peer's store its endpoint name can still reach the demoted node.
     async fn open(url: &str) -> anyhow::Result<ConnectionManager> {
-        let client = redis::Client::open(url)?;
+        let client = crate::store_conn::client(url)?;
         match timeout(
             PEER_CONNECT_TIMEOUT,
             crate::store_conn::open_checked(&client, Role::Primary),
@@ -3262,7 +3454,7 @@ impl PeerSink for ReplayPeers {
                     .arg("EX")
                     .arg(ttl_secs);
             }
-            pipe.query_async::<_, Vec<Option<String>>>(&mut conn)
+            crate::store_conn::query_pipe::<Vec<Option<String>>>(&pipe, &mut conn)
                 .await
                 .map_err(|e| {
                     links.command_failed(&network, FailedOn::Main(&used), &e);
@@ -3278,7 +3470,7 @@ impl PeerSink for ReplayPeers {
                 return Err("disconnected".to_string());
             };
             let mut conn = (*conn).clone();
-            match redis::cmd("PING").query_async::<_, String>(&mut conn).await {
+            match redis::cmd("PING").query_async::<String>(&mut conn).await {
                 Ok(pong) if pong == "PONG" => Ok(()),
                 Ok(other) => Err(format!("unexpected PING reply {other}")),
                 Err(e) => Err(store_error(&e)),
@@ -3379,25 +3571,48 @@ impl ResponseCache {
     ) -> anyhow::Result<Self> {
         // Try to connect to cache Redis; if it fails, log and continue with None (fail-open).
         // A background retry task will attempt reconnection.
-        let cache_conn = match redis::Client::open(redis_url) {
-            Ok(client) => match ConnectionManager::new(client).await {
-                Ok(conn) => {
-                    info!(network = %network, "Redis cache connected");
-                    Some(conn)
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to connect to Redis cache, continuing without cache (will retry in background): {}",
-                        e
-                    );
-                    None
-                }
-            },
-            Err(e) => {
+        let probe_key = cache_probe_key(&network, &backend_host);
+        let cache_conn = match open_cache(redis_url, &probe_key, CACHE_CONNECT_TIMEOUT).await {
+            CacheOpen::Open(conn) => {
+                info!(network = %network, "Redis cache connected");
+                crate::health::record_cache_redis_connected(&network, true);
+                Some(conn)
+            }
+            // A fault of the process, not of the store: never tolerated as a missing cache.
+            CacheOpen::NoTlsProvider(e) => {
+                crate::health::record_store_no_tls_provider(&network, "cache");
+                crate::health::record_cache_redis_connected(&network, false);
+                return Err(anyhow::Error::from(e).context("cache Redis"));
+            }
+            CacheOpen::Failed(e) => {
+                warn!(
+                    "Failed to connect to Redis cache, continuing without cache (will retry in background): {}",
+                    e
+                );
+                crate::health::record_cache_redis_connected(&network, false);
+                None
+            }
+            CacheOpen::TlsFailed(kind) => {
+                warn!(network = %network, tls_error = kind, "Redis cache TLS failed, continuing without cache (fail-open; retried in background)");
+                crate::health::record_cache_redis_connected(&network, false);
+                None
+            }
+            CacheOpen::AuthFailed(kind) => {
+                warn!(network = %network, auth_error = kind, "Redis cache refused the credentials or rights, continuing without cache (fail-open; retried in background)");
+                crate::health::record_cache_redis_connected(&network, false);
+                None
+            }
+            CacheOpen::ProbeRefused(code) => {
+                warn!(network = %network, probe = %code, "Redis cache refused the connection probe, continuing without cache (fail-open; retried in background)");
+                crate::health::record_cache_redis_connected(&network, false);
+                None
+            }
+            CacheOpen::InvalidUrl(e) => {
                 warn!(
                     "Invalid Redis cache URL, continuing without cache (will retry in background): {}",
                     e
                 );
+                crate::health::record_cache_redis_connected(&network, false);
                 None
             }
         };
@@ -3489,23 +3704,50 @@ impl ResponseCache {
 
     /// Attempt to (re)connect to the cache Redis. Returns true if successful.
     async fn try_reconnect_cache(&self) -> bool {
-        match redis::Client::open(self.cache_redis_url.as_str()) {
-            Ok(client) => match ConnectionManager::new(client).await {
-                Ok(conn) => {
-                    self.cache_conn.store(Some(Arc::new(conn)));
-                    info!(network = %self.network, "Redis cache reconnected successfully");
-                    true
-                }
-                Err(e) => {
-                    debug!(network = %self.network, error = %store_error(&e), "Redis cache reconnection attempt failed");
-                    false
-                }
-            },
-            Err(e) => {
+        let probe_key = cache_probe_key(&self.network, &self.backend_host);
+        let connected = match open_cache(
+            self.cache_redis_url.as_str(),
+            &probe_key,
+            CACHE_CONNECT_TIMEOUT,
+        )
+        .await
+        {
+            CacheOpen::Open(conn) => {
+                self.cache_conn.store(Some(Arc::new(conn)));
+                info!(network = %self.network, "Redis cache reconnected successfully");
+                true
+            }
+            CacheOpen::Failed(e) => {
+                warn!(network = %self.network, error = %e, "Redis cache reconnection attempt failed (fail-open: requests miss the cache)");
+                false
+            }
+            CacheOpen::TlsFailed(kind) => {
+                warn!(network = %self.network, tls_error = kind, "Redis cache TLS failed on reconnect (fail-open: requests miss the cache)");
+                false
+            }
+            CacheOpen::AuthFailed(kind) => {
+                warn!(network = %self.network, auth_error = kind, "Redis cache refused the credentials or rights on reconnect (fail-open: requests miss the cache)");
+                false
+            }
+            CacheOpen::ProbeRefused(code) => {
+                warn!(network = %self.network, probe = %code, "Redis cache refused the connection probe on reconnect (fail-open: requests miss the cache)");
+                false
+            }
+            CacheOpen::InvalidUrl(e) => {
                 warn!(network = %self.network, error = %store_error(&e), "Invalid Redis cache URL during reconnect");
                 false
             }
-        }
+            // Unreachable after a first connection (which refuses it, `ResponseCache::connect`):
+            // a fault of the process, logged as one.
+            CacheOpen::NoTlsProvider(e) => {
+                tracing::error!(network = %self.network, error = %store_error(&e), "Redis cache: no process default TLS provider (process fault, not a missing store)");
+                crate::health::record_store_no_tls_provider(&self.network, "cache");
+                false
+            }
+        };
+        // Every outcome sets the gauge: 1 only for an open (and probed) cache.
+        crate::health::record_cache_redis_connected(&self.network, connected);
+        connected
     }
 
     /// Keep final `GetTransaction` answers in the permanent tier `permanent` (heights
@@ -3805,19 +4047,29 @@ impl ResponseCache {
             let generation = wait_conn.generation();
             let mut conn = wait_conn.get();
             let owned_key = key.to_string();
+            // The WAIT's error after a SET that wrote nothing: this connection's failover
+            // signals, as for an error of the pipeline.
+            let wait_failed = {
+                let c = wait_conn.clone();
+                move |e: &redis::RedisError| c.observe_error(e)
+            };
             let command = async move {
-                redis::pipe()
-                    .cmd("SET")
-                    .arg(&owned_key)
-                    .arg("1")
-                    .arg("XX")
-                    .arg("EX")
-                    .arg(REPLAY_TTL_SECS)
-                    .cmd("WAIT")
-                    .arg(replicas)
-                    .arg(timeout_ms)
-                    .query_async::<_, (Option<String>, i64)>(&mut conn)
-                    .await
+                crate::store_conn::query_set_then_wait::<i64>(
+                    redis::pipe()
+                        .cmd("SET")
+                        .arg(&owned_key)
+                        .arg("1")
+                        .arg("XX")
+                        .arg("EX")
+                        .arg(REPLAY_TTL_SECS)
+                        .cmd("WAIT")
+                        .arg(replicas)
+                        .arg(timeout_ms),
+                    &mut conn,
+                    0,
+                    wait_failed,
+                )
+                .await
             };
             let retire = {
                 let c = wait_conn.clone();
@@ -3931,7 +4183,7 @@ impl ResponseCache {
                 .arg("XX")
                 .arg("EX")
                 .arg(REPLAY_TTL_SECS)
-                .query_async::<_, Option<String>>(&mut sec.get()),
+                .query_async::<Option<String>>(&mut sec.get()),
         )
         .await;
         sec.observe_timed(&r);
@@ -4494,7 +4746,7 @@ impl ResponseCache {
                     .arg(1)
                     .arg(0)
                     .arg(1)
-                    .query_async::<_, (i64, i64)>(&mut conn.get()),
+                    .query_async::<(i64, i64)>(&mut conn.get()),
             )
             .await
             .map_err(|_| anyhow::anyhow!("WAITAOF probe timed out"))?;
@@ -4504,14 +4756,7 @@ impl ResponseCache {
         // timeout or a connection error fails startup like the security connection itself.
         let probe = match probe.await {
             Ok((conn, Ok(_))) => Ok(conn),
-            Ok((_, Err(e)))
-                if matches!(
-                    e.kind(),
-                    redis::ErrorKind::ResponseError | redis::ErrorKind::ExtensionError
-                ) =>
-            {
-                Err(anyhow::Error::from(e))
-            }
+            Ok((_, Err(e))) if waitaof_refused(&e) => Err(anyhow::Error::from(e)),
             Ok((_, Err(e))) => anyhow::bail!(
                 "REPLAY_LOCAL_WAITAOF_MS: WAITAOF probe failed: {}",
                 store_error(&e)
@@ -4557,19 +4802,23 @@ impl ResponseCache {
         let mut conn = la.conn.get();
         let budget = Duration::from_millis(la.timeout_ms) + self.redis_timeout * 2;
         let result = timeout(budget, async {
-            redis::pipe()
-                .cmd("SET")
-                .arg(key)
-                .arg("1")
-                .arg("XX")
-                .arg("EX")
-                .arg(REPLAY_TTL_SECS)
-                .cmd("WAITAOF")
-                .arg(1)
-                .arg(0)
-                .arg(la.timeout_ms)
-                .query_async::<_, (Option<String>, (i64, i64))>(&mut conn)
-                .await
+            crate::store_conn::query_set_then_wait::<(i64, i64)>(
+                redis::pipe()
+                    .cmd("SET")
+                    .arg(key)
+                    .arg("1")
+                    .arg("XX")
+                    .arg("EX")
+                    .arg(REPLAY_TTL_SECS)
+                    .cmd("WAITAOF")
+                    .arg(1)
+                    .arg(0)
+                    .arg(la.timeout_ms),
+                &mut conn,
+                (0, 0),
+                |e: &redis::RedisError| la.conn.observe_error(e),
+            )
+            .await
         })
         .await;
         la.conn.observe_timed(&result);
@@ -4878,7 +5127,7 @@ impl ResponseCache {
     async fn probe_pinned_writer(&self, conn: &Arc<StoreConn>, generation: u64) -> bool {
         let answer = timeout(
             self.pinned_write_timeout(),
-            redis::cmd("ROLE").query_async::<_, redis::Value>(&mut conn.get()),
+            redis::cmd("ROLE").query_async::<redis::Value>(&mut conn.get()),
         )
         .await;
         conn.observe_timed(&answer);
@@ -4890,7 +5139,11 @@ impl ResponseCache {
                 false
             }
             Ok(Ok(_)) => true,
-            Ok(Err(e)) if e.kind() == redis::ErrorKind::ResponseError => true,
+            Ok(Err(e))
+                if e.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::ResponseError) =>
+            {
+                true
+            }
             Ok(Err(e)) => {
                 debug!(network = %self.network, error = %store_error(&e), "pinned store ROLE failed");
                 self.mark_pinned_read_only_of(conn, generation, PINNED_PROBE_RETRY);
@@ -4999,7 +5252,7 @@ impl ResponseCache {
             self.pinned_cursor_timeout(),
             redis::cmd(cmd)
                 .arg(self.pinned_cursor_key())
-                .query_async::<_, i64>(&mut conn.get()),
+                .query_async::<i64>(&mut conn.get()),
         )
         .await;
         conn.observe_timed(&r);
@@ -5021,7 +5274,7 @@ impl ResponseCache {
             script
                 .key(self.pinned_cursor_key())
                 .arg(to)
-                .invoke_async::<_, i64>(&mut conn.get()),
+                .invoke_async::<i64>(&mut conn.get()),
         )
         .await;
         conn.observe_timed(&r);
@@ -5159,13 +5412,15 @@ impl ResponseCache {
                 .arg(self.pinned_key(height))
                 .arg(response)
                 .arg("NX")
-                .query_async::<_, Option<String>>(&mut pinned.get()),
+                .query_async::<Option<String>>(&mut pinned.get()),
         )
         .await;
         pinned.observe_timed(&res);
         Some(match res {
             Ok(Ok(_)) => true,
-            Ok(Err(e)) if e.kind() == redis::ErrorKind::ReadOnly => {
+            Ok(Err(e))
+                if e.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly) =>
+            {
                 if self.mark_pinned_read_only_of(
                     &writer.conn,
                     writer.generation,
@@ -5235,7 +5490,7 @@ impl ResponseCache {
             let bound = deadline.min(tokio::time::Instant::now() + self.redis_timeout);
             match tokio::time::timeout_at(
                 bound,
-                redis::cmd("PING").query_async::<_, String>(&mut cache_conn),
+                redis::cmd("PING").query_async::<String>(&mut cache_conn),
             )
             .await
             {
@@ -5282,7 +5537,7 @@ impl ResponseCache {
                     let c = conn.clone();
                     let command = async move {
                         let r = redis::cmd("PING")
-                            .query_async::<_, String>(&mut c.get())
+                            .query_async::<String>(&mut c.get())
                             .await;
                         c.observe(&r);
                         if r.is_ok() {
@@ -5357,7 +5612,7 @@ impl ResponseCache {
             .map(|conn| async move {
                 let r = timeout(
                     self.redis_timeout,
-                    redis::cmd("PING").query_async::<_, String>(&mut conn.get()),
+                    redis::cmd("PING").query_async::<String>(&mut conn.get()),
                 )
                 .await;
                 conn.observe_timed(&r);
@@ -5415,7 +5670,7 @@ impl ResponseCache {
         let sec = self.security_conn.as_ref()?;
         let ping = timeout(
             self.redis_timeout,
-            redis::cmd("PING").query_async::<_, String>(&mut sec.get()),
+            redis::cmd("PING").query_async::<String>(&mut sec.get()),
         )
         .await;
         sec.observe_timed(&ping);
@@ -5535,7 +5790,7 @@ impl ResponseCache {
                 .arg("NX")
                 .arg("EX")
                 .arg(REPLAY_TTL_SECS)
-                .query_async::<_, Option<String>>(&mut conn)
+                .query_async::<Option<String>>(&mut conn)
                 .await
         });
         // Peers are consulted here, concurrently with the local store, in `sync` mode only. In
@@ -6464,7 +6719,7 @@ impl ResponseCache {
                 .arg(&key)
                 .arg(initial_epoch)
                 .arg("NX")
-                .query_async::<_, Option<String>>(&mut conn)
+                .query_async::<Option<String>>(&mut conn)
                 .await
         })
         .await;
@@ -6523,14 +6778,20 @@ impl ResponseCache {
     /// Prefix of every cached entry of this epoch.
     pub fn key_prefix_for_epoch(&self, epoch: u64) -> String {
         format!(
-            "ohttp:{}:{}:{}:v{}:{}:",
-            self.network, self.backend_host, epoch, KEY_VERSION, self.policy_hash
+            "{}{}:v{}:{}:",
+            cache_namespace(&self.network, &self.backend_host),
+            epoch,
+            KEY_VERSION,
+            self.policy_hash
         )
     }
 
     /// Prefix of the chain state (index, tip, leader lock).
     pub fn chain_key_prefix(&self) -> String {
-        format!("ohttp:{}:{}:chain:v1:", self.network, self.backend_host)
+        format!(
+            "{}chain:v1:",
+            cache_namespace(&self.network, &self.backend_host)
+        )
     }
 
     /// Writes `value` under `cache_key` only if the shared epoch still equals `epoch_at_read`.
@@ -6585,8 +6846,7 @@ impl ResponseCache {
             if nx {
                 cmd.arg("NX");
             }
-            cmd.query_async::<_, Option<String>>(&mut cache_conn)
-                .await?;
+            cmd.query_async::<Option<String>>(&mut cache_conn).await?;
             return Ok(true);
         }
 
@@ -6799,6 +7059,20 @@ impl ResponseCache {
     }
 }
 
+/// Whether the WAITAOF probe's error is the store's own refusal (AOF off, an unknown command, an
+/// ACL that does not allow it): any server error reply (`ERR`, `NOPERM`, `NOSUB` or a code
+/// redis-rs does not know), never a lost connection or a timeout.
+fn waitaof_refused(e: &redis::RedisError) -> bool {
+    matches!(
+        e.kind(),
+        redis::ErrorKind::Server(
+            redis::ServerErrorKind::ResponseError
+                | redis::ServerErrorKind::NoPerm
+                | redis::ServerErrorKind::NoSub
+        ) | redis::ErrorKind::Extension
+    )
+}
+
 /// The block a pinned `GetTreeState` answer of `height` belongs to (`TreeState.hash`, decoded
 /// from hex), if it is one.
 fn pinned_tree_state_block(response: &[u8], height: u64) -> Option<Vec<u8>> {
@@ -6851,7 +7125,7 @@ impl ResponseCache {
                 };
                 cmd.arg(chunk);
                 let generation = conn.generation();
-                let r = timeout(bound, cmd.query_async::<_, Vec<T>>(&mut conn.get())).await;
+                let r = timeout(bound, cmd.query_async::<Vec<T>>(&mut conn.get())).await;
                 conn.observe_timed(&r);
                 let timed_out = match r {
                     Ok(Ok(values)) if values.len() == chunk.len() => {
@@ -7081,7 +7355,7 @@ impl crate::store::PinnedTier for ResponseCache {
                     let target = self.pinned_write_target()?;
                     let role = timeout(
                         self.pinned_write_timeout(),
-                        redis::cmd("ROLE").query_async::<_, redis::Value>(&mut target.get()),
+                        redis::cmd("ROLE").query_async::<redis::Value>(&mut target.get()),
                     )
                     .await;
                     target.observe_timed(&role);
@@ -7128,13 +7402,15 @@ impl crate::store::PinnedTier for ResponseCache {
                 self.pinned_write_timeout(),
                 redis::cmd("DEL")
                     .arg(&keys)
-                    .query_async::<_, i64>(&mut writer.conn.get()),
+                    .query_async::<i64>(&mut writer.conn.get()),
             )
             .await;
             writer.conn.observe_timed(&res);
             match res {
                 Ok(Ok(_)) => Some(true),
-                Ok(Err(e)) if e.kind() == redis::ErrorKind::ReadOnly => {
+                Ok(Err(e))
+                    if e.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly) =>
+                {
                     if self.mark_pinned_read_only_of(
                         &writer.conn,
                         writer.generation,
@@ -7210,7 +7486,7 @@ impl CacheStore for ResponseCache {
             let mut conn = (*conn).clone();
             let mut cmd = redis::cmd("MGET");
             cmd.arg(&keys);
-            let fut = cmd.query_async::<_, Vec<Option<Vec<u8>>>>(&mut conn);
+            let fut = cmd.query_async::<Vec<Option<Vec<u8>>>>(&mut conn);
             match timeout(self.redis_timeout, fut).await {
                 Ok(Ok(values)) if values.len() == n => {
                     Some(values.into_iter().map(|v| v.map(Bytes::from)).collect())
@@ -7261,7 +7537,7 @@ impl CacheStore for ResponseCache {
                         cmd.arg("EX").arg(t);
                     }
                     timeout(self.redis_timeout, async move {
-                        cmd.query_async::<_, ()>(&mut conn).await.map(|_| true)
+                        cmd.query_async::<()>(&mut conn).await.map(|_| true)
                     })
                     .await
                 }
@@ -7297,7 +7573,7 @@ impl CacheStore for ResponseCache {
                     self.redis_timeout,
                     redis::cmd("GET")
                         .arg(&epoch_key)
-                        .query_async::<_, Option<u64>>(&mut sec.get()),
+                        .query_async::<Option<u64>>(&mut sec.get()),
                 )
                 .await;
                 sec.observe_timed(&current);
@@ -7308,7 +7584,11 @@ impl CacheStore for ResponseCache {
                         for (k, v) in &entries {
                             pipe.cmd("SET").arg(k).arg(&v[..]).arg("NX").ignore();
                         }
-                        timeout(self.redis_timeout, pipe.query_async::<_, ()>(&mut conn)).await
+                        timeout(
+                            self.redis_timeout,
+                            crate::store_conn::query_pipe::<()>(&pipe, &mut conn),
+                        )
+                        .await
                     }
                     Ok(Ok(_)) => return true,
                     _ => return false,
@@ -7329,7 +7609,7 @@ impl CacheStore for ResponseCache {
                 for (k, v) in &entries {
                     inv.key(k).arg(&v[..]);
                 }
-                timeout(self.redis_timeout, inv.invoke_async::<_, i64>(&mut conn))
+                timeout(self.redis_timeout, inv.invoke_async::<i64>(&mut conn))
                     .await
                     .map(|r| r.map(|_| ()))
             };
@@ -7381,7 +7661,7 @@ impl CacheStore for ResponseCache {
             let mut conn = (*conn).clone();
             let mut cmd = redis::cmd("DEL");
             cmd.arg(&keys);
-            let fut = cmd.query_async::<_, i64>(&mut conn);
+            let fut = cmd.query_async::<i64>(&mut conn);
             match timeout(self.redis_timeout, fut).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
@@ -7403,7 +7683,7 @@ impl CacheStore for ResponseCache {
             let mut conn = (*conn).clone();
             let mut cmd = redis::cmd("SET");
             cmd.arg(&key).arg(&value).arg("NX").arg("PX").arg(ttl_ms);
-            let fut = cmd.query_async::<_, Option<String>>(&mut conn);
+            let fut = cmd.query_async::<Option<String>>(&mut conn);
             match timeout(self.redis_timeout, fut).await {
                 Ok(Ok(v)) => Some(v.is_some()),
                 Ok(Err(e)) => {
@@ -7438,7 +7718,7 @@ impl CacheStore for ResponseCache {
             let script = redis::Script::new(script);
             let mut invocation = script.key(&key);
             invocation.arg(&value).arg(ttl_ms);
-            let fut = invocation.invoke_async::<_, i64>(&mut conn);
+            let fut = invocation.invoke_async::<i64>(&mut conn);
             match timeout(self.redis_timeout, fut).await {
                 Ok(Ok(v)) => Some(v == 1),
                 Ok(Err(e)) => {
@@ -7490,7 +7770,7 @@ impl CacheStore for ResponseCache {
                 .arg(ttl_ms)
                 .arg(&guard[..])
                 .arg(holder.as_deref().unwrap_or(""));
-            let fut = invocation.invoke_async::<_, i64>(&mut conn);
+            let fut = invocation.invoke_async::<i64>(&mut conn);
             match timeout(self.redis_timeout, fut).await {
                 Ok(Ok(v)) => Some(v == 1),
                 Ok(Err(e)) => {
@@ -7540,7 +7820,7 @@ impl CacheStore for ResponseCache {
             for (k, v, ttl) in &entries {
                 invocation.key(k).arg(&v[..]).arg(*ttl);
             }
-            let fut = invocation.invoke_async::<_, i64>(&mut conn);
+            let fut = invocation.invoke_async::<i64>(&mut conn);
             match timeout(self.redis_timeout, fut).await {
                 Ok(Ok(v)) => Some(v == 1),
                 Ok(Err(e)) => {
@@ -7580,7 +7860,7 @@ impl CacheStore for ResponseCache {
             for k in &keys {
                 invocation.key(k);
             }
-            let fut = invocation.invoke_async::<_, i64>(&mut conn);
+            let fut = invocation.invoke_async::<i64>(&mut conn);
             match timeout(self.redis_timeout, fut).await {
                 Ok(Ok(v)) => Some(v == 1),
                 Ok(Err(e)) => {
@@ -7627,7 +7907,7 @@ impl CacheStore for ResponseCache {
                 .arg(&value.to_be_bytes()[..])
                 .arg(value)
                 .arg(ttl_secs);
-            let fut = invocation.invoke_async::<_, i64>(&mut conn);
+            let fut = invocation.invoke_async::<i64>(&mut conn);
             match timeout(self.redis_timeout, fut).await {
                 Ok(Ok(v)) => Some(v == 1),
                 Ok(Err(e)) => {
@@ -7653,7 +7933,7 @@ impl CacheStore for ResponseCache {
                         self.redis_timeout,
                         redis::cmd("GET")
                             .arg(format!("epoch:{}", self.network))
-                            .query_async::<_, Option<u64>>(&mut sec.get()),
+                            .query_async::<Option<u64>>(&mut sec.get()),
                     )
                     .await;
                     sec.observe_timed(&r);
@@ -7669,7 +7949,7 @@ impl CacheStore for ResponseCache {
                         self.redis_timeout,
                         redis::cmd("GET")
                             .arg(format!("epoch:{}", self.network))
-                            .query_async::<_, Option<u64>>(&mut conn),
+                            .query_async::<Option<u64>>(&mut conn),
                     )
                     .await;
                     match r {
@@ -7731,7 +8011,7 @@ impl CacheStore for ResponseCache {
                 .arg(&value)
                 .arg(ttl_ms)
                 .arg(held.as_deref().unwrap_or(""));
-            let fut = invocation.invoke_async::<_, i64>(&mut conn);
+            let fut = invocation.invoke_async::<i64>(&mut conn);
             match timeout(self.redis_timeout, fut).await {
                 Ok(Ok(v)) => Some(v == 1),
                 Ok(Err(e)) => {
@@ -7761,7 +8041,7 @@ impl CacheStore for ResponseCache {
             let script = redis::Script::new(script);
             let mut invocation = script.key(&key);
             invocation.arg(&value);
-            let fut = invocation.invoke_async::<_, i64>(&mut conn);
+            let fut = invocation.invoke_async::<i64>(&mut conn);
             match timeout(self.redis_timeout, fut).await {
                 Ok(Ok(v)) => Some(v == 1),
                 Ok(Err(e)) => {
@@ -7828,7 +8108,7 @@ impl PermanentRedis {
             self.timeout,
             redis::cmd("INFO")
                 .arg("replication")
-                .query_async::<_, String>(&mut self.conn.get()),
+                .query_async::<String>(&mut self.conn.get()),
         )
         .await;
         if let Ok(Ok(info)) = r {
@@ -7862,7 +8142,7 @@ impl PermanentRedis {
     pub async fn ping(&self) -> bool {
         let r = timeout(
             self.timeout,
-            redis::cmd("PING").query_async::<_, String>(&mut self.conn.get()),
+            redis::cmd("PING").query_async::<String>(&mut self.conn.get()),
         )
         .await;
         self.conn.observe_timed(&r);
@@ -7876,14 +8156,18 @@ impl PermanentRedis {
         pipe: redis::Pipeline,
     ) -> Option<T> {
         let mut c = self.conn.get();
-        let r = timeout(self.timeout, pipe.query_async::<_, T>(&mut c)).await;
+        let r = timeout(
+            self.timeout,
+            crate::store_conn::query_pipe::<T>(&pipe, &mut c),
+        )
+        .await;
         self.settle_run(op, r)
     }
 
     /// Run `cmd`, mapping errors and timeouts to `None` and counting them.
     async fn run<T: redis::FromRedisValue + Send>(&self, op: &str, cmd: redis::Cmd) -> Option<T> {
         let mut c = self.conn.get();
-        let r = timeout(self.timeout, cmd.query_async::<_, T>(&mut c)).await;
+        let r = timeout(self.timeout, cmd.query_async::<T>(&mut c)).await;
         self.settle_run(op, r)
     }
 
@@ -7896,7 +8180,9 @@ impl PermanentRedis {
         self.conn.observe_timed(&r);
         match r {
             Ok(Ok(v)) => Some(v),
-            Ok(Err(e)) if e.kind() == redis::ErrorKind::ReadOnly => {
+            Ok(Err(e))
+                if e.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly) =>
+            {
                 // A replica (the role probe has not seen it yet): stop writing at once.
                 self.set_replica(true);
                 crate::health::record_permanent_write_skipped(&self.network, op);
@@ -8415,7 +8701,7 @@ impl<'a> SweepClaim<'a> {
                 .arg("NX")
                 .arg("PX")
                 .arg(PINNED_SWEEP_CLAIM_TTL.as_millis() as u64)
-                .query_async::<_, Option<String>>(&mut conn.get()),
+                .query_async::<Option<String>>(&mut conn.get()),
         )
         .await;
         conn.observe_timed(&r);
@@ -8447,7 +8733,7 @@ impl<'a> SweepClaim<'a> {
                 .key(&self.key)
                 .arg(&self.token)
                 .arg(PINNED_SWEEP_CLAIM_TTL.as_millis() as u64)
-                .invoke_async::<_, i64>(&mut self.conn.get()),
+                .invoke_async::<i64>(&mut self.conn.get()),
         )
         .await;
         self.conn.observe_timed(&r);
@@ -8562,7 +8848,7 @@ impl<'a> SweepClaim<'a> {
                 .key(&self.key)
                 .arg(to)
                 .arg(&self.token)
-                .invoke_async::<_, i64>(&mut self.conn.get()),
+                .invoke_async::<i64>(&mut self.conn.get()),
         )
         .await;
         self.conn.observe_timed(&r);
@@ -8582,7 +8868,7 @@ impl<'a> SweepClaim<'a> {
             script
                 .key(&self.key)
                 .arg(&self.token)
-                .invoke_async::<_, i64>(&mut self.conn.get()),
+                .invoke_async::<i64>(&mut self.conn.get()),
         )
         .await;
         self.conn.observe_timed(&r);
@@ -8706,7 +8992,7 @@ where
                 redis::cmd("SRANDMEMBER")
                     .arg(&holes_key)
                     .arg(PINNED_SWEEP_HOLES_PER_PASS)
-                    .query_async::<_, Vec<u64>>(&mut conn.get()),
+                    .query_async::<Vec<u64>>(&mut conn.get()),
             )
             .await;
             conn.observe_timed(&holes);
@@ -8722,17 +9008,17 @@ where
                     }
                     // Counted (and logged) only once the store has removed it: a store that
                     // refuses the removal keeps the hole, and a later pass drops it.
+                    let mut pipe = redis::pipe();
+                    pipe.cmd("SREM")
+                        .arg(&holes_key)
+                        .arg(h)
+                        .cmd("HDEL")
+                        .arg(&attempts_key)
+                        .arg(h)
+                        .ignore();
                     let r = timeout(
                         budget,
-                        redis::pipe()
-                            .cmd("SREM")
-                            .arg(&holes_key)
-                            .arg(h)
-                            .cmd("HDEL")
-                            .arg(&attempts_key)
-                            .arg(h)
-                            .ignore()
-                            .query_async::<_, (u64,)>(&mut conn.get()),
+                        crate::store_conn::query_pipe::<(u64,)>(&pipe, &mut conn.get()),
                     )
                     .await;
                     conn.observe_timed(&r);
@@ -8779,7 +9065,7 @@ where
                             .arg(&attempts_key)
                             .arg(h)
                             .arg(1)
-                            .query_async::<_, u64>(&mut conn.get()),
+                            .query_async::<u64>(&mut conn.get()),
                     )
                     .await;
                     conn.observe_timed(&r);
@@ -8797,18 +9083,18 @@ where
                     dropped
                 };
                 if drop_hole {
+                    let mut pipe = redis::pipe();
+                    pipe.cmd("SREM")
+                        .arg(&holes_key)
+                        .arg(h)
+                        .ignore()
+                        .cmd("HDEL")
+                        .arg(&attempts_key)
+                        .arg(h)
+                        .ignore();
                     let r = timeout(
                         budget,
-                        redis::pipe()
-                            .cmd("SREM")
-                            .arg(&holes_key)
-                            .arg(h)
-                            .ignore()
-                            .cmd("HDEL")
-                            .arg(&attempts_key)
-                            .arg(h)
-                            .ignore()
-                            .query_async::<_, ()>(&mut conn.get()),
+                        crate::store_conn::query_pipe::<()>(&pipe, &mut conn.get()),
                     )
                     .await;
                     conn.observe_timed(&r);
@@ -8829,7 +9115,7 @@ where
         redis::cmd("MGET")
             .arg(cache.pinned_cursor_key())
             .arg(cache.pinned_verified_key())
-            .query_async::<_, (Option<u64>, Option<u64>)>(&mut conn.get()),
+            .query_async::<(Option<u64>, Option<u64>)>(&mut conn.get()),
     )
     .await;
     conn.observe_timed(&marks);
@@ -8871,7 +9157,7 @@ where
             budget,
             redis::cmd("GET")
                 .arg(cache.pinned_verified_key())
-                .query_async::<_, Option<u64>>(&mut conn.get()),
+                .query_async::<Option<u64>>(&mut conn.get()),
         )
         .await;
         conn.observe_timed(&mark);
@@ -8896,7 +9182,11 @@ where
             for h in next..=batch_hi {
                 pipe.cmd("EXISTS").arg(cache.pinned_key(h));
             }
-            let present = timeout(budget, pipe.query_async::<_, Vec<bool>>(&mut conn.get())).await;
+            let present = timeout(
+                budget,
+                crate::store_conn::query_pipe::<Vec<bool>>(&pipe, &mut conn.get()),
+            )
+            .await;
             conn.observe_timed(&present);
             let present = present
                 .map_err(|_| anyhow::anyhow!("pinned sweep: EXISTS timed out"))?
@@ -8929,7 +9219,7 @@ where
                         redis::cmd("SADD")
                             .arg(&holes_key)
                             .arg(h)
-                            .query_async::<_, i64>(&mut conn.get()),
+                            .query_async::<i64>(&mut conn.get()),
                     )
                     .await;
                     conn.observe_timed(&r);
@@ -8989,7 +9279,7 @@ where
         budget,
         redis::cmd("SCARD")
             .arg(&holes_key)
-            .query_async::<_, u64>(&mut conn.get()),
+            .query_async::<u64>(&mut conn.get()),
     )
     .await;
     conn.observe_timed(&holes);
@@ -9146,7 +9436,7 @@ where
                         }
                         Ok(Err(e)) => {
                             warn!(network = %cache.network, error = %store_error(&e), "pinned backfill cursor error");
-                            if e.kind() == redis::ErrorKind::ReadOnly {
+                            if e.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly) {
                                 cache.mark_pinned_read_only_of(
                                     &conn,
                                     writer.generation,
@@ -9901,7 +10191,7 @@ mod tests {
             // do not produce (store_failover.rs does).
             security_conn: security.map(|c| {
                 StoreConn::from_parts(
-                    redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+                    crate::store_conn::client("redis://127.0.0.1:6379").unwrap(),
                     c,
                     "security",
                     network.to_string(),
@@ -9958,8 +10248,8 @@ mod tests {
         use crate::store::test_support::{store_missing, STORE_CONNECT_TIMEOUT, TEST_STORE};
         let url = format!("redis://{TEST_STORE}");
         let connect = async {
-            let client = redis::Client::open(url.as_str())?;
-            ConnectionManager::new(client).await
+            let client = crate::store_conn::client(url.as_str())?;
+            crate::store_conn::manager(client).await
         };
         let what = format!("the test store {url}");
         match timeout(STORE_CONNECT_TIMEOUT, connect).await {
@@ -9985,9 +10275,91 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_wait_task_is_a_lost_connection() {
+        // As before: an I/O error, a failover signal for every role, not a store refusal.
+        let e = wait_task_lost();
+        assert!(e.is_io_error());
+        assert!(is_failover_signal(&e, Role::Primary));
+        assert!(is_failover_signal(&e, Role::Any));
+        assert!(!refused_by_the_store(&e));
+        assert!(
+            store_error(&e).starts_with("I/O error"),
+            "{}",
+            store_error(&e)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cache_store_that_never_answers_does_not_hold_its_reconnect() {
+        // Accepts and never answers (the connection setup hangs): the attempt ends within its
+        // budget; a reachable store is connected after it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let started = std::time::Instant::now();
+        let silent = open_cache(
+            &format!("redis://{addr}"),
+            TEST_PROBE_KEY,
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(matches!(silent, CacheOpen::Failed(_)));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        if local_redis().await.is_none() {
+            return;
+        }
+        let url = format!("redis://{}", crate::store::test_support::TEST_STORE);
+        assert!(matches!(
+            open_cache(&url, TEST_PROBE_KEY, CACHE_CONNECT_TIMEOUT).await,
+            CacheOpen::Open(_)
+        ));
+        assert!(matches!(
+            open_cache(
+                "redis://store.example:notaport",
+                TEST_PROBE_KEY,
+                CACHE_CONNECT_TIMEOUT
+            )
+            .await,
+            CacheOpen::InvalidUrl(_)
+        ));
+    }
+
+    #[test]
+    fn a_waitaof_refusal_is_any_server_error_reply() {
+        let reply = |line: &str| -> redis::RedisError {
+            match redis::Parser::new().parse_value(format!("-{line}\r\n").as_bytes()) {
+                Ok(redis::Value::ServerError(e)) => e.into(),
+                other => panic!("not an error reply: {other:?}"),
+            }
+        };
+        for line in [
+            "ERR unknown command 'WAITAOF'",
+            "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.",
+            "NOPERM User u has no permissions to run the 'waitaof' command",
+            "NOSUB not subscribed",
+            "NOTSUPPORTED not here",
+        ] {
+            assert!(waitaof_refused(&reply(line)), "{line}");
+        }
+        for e in [
+            redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+            reply("READONLY You can't write against a read only replica."),
+            reply("LOADING Redis is loading the dataset in memory"),
+        ] {
+            assert!(!waitaof_refused(&e), "{e}");
+        }
+    }
+
+    #[test]
     fn a_refusal_by_the_store_is_told_from_a_lost_store() {
         let refused = redis::RedisError::from((
-            redis::ErrorKind::ResponseError,
+            redis::ErrorKind::Server(redis::ServerErrorKind::ResponseError),
             "ERR unknown command 'CONFIG'",
         ));
         assert!(refused_by_the_store(&refused));
@@ -10000,7 +10372,7 @@ mod tests {
             let e = redis::RedisError::from(std::io::Error::from(lost));
             assert!(!refused_by_the_store(&e), "{lost:?}");
         }
-        let client = redis::RedisError::from((redis::ErrorKind::ClientError, "client side"));
+        let client = redis::RedisError::from((redis::ErrorKind::Client, "client side"));
         assert!(!refused_by_the_store(&client));
     }
 
@@ -10048,7 +10420,7 @@ mod tests {
         let p = &peers.peers[0];
         let main = p.conn.load_full().unwrap();
         let readonly = redis::RedisError::from((
-            redis::ErrorKind::ReadOnly,
+            redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly),
             "READONLY",
             "You can't write against a read only replica.".to_string(),
         ));
@@ -10060,9 +10432,9 @@ mod tests {
         let mut outcomes = vec![PeerOutcome::Timeout];
         peers.retry_timed_out(&key, 60, "v", &mut outcomes).await;
         assert_eq!(outcomes, vec![PeerOutcome::Timeout]);
-        let mut c = redis::Client::open("redis://127.0.0.1:6379/11")
+        let mut c = crate::store_conn::client("redis://127.0.0.1:6379/11")
             .unwrap()
-            .get_multiplexed_async_connection()
+            .get_multiplexed_async_connection_with_config(&crate::store_conn::async_config())
             .await
             .unwrap();
         let exists: bool = redis::cmd("EXISTS")
@@ -10114,7 +10486,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let readonly = redis::RedisError::from((
-            redis::ErrorKind::ReadOnly,
+            redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly),
             "READONLY",
             "You can't write against a read only replica.".to_string(),
         ));
@@ -10135,6 +10507,1237 @@ mod tests {
             !p.primary_usable(),
             "the installed one: the node is not the primary"
         );
+    }
+
+    /// `ohttp_store_reconnect_total{network, store="replay_peer", reason}`: the replay peer's
+    /// main connection dropped for that signal.
+    fn peer_drops(network: &str, reason: &str) -> f64 {
+        crate::health::init_metrics();
+        crate::health::REGISTRY
+            .gather()
+            .iter()
+            .filter(|f| f.name() == "ohttp_store_reconnect_total")
+            .flat_map(|f| f.get_metric().iter())
+            .filter(|m| {
+                let l = m.get_label();
+                let has = |k: &str, v: &str| l.iter().any(|p| p.name() == k && p.value() == v);
+                has("network", network) && has("store", "replay_peer") && has("reason", reason)
+            })
+            .map(|m| m.get_counter().get_value())
+            .sum()
+    }
+
+    /// A `rediss://` cache store whose certificate is not trusted: as with redis-rs 0.25, the
+    /// cache stays fail-open (no cache, retried in the background), now classed as a TLS
+    /// failure (warn level, its kind only) and visible as `ohttp_cache_redis_connected` 0,
+    /// which the cache-down alert watches.
+    #[tokio::test]
+    async fn an_untrusted_cache_certificate_is_a_visible_cache_failure() {
+        crate::forward_tls::install_default_provider();
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into()),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(tcp).await;
+                });
+            }
+        });
+        let url = format!("rediss://127.0.0.1:{}", addr.port());
+        match open_cache(&url, TEST_PROBE_KEY, CACHE_CONNECT_TIMEOUT).await {
+            CacheOpen::TlsFailed(kind) => assert_eq!(kind, "invalid certificate"),
+            CacheOpen::AuthFailed(kind) => panic!("classed as auth: {kind}"),
+            CacheOpen::ProbeRefused(code) => panic!("probe refused: {code}"),
+            CacheOpen::Open(_) => panic!("connected"),
+            CacheOpen::Failed(e) => panic!("not classed as TLS: {e}"),
+            CacheOpen::InvalidUrl(e) | CacheOpen::NoTlsProvider(e) => panic!("{e}"),
+        }
+        let network = "testnet-cache-untrusted";
+        let cache = ResponseCache::connect(
+            &url,
+            None,
+            network.to_string(),
+            "lwd.example".to_string(),
+            100,
+            100,
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .expect("fail-open start");
+        assert!(cache.cache_conn.load().is_none());
+        crate::health::init_metrics();
+        let gauge: Vec<i64> = crate::health::REGISTRY
+            .gather()
+            .iter()
+            .filter(|f| f.name() == "ohttp_cache_redis_connected")
+            .flat_map(|f| f.get_metric().iter())
+            .filter(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.name() == "network" && l.value() == network)
+            })
+            .map(|m| m.get_gauge().get_value() as i64)
+            .collect();
+        assert_eq!(gauge, vec![0]);
+    }
+
+    /// Every reconnect outcome sets `ohttp_cache_redis_connected`: starting from 1 (a cache
+    /// that was connected), a reconnect attempt that fails for any reason (refused, invalid URL,
+    /// untrusted TLS certificate, refused credentials) leaves it at 0, never at 1.
+    #[tokio::test]
+    async fn no_failed_cache_reconnect_leaves_the_gauge_at_one() {
+        let Some(conn) = local_redis().await else {
+            return;
+        };
+        crate::forward_tls::install_default_provider();
+        let (_held, refused) = bound_not_listening();
+        let (noauth, _) = named_reply_store(|name, _| match name {
+            b"CLIENT" => b"+OK\r\n",
+            _ => b"-NOAUTH Authentication required.\r\n",
+        })
+        .await;
+        let untrusted = {
+            let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+            let config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        cert.signing_key.serialize_der().into(),
+                    ),
+                )
+                .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let _ = acceptor.accept(tcp).await;
+                    });
+                }
+            });
+            format!("rediss://127.0.0.1:{}", addr.port())
+        };
+        for (class, url) in [
+            ("refused", format!("redis://{refused}")),
+            ("invalid-url", "redis://store.example:notaport".to_string()),
+            ("tls", untrusted),
+            ("auth", noauth),
+        ] {
+            let network = format!("testnet-cache-gauge-{class}");
+            let mut c = test_cache(conn.clone(), None, &network);
+            c.cache_redis_url = url;
+            crate::health::record_cache_redis_connected(&network, true);
+            assert_eq!(cache_connected_gauge(&network), vec![1]);
+            assert!(!c.try_reconnect_cache().await, "{class}");
+            assert_eq!(cache_connected_gauge(&network), vec![0], "{class}");
+        }
+    }
+
+    /// The local AOF confirm (`SET XX` + `WAITAOF`): the `SET` wrote but the `WAITAOF` reply
+    /// is not a pair (`Parse`): the WRITE fails closed (no fallback covers the AOF confirm),
+    /// with no second `WAITAOF`.
+    #[tokio::test]
+    async fn a_malformed_waitaof_reply_fails_closed_without_a_retry() {
+        let Some(conn) = local_redis().await else {
+            return;
+        };
+        let (url, counts) = named_reply_store(|name, n| match (name, n) {
+            (b"ROLE", _) => PRIMARY_ROLE,
+            // The startup probe answers; the confirm's WAITAOF answers no pair.
+            (b"WAITAOF", 0) => b"*2\r\n:1\r\n:0\r\n",
+            (b"WAITAOF", _) => b"+not-a-pair\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let c = test_cache(conn.clone(), Some(conn), "testnet-aof-malformed")
+            .with_local_waitaof(&url, LocalAofConfig::Required(50))
+            .await
+            .unwrap();
+        let waitaofs = || counts.lock().get(&b"WAITAOF"[..]).copied().unwrap_or(0);
+        let before = waitaofs();
+        let key = c.nonce_key(&unique("malformed aof"));
+        let e = c.confirm_nonce_local_aof(&key).await.unwrap_err();
+        assert!(e.to_string().contains("fail-closed"), "{e}");
+        assert_eq!(waitaofs() - before, 1, "one WAITAOF, no retry");
+    }
+
+    /// The probe key is in the namespace of the real cache keys: the entries' and the chain
+    /// state's prefixes and the probe key share `cache_namespace`, and the format of the
+    /// entries' prefix is unchanged by building it from it.
+    #[tokio::test]
+    async fn the_probe_key_shares_the_cache_keys_namespace() {
+        let Some(conn) = local_redis().await else {
+            return;
+        };
+        let c = test_cache(conn, None, "testnet-probe-namespace");
+        let namespace = cache_namespace(&c.network, &c.backend_host);
+        let probe = cache_probe_key(&c.network, &c.backend_host);
+        assert!(probe.starts_with(&namespace), "{probe}");
+        assert!(c.key_prefix_for_epoch(7).starts_with(&namespace));
+        assert!(c.chain_key_prefix().starts_with(&namespace));
+        assert_eq!(
+            c.key_prefix_for_epoch(7),
+            format!(
+                "ohttp:{}:{}:7:v{}:{}:",
+                c.network, c.backend_host, KEY_VERSION, c.policy_hash
+            )
+        );
+        assert_eq!(
+            namespace,
+            format!("ohttp:{}:{}:", c.network, c.backend_host)
+        );
+    }
+
+    /// The probe key of the tests' `open_cache` calls.
+    const TEST_PROBE_KEY: &str = "ohttp:testnet:lwd.example:probe";
+
+    /// A cache Redis that accepts the connection (its setup answered) but refuses the probe's
+    /// reads: a password needed and none in the URL (`NOAUTH`), or an ACL user that may connect
+    /// but not read (`NOPERM`): `AuthFailed` (warn level, gauge 0 at start), never an open cache.
+    #[tokio::test]
+    async fn a_cache_that_refuses_its_commands_after_connecting_is_an_auth_failure() {
+        let (noauth, _) = named_reply_store(|name, _| match name {
+            b"CLIENT" => b"+OK\r\n",
+            _ => b"-NOAUTH Authentication required.\r\n",
+        })
+        .await;
+        let (noperm, _) = named_reply_store(|name, _| match name {
+            b"CLIENT" => b"+OK\r\n",
+            b"PING" => b"+PONG\r\n",
+            _ => b"-NOPERM User cache has no permissions to access the key\r\n",
+        })
+        .await;
+        for (url, kind) in [(&noauth, "NOAUTH"), (&noperm, "NOPERM")] {
+            match open_cache(url, TEST_PROBE_KEY, CACHE_CONNECT_TIMEOUT).await {
+                CacheOpen::AuthFailed(k) => assert_eq!(k, kind),
+                CacheOpen::Open(_) => panic!("open although its reads are refused: {kind}"),
+                CacheOpen::Failed(e) => panic!("not classed as auth: {e}"),
+                CacheOpen::ProbeRefused(code) => panic!("not classed as auth: {code}"),
+                CacheOpen::TlsFailed(k) => panic!("{k}"),
+                CacheOpen::InvalidUrl(e) | CacheOpen::NoTlsProvider(e) => panic!("{e}"),
+            }
+        }
+        let network = "testnet-cache-noauth-after-setup";
+        let cache = ResponseCache::connect(
+            &noauth,
+            None,
+            network.to_string(),
+            "lwd.example".to_string(),
+            100,
+            100,
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .expect("fail-open start");
+        assert!(cache.cache_conn.load().is_none());
+        assert_eq!(cache_connected_gauge(network), vec![0]);
+    }
+
+    /// The probe reads only: a cache Redis whose writes or scripts are refused (here `EVAL`
+    /// refused, `SET` refused) still opens, for reads; its refused writes show in the cache
+    /// error metrics, not as a cache that is down.
+    #[tokio::test]
+    async fn a_cache_whose_writes_or_scripts_are_refused_still_opens() {
+        let (no_scripts, _) = named_reply_store(|name, _| match name {
+            b"EVAL" | b"EVALSHA" => {
+                b"-NOPERM User cache has no permissions to run the 'eval' command\r\n"
+            }
+            b"PING" => b"+PONG\r\n",
+            b"MGET" => b"*1\r\n$-1\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let (read_only, _) = named_reply_store(|name, _| match name {
+            b"PING" => b"+PONG\r\n",
+            b"MGET" => b"*1\r\n$-1\r\n",
+            b"CLIENT" => b"+OK\r\n",
+            _ => b"-READONLY You can't write against a read only replica.\r\n",
+        })
+        .await;
+        for url in [&no_scripts, &read_only] {
+            match open_cache(url, TEST_PROBE_KEY, CACHE_CONNECT_TIMEOUT).await {
+                CacheOpen::Open(_) => {}
+                CacheOpen::Failed(e) | CacheOpen::ProbeRefused(e) => panic!("{url}: {e}"),
+                CacheOpen::TlsFailed(k) | CacheOpen::AuthFailed(k) => panic!("{url}: {k}"),
+                CacheOpen::InvalidUrl(e) | CacheOpen::NoTlsProvider(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    /// The probe's `MGET` refused with another error (`-ERR ...`): `ProbeRefused` with the code
+    /// only, no cache (gauge 0 at start, warn level), the start going on (fail-open).
+    #[tokio::test]
+    async fn a_cache_that_refuses_the_probe_read_is_refused_with_its_code() {
+        let (url, _) = named_reply_store(|name, _| match name {
+            b"PING" => b"+PONG\r\n",
+            b"MGET" => b"-ERR unknown command 'MGET', with args beginning with: 'ohttp:...'\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        match open_cache(&url, TEST_PROBE_KEY, CACHE_CONNECT_TIMEOUT).await {
+            CacheOpen::ProbeRefused(code) => assert_eq!(code, "ERR"),
+            CacheOpen::Open(_) => panic!("open although its probe read was refused"),
+            CacheOpen::Failed(e) => panic!("{e}"),
+            CacheOpen::TlsFailed(k) | CacheOpen::AuthFailed(k) => panic!("{k}"),
+            CacheOpen::InvalidUrl(e) | CacheOpen::NoTlsProvider(e) => panic!("{e}"),
+        }
+        let network = "testnet-cache-probe-refused";
+        let cache = ResponseCache::connect(
+            &url,
+            None,
+            network.to_string(),
+            "lwd.example".to_string(),
+            100,
+            100,
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .expect("fail-open start");
+        assert!(cache.cache_conn.load().is_none());
+        assert_eq!(cache_connected_gauge(network), vec![0]);
+    }
+
+    /// A cache Redis that answers the probe, but not as a store answers it (`+OK` to `PING`, an
+    /// `OK` or an array of two to `MGET` of one key): `ProbeRefused("unexpected reply")`, no
+    /// cache (gauge 0 at start), never an open cache whose reads could not decode.
+    #[tokio::test]
+    async fn a_cache_with_unexpected_probe_replies_is_refused() {
+        let (ok_to_ping, _) = named_reply_store(|name, _| match name {
+            b"MGET" => b"*1\r\n$-1\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let (ok_to_mget, _) = named_reply_store(|name, _| match name {
+            b"PING" => b"+PONG\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let (two_values, _) = named_reply_store(|name, _| match name {
+            b"PING" => b"+PONG\r\n",
+            b"MGET" => b"*2\r\n$-1\r\n$-1\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        for url in [&ok_to_ping, &ok_to_mget, &two_values] {
+            match open_cache(url, TEST_PROBE_KEY, CACHE_CONNECT_TIMEOUT).await {
+                CacheOpen::ProbeRefused(code) => assert_eq!(code, "unexpected reply", "{url}"),
+                CacheOpen::Open(_) => panic!("open on unexpected probe replies: {url}"),
+                CacheOpen::Failed(e) => panic!("{url}: {e}"),
+                CacheOpen::TlsFailed(k) | CacheOpen::AuthFailed(k) => panic!("{url}: {k}"),
+                CacheOpen::InvalidUrl(e) | CacheOpen::NoTlsProvider(e) => panic!("{e}"),
+            }
+        }
+        let network = "testnet-cache-probe-unexpected";
+        let cache = ResponseCache::connect(
+            &ok_to_mget,
+            None,
+            network.to_string(),
+            "lwd.example".to_string(),
+            100,
+            100,
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .expect("fail-open start");
+        assert!(cache.cache_conn.load().is_none());
+        assert_eq!(cache_connected_gauge(network), vec![0]);
+        // A store's answers open it.
+        assert!(probe_replies_expected(
+            &redis::Value::SimpleString("PONG".into()),
+            &redis::Value::Array(vec![redis::Value::BulkString(b"v".to_vec())])
+        ));
+    }
+
+    /// A cache Redis that accepts the connection but does not answer the probe: `Failed` after
+    /// the probe's budget (1 s), not later, not open.
+    #[tokio::test]
+    async fn a_cache_that_does_not_answer_the_probe_is_a_failed_attempt() {
+        let (url, _) = named_reply_store(|name, _| match name {
+            b"CLIENT" => b"+OK\r\n",
+            // PING never answered.
+            _ => b"",
+        })
+        .await;
+        let started = std::time::Instant::now();
+        match open_cache(&url, TEST_PROBE_KEY, CACHE_CONNECT_TIMEOUT).await {
+            CacheOpen::Failed(e) => assert!(e.contains("probe"), "{e}"),
+            CacheOpen::Open(_) => panic!("open without a probe answer"),
+            CacheOpen::ProbeRefused(e) => panic!("{e}"),
+            CacheOpen::TlsFailed(k) | CacheOpen::AuthFailed(k) => panic!("{k}"),
+            CacheOpen::InvalidUrl(e) | CacheOpen::NoTlsProvider(e) => panic!("{e}"),
+        }
+        let took = started.elapsed();
+        assert!(
+            took >= CACHE_PROBE_TIMEOUT && took < CACHE_PROBE_TIMEOUT + Duration::from_secs(1),
+            "{took:?}"
+        );
+    }
+
+    /// RESP3 aggregate frames with a negative length as a reply (redis-rs 1.8.6 rejects
+    /// negative blob-error and verbatim lengths, #2743; these are the aggregate forms). Neither
+    /// panics or allocates for the length: `~-1` decodes as nil, as RESP2's `*-1` does (a GET
+    /// of a missing key); `%-1` is taken for an incomplete frame, so the command gets no answer
+    /// and ends at the caller's budget (every store and cache command has one; repeated
+    /// timeouts replace the connection).
+    #[tokio::test]
+    async fn negative_resp3_aggregate_lengths_end_the_command() {
+        let map = named_reply_store(|name, _| match name {
+            b"GET" => b"%-1\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await
+        .0;
+        let set = named_reply_store(|name, _| match name {
+            b"GET" => b"~-1\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await
+        .0;
+        for (frame, url) in [("%-1", map), ("~-1", set)] {
+            let mut conn =
+                crate::store_conn::manager(crate::store_conn::client(url.as_str()).unwrap())
+                    .await
+                    .unwrap();
+            let started = std::time::Instant::now();
+            let r = timeout(
+                Duration::from_millis(500),
+                redis::cmd("GET")
+                    .arg("k")
+                    .query_async::<redis::Value>(&mut conn),
+            )
+            .await;
+            assert!(started.elapsed() < Duration::from_secs(1), "{frame}");
+            match (frame, r) {
+                ("~-1", Ok(Ok(redis::Value::Nil))) => {}
+                ("%-1", Err(_elapsed)) => {}
+                (frame, other) => panic!("{frame}: {other:?}"),
+            }
+        }
+    }
+
+    /// `ohttp_cache_redis_connected` of `network`, one value per series.
+    fn cache_connected_gauge(network: &str) -> Vec<i64> {
+        crate::health::init_metrics();
+        crate::health::REGISTRY
+            .gather()
+            .iter()
+            .filter(|f| f.name() == "ohttp_cache_redis_connected")
+            .flat_map(|f| f.get_metric().iter())
+            .filter(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.name() == "network" && l.value() == network)
+            })
+            .map(|m| m.get_gauge().get_value() as i64)
+            .collect()
+    }
+
+    /// A TCP socket bound to a free local port that does not listen: connections to it are
+    /// refused, and the port stays taken (no other test's listener gets it) while it is held.
+    fn bound_not_listening() -> (socket2::Socket, std::net::SocketAddr) {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        let addr = socket.local_addr().unwrap().as_socket().unwrap();
+        (socket, addr)
+    }
+
+    /// Listen on `socket` (from `bound_not_listening`) and answer every command as a store
+    /// does for the cache's connection: `PONG` to `PING`, one nil to `MGET`, `OK` to anything
+    /// else.
+    async fn listen_and_answer(socket: socket2::Socket) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        socket.listen(128).unwrap();
+        let listener = std::net::TcpListener::from(socket);
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    let n = match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    for name in crate::store_conn::take_commands(&mut buf) {
+                        let reply: &[u8] = match name.as_slice() {
+                            b"PING" => b"+PONG\r\n",
+                            b"MGET" => b"*1\r\n$-1\r\n",
+                            _ => b"+OK\r\n",
+                        };
+                        if sock.write_all(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Every connection attempt of the cache's `ConnectionManager`, its delays included, fits in
+    /// the budget of `open_cache`: the budget never cuts a retry short.
+    #[test]
+    fn the_cache_manager_retries_fit_in_the_cache_budget() {
+        let worst =
+            crate::store_conn::manager_worst_case(CACHE_MANAGER_RETRIES, CACHE_ATTEMPT_TIMEOUT);
+        assert!(worst < CACHE_CONNECT_TIMEOUT, "{worst:?}");
+        // With the probe after it, one attempt still ends within 11 s.
+        assert!(CACHE_CONNECT_TIMEOUT + CACHE_PROBE_TIMEOUT <= Duration::from_secs(11));
+        // 4 attempts of 2 s and three delays below 2, 4 and 8 times 66.667 ms.
+        assert_eq!(worst, Duration::from_micros(8_933_338));
+    }
+
+    /// A cache Redis that refuses the connection's credentials (`AUTH` answered `WRONGPASS`) or
+    /// its rights (`SELECT` answered `NOAUTH` / `NOPERM`): its own outcome (`AuthFailed`, the
+    /// kind only), never `Failed`; the start goes on without the cache, its gauge at 0.
+    #[tokio::test]
+    async fn a_cache_that_refuses_the_credentials_has_its_own_outcome() {
+        let (wrongpass, _) = named_reply_store(|name, _| match name {
+            b"AUTH" => b"-WRONGPASS invalid username-password pair or user is disabled.\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let (noauth, _) = named_reply_store(|name, _| match name {
+            b"SELECT" => b"-NOAUTH Authentication required.\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let (noperm, _) = named_reply_store(|name, _| match name {
+            b"SELECT" => b"-NOPERM User default has no permissions to run the 'select' command\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let with = |url: &str, auth: &str, db: &str| {
+            url.replacen("redis://", &format!("redis://{auth}"), 1) + db
+        };
+        for (url, kind) in [
+            (with(&wrongpass, "user:secret@", ""), "WRONGPASS"),
+            (with(&noauth, "", "/3"), "SELECT refused"),
+            (with(&noperm, "", "/3"), "SELECT refused"),
+        ] {
+            match open_cache(&url, TEST_PROBE_KEY, CACHE_CONNECT_TIMEOUT).await {
+                CacheOpen::AuthFailed(k) => assert_eq!(k, kind, "{url}"),
+                CacheOpen::ProbeRefused(code) => panic!("probe refused: {code}"),
+                CacheOpen::Open(_) => panic!("connected: {url}"),
+                CacheOpen::Failed(e) => panic!("not classed as auth: {e}"),
+                CacheOpen::TlsFailed(k) => panic!("{k}"),
+                CacheOpen::InvalidUrl(e) | CacheOpen::NoTlsProvider(e) => panic!("{e}"),
+            }
+        }
+        let network = "testnet-cache-wrongpass";
+        let cache = ResponseCache::connect(
+            &with(&wrongpass, "user:secret@", ""),
+            None,
+            network.to_string(),
+            "lwd.example".to_string(),
+            100,
+            100,
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .expect("fail-open start");
+        assert!(cache.cache_conn.load().is_none());
+        assert_eq!(cache_connected_gauge(network), vec![0]);
+    }
+
+    /// A cache Redis that refuses connections for a moment at start (it comes up just after the
+    /// gateway) is connected by `open_cache`'s own retries, within the start.
+    #[tokio::test]
+    async fn a_cache_that_refuses_briefly_at_start_is_connected() {
+        // The port is held by a bound socket that does not listen yet (connections to it are
+        // refused), so no other test can take it meanwhile.
+        let (socket, addr) = bound_not_listening();
+        // Refused for 150 ms: the first attempt and usually the first retry (after 67 ms to
+        // 133 ms) are refused, a later retry (after 200 ms at the earliest) is answered.
+        let store = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            listen_and_answer(socket).await;
+        });
+        let started = std::time::Instant::now();
+        match open_cache(
+            &format!("redis://{addr}"),
+            TEST_PROBE_KEY,
+            CACHE_CONNECT_TIMEOUT,
+        )
+        .await
+        {
+            CacheOpen::Open(mut conn) => {
+                let pong: String = redis::cmd("PING").query_async(&mut conn).await.unwrap();
+                assert_eq!(pong, "PONG");
+            }
+            CacheOpen::Failed(e) => panic!("not connected: {e}"),
+            CacheOpen::TlsFailed(kind) | CacheOpen::AuthFailed(kind) => panic!("{kind}"),
+            CacheOpen::ProbeRefused(code) => panic!("probe refused: {code}"),
+            CacheOpen::InvalidUrl(e) | CacheOpen::NoTlsProvider(e) => panic!("{e}"),
+        }
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        store.abort();
+    }
+
+    /// A cache Redis that is not reached at start, or whose URL is invalid: the start goes on
+    /// without the cache (fail-open), and `ohttp_cache_redis_connected` is 0 from the start;
+    /// once the unreached one answers, the background reconnect connects it and the gauge is 1
+    /// again (the cache-down alert clears); a reached one is 1 from the start.
+    #[tokio::test]
+    async fn a_cache_not_reached_at_start_is_reported_disconnected() {
+        // Held, not listening: refused until the test listens on it.
+        let (held, refused) = bound_not_listening();
+        let cases = [
+            ("testnet-cache-refused", format!("redis://{refused}")),
+            (
+                "testnet-cache-invalid-url",
+                "redis://store.example:notaport".to_string(),
+            ),
+        ];
+        let mut started = Vec::new();
+        for (network, url) in cases {
+            let cache = ResponseCache::connect(
+                &url,
+                None,
+                network.to_string(),
+                "lwd.example".to_string(),
+                100,
+                100,
+                &std::collections::HashMap::new(),
+            )
+            .await
+            .expect("fail-open start");
+            assert!(cache.cache_conn.load().is_none(), "{network}");
+            assert_eq!(cache_connected_gauge(network), vec![0], "{network}");
+            started.push(cache);
+        }
+        // The refused cache comes up: the background reconnect (first after 1 s) connects it.
+        let store = tokio::spawn(listen_and_answer(held));
+        let refused_cache = &started[0];
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while refused_cache.cache_conn.load().is_none()
+            || cache_connected_gauge("testnet-cache-refused") != vec![1]
+        {
+            assert!(std::time::Instant::now() < deadline, "not reconnected");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        store.abort();
+        if local_redis().await.is_none() {
+            return;
+        }
+        let network = "testnet-cache-reached";
+        let url = format!("redis://{}", crate::store::test_support::TEST_STORE);
+        let cache = ResponseCache::connect(
+            &url,
+            None,
+            network.to_string(),
+            "lwd.example".to_string(),
+            100,
+            100,
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .expect("start");
+        assert!(cache.cache_conn.load().is_some());
+        assert_eq!(cache_connected_gauge(network), vec![1]);
+    }
+
+    /// A fake store answering every command by its name with `reply(name, n)`, `n` the number
+    /// of earlier commands of that name (the connection setup, `ROLE` as a primary and `PING`
+    /// included by the caller's `reply`), counting the commands by name.
+    async fn named_reply_store(
+        reply: fn(&[u8], usize) -> &'static [u8],
+    ) -> (
+        String,
+        Arc<parking_lot::Mutex<std::collections::HashMap<Vec<u8>, usize>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let counts: Arc<parking_lot::Mutex<std::collections::HashMap<Vec<u8>, usize>>> =
+            Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = counts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let (mut buf, mut chunk, mut answered) = (Vec::new(), [0u8; 4096], 0usize);
+                    // Complete commands received so far (their names), in order.
+                    let mut taken: Vec<Vec<u8>> = Vec::new();
+                    loop {
+                        let n = match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        taken.extend(crate::store_conn::take_commands(&mut buf));
+                        let names = &taken;
+                        while answered < names.len() {
+                            let n = {
+                                let mut seen = seen.lock();
+                                let count = seen.entry(names[answered].clone()).or_default();
+                                *count += 1;
+                                *count - 1
+                            };
+                            if sock.write_all(reply(&names[answered], n)).await.is_err() {
+                                return;
+                            }
+                            answered += 1;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("redis://{addr}"), counts)
+    }
+
+    const PRIMARY_ROLE: &[u8] = b"*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n";
+
+    /// The local `WAIT` confirm (`SET XX` + `WAIT` on the security store's `WAIT` connections),
+    /// against a store whose replies are `reply`'s: the outcome and the `WAIT`s it sent.
+    async fn local_wait_against(
+        reply: fn(&[u8], usize) -> &'static [u8],
+    ) -> Option<(LocalWait, usize, u64)> {
+        let conn = local_redis().await?;
+        let (url, counts) = named_reply_store(reply).await;
+        let c = test_cache(conn.clone(), Some(conn), "testnet-local-wait-scripted")
+            .with_write_wait(
+                &url,
+                WriteWaitConfig {
+                    replicas: 1,
+                    timeout_ms: 30,
+                },
+            )
+            .await
+            .unwrap();
+        let key = c.nonce_key(&unique("scripted local wait"));
+        let ww = c.write_wait.as_ref().unwrap();
+        let before = ww.generation();
+        let outcome = c.wait_local(ww, &key).await;
+        let waits = counts.lock().get(&b"WAIT"[..]).copied().unwrap_or(0);
+        // The WAIT connections' replacements after a failover signal since the confirm began.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while ww.generation() == before && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Some((outcome, waits, ww.generation() - before))
+    }
+
+    /// A reply of the local `WAIT` that does not convert (`ErrorKind::Parse`) ends the confirm
+    /// fail-closed (`Failed`, never covered by a fallback) without a second `WAIT`, and replaces
+    /// no connection (no failover signal).
+    #[tokio::test]
+    async fn a_parse_error_of_the_local_wait_fails_closed_without_a_retry() {
+        let Some((outcome, waits, replaced)) = local_wait_against(|name, _| match name {
+            b"ROLE" => PRIMARY_ROLE,
+            b"SET" => b"+OK\r\n",
+            b"WAIT" => b"+not-a-number\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await
+        else {
+            return;
+        };
+        assert!(matches!(outcome, LocalWait::Failed(_)), "{outcome:?}");
+        assert_eq!(waits, 1, "no retry");
+        assert_eq!(replaced, 0, "no replacement");
+    }
+
+    /// `SET XX` wrote nothing (the nonce is not on the node reached) and the `WAIT` failed: the
+    /// nonce's absence decides (`Failed`, never covered by a fallback), not the `WAIT`'s error
+    /// (which would be `Unavailable` after one retry).
+    #[tokio::test]
+    async fn a_missing_local_nonce_is_not_hidden_by_a_wait_error() {
+        let Some((outcome, waits, _)) = local_wait_against(|name, _| match name {
+            b"ROLE" => PRIMARY_ROLE,
+            b"SET" => b"$-1\r\n",
+            b"WAIT" => b"-UNBLOCKED force unblock from blocking operation\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await
+        else {
+            return;
+        };
+        match outcome {
+            LocalWait::Failed(e) => assert!(e.to_string().contains("no longer"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(waits, 1, "decided by the SET, no retry");
+    }
+
+    /// At a replay peer, `SET NX` wrote nothing (another request holds the nonce) and the
+    /// pipelined `WAIT` failed: a replay, decided by the `SET`, without a second command.
+    #[tokio::test]
+    async fn a_held_peer_nonce_is_not_hidden_by_a_wait_error() {
+        let (url, counts) = named_reply_store(|name, _| match name {
+            b"ROLE" => PRIMARY_ROLE,
+            b"SET" => b"$-1\r\n",
+            b"WAIT" => b"-ERR WAIT cannot be used with replica instances.\r\n",
+            b"PING" => b"+PONG\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let peers = ReplayPeers::connect(
+            &[url],
+            "testnet-peer-held-scripted".to_string(),
+            LOCAL_TEST_OP_TIMEOUT.as_millis() as u64,
+            false,
+        )
+        .await
+        .with_mode(ReplayPeerMode::AsyncReads, true)
+        .with_wait_conns(
+            Some(WriteWaitConfig {
+                replicas: 1,
+                timeout_ms: 50,
+            }),
+            // Two: a pipelined hub check needs one besides the others.
+            2,
+        );
+        for _ in 0..80 {
+            if peers.peers[0]
+                .wait
+                .slots
+                .iter()
+                .all(|s| s.conn.load().is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let k = format!(
+            "replay:testnet-peer-held-scripted:{}",
+            hex::encode(unique("held"))
+        );
+        let sets_before = counts.lock().get(&b"SET"[..]).copied().unwrap_or(0);
+        let (outcomes, acks) = peers.write_nonce_acked(&k, REPLAY_TTL_SECS, true).await;
+        assert_eq!(outcomes, vec![PeerOutcome::Replay]);
+        assert_eq!(acks, vec![PeerAck::NotAsked]);
+        let sets = counts.lock().get(&b"SET"[..]).copied().unwrap_or(0) - sets_before;
+        assert_eq!(sets, 1, "no SET ... NX GET after it");
+        // The WAIT's refusal on a replica still reached the failover handling: the peer's main
+        // connection is dropped for it (a signal about the node; it reopens through the ROLE
+        // check, which this store passes, so it is counted rather than seen missing).
+        assert_eq!(peer_drops("testnet-peer-held-scripted", "ERR"), 1.0);
+    }
+
+    /// At a replay peer that was demoted, `SET NX` answers `READONLY` and its pipelined `WAIT` is
+    /// refused on a replica: the peer's connections are dropped for the `SET`'s `READONLY`, and
+    /// never counted for the `WAIT`'s refusal (`ERR`).
+    #[tokio::test]
+    async fn a_readonly_peer_set_is_counted_as_readonly() {
+        let network = "testnet-peer-readonly-scripted";
+        let (url, _) = named_reply_store(|name, _| match name {
+            b"ROLE" => PRIMARY_ROLE,
+            b"SET" => b"-READONLY You can't write against a read only replica.\r\n",
+            b"WAIT" => b"-ERR WAIT cannot be used with replica instances.\r\n",
+            b"PING" => b"+PONG\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let peers = ReplayPeers::connect(
+            &[url],
+            network.to_string(),
+            LOCAL_TEST_OP_TIMEOUT.as_millis() as u64,
+            false,
+        )
+        .await
+        .with_mode(ReplayPeerMode::AsyncReads, true)
+        .with_wait_conns(
+            Some(WriteWaitConfig {
+                replicas: 1,
+                timeout_ms: 50,
+            }),
+            // Two: a pipelined hub check needs one besides the others.
+            2,
+        );
+        for _ in 0..80 {
+            if peers.peers[0]
+                .wait
+                .slots
+                .iter()
+                .all(|s| s.conn.load().is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let k = format!("replay:{network}:{}", hex::encode(unique("readonly")));
+        let _ = peers.write_nonce_acked(&k, REPLAY_TTL_SECS, true).await;
+        assert!(peer_drops(network, "READONLY") >= 1.0);
+        assert_eq!(peer_drops(network, "ERR"), 0.0);
+    }
+
+    /// At a replay peer, `SET NX` answers `READONLY` and its pipelined `WAIT` succeeds (`:1`):
+    /// the `SET`'s error is the result, which the command's own error handling
+    /// (`PeerLinks::command_failed`, `wait_hooks`) sees: the peer's connections are dropped for
+    /// it, once.
+    #[tokio::test]
+    async fn a_readonly_peer_set_with_a_good_wait_drops_the_peer() {
+        let network = "testnet-peer-readonly-wait-ok";
+        let (url, _) = named_reply_store(|name, _| match name {
+            b"ROLE" => PRIMARY_ROLE,
+            b"SET" => b"-READONLY You can't write against a read only replica.\r\n",
+            b"WAIT" => b":1\r\n",
+            b"PING" => b"+PONG\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let peers = ReplayPeers::connect(
+            &[url],
+            network.to_string(),
+            LOCAL_TEST_OP_TIMEOUT.as_millis() as u64,
+            false,
+        )
+        .await
+        .with_mode(ReplayPeerMode::AsyncReads, true)
+        .with_wait_conns(
+            Some(WriteWaitConfig {
+                replicas: 1,
+                timeout_ms: 50,
+            }),
+            // Two: a pipelined hub check needs one besides the others.
+            2,
+        );
+        for _ in 0..80 {
+            if peers.peers[0]
+                .wait
+                .slots
+                .iter()
+                .all(|s| s.conn.load().is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let k = format!(
+            "replay:{network}:{}",
+            hex::encode(unique("readonly wait ok"))
+        );
+        let _ = peers.write_nonce_acked(&k, REPLAY_TTL_SECS, true).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while peer_drops(network, "READONLY") == 0.0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the READONLY retired nothing"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(peer_drops(network, "READONLY"), 1.0);
+    }
+
+    /// The local `SET XX` + `WAIT` site: `SET` answers `READONLY`, `WAIT` succeeds (`:1`): the
+    /// `SET`'s error is the result, seen by the `WAIT` connection's failover handling
+    /// (`StoreConn::observe`): the connection is replaced.
+    #[tokio::test]
+    async fn a_readonly_local_set_with_a_good_wait_replaces_the_wait_connection() {
+        let Some((outcome, _, replaced)) = local_wait_against(|name, _| match name {
+            b"ROLE" => PRIMARY_ROLE,
+            b"SET" => b"-READONLY You can't write against a read only replica.\r\n",
+            b"WAIT" => b":1\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await
+        else {
+            return;
+        };
+        assert!(!matches!(outcome, LocalWait::Acked), "{outcome:?}");
+        assert!(replaced >= 1, "the WAIT connection is replaced");
+    }
+
+    /// The local `SET XX` + `WAIT` site: a nil `SET` decides (`Failed`), and the `WAIT`'s
+    /// refusal on a replica still replaces the `WAIT` connection (role-checked reopen).
+    #[tokio::test]
+    async fn a_wait_refusal_after_a_nil_local_set_replaces_the_wait_connection() {
+        let Some((outcome, _, replaced)) = local_wait_against(|name, _| match name {
+            b"ROLE" => PRIMARY_ROLE,
+            b"SET" => b"$-1\r\n",
+            b"WAIT" => b"-ERR WAIT cannot be used with replica instances.\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await
+        else {
+            return;
+        };
+        assert!(matches!(outcome, LocalWait::Failed(_)), "{outcome:?}");
+        assert!(replaced >= 1, "the WAIT connection is replaced");
+    }
+
+    /// The local `SET XX` + `WAIT`: nil `SET` with an `UNBLOCKED` `WAIT` (`CLIENT UNBLOCK`): with
+    /// `ignore_errors` redis-rs hands the `WAIT`'s error over as a value (`Value::ServerError`),
+    /// and `query_set_then_wait` passes it to the connection's failover handling: the confirm
+    /// fails closed (the nonce is not there), the `WAIT` connection is replaced, and a later
+    /// confirm on its replacement is acknowledged.
+    #[tokio::test]
+    async fn an_unblocked_wait_after_a_nil_local_set_retires_the_connection() {
+        let Some(conn) = local_redis().await else {
+            return;
+        };
+        let (url, _) = named_reply_store(|name, n| match (name, n) {
+            (b"ROLE", _) => PRIMARY_ROLE,
+            (b"SET", 0) => b"$-1\r\n",
+            (b"WAIT", 0) => b"-UNBLOCKED force unblock from blocking operation\r\n",
+            (b"SET", _) => b"+OK\r\n",
+            (b"WAIT", _) => b":1\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let c = test_cache(conn.clone(), Some(conn), "testnet-local-wait-unblocked")
+            .with_write_wait_conns(
+                &url,
+                WriteWaitConfig {
+                    replicas: 1,
+                    timeout_ms: 30,
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        let ww = c.write_wait.as_ref().unwrap();
+        let before = ww.generation();
+        let first = c
+            .wait_local(ww, &c.nonce_key(&unique("unblocked, first")))
+            .await;
+        assert!(matches!(first, LocalWait::Failed(_)), "{first:?}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ww.generation() == before || !ww.conns[0].usable_now() {
+            assert!(std::time::Instant::now() < deadline, "not replaced");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let later = c
+            .wait_local(ww, &c.nonce_key(&unique("unblocked, later")))
+            .await;
+        assert!(matches!(later, LocalWait::Acked), "{later:?}");
+    }
+
+    /// An empty batch for `set_many_nx` writes nothing and sends nothing: true, as before
+    /// (it returns before any command, with and without a security store; an empty pipeline is
+    /// an empty reply as with redis-rs 0.25, `store_conn::tests::an_empty_pipeline_sends_nothing`).
+    #[tokio::test]
+    async fn an_empty_set_many_nx_batch_sends_nothing() {
+        let (url, counts) = named_reply_store(|_, _| b"+OK\r\n").await;
+        let conn = crate::store_conn::manager(crate::store_conn::client(url.as_str()).unwrap())
+            .await
+            .unwrap();
+        let cache = test_cache(conn, None, "testnet-cache-set-nx-empty");
+        let sent = || {
+            counts
+                .lock()
+                .iter()
+                .filter(|(k, _)| k.as_slice() != b"CLIENT")
+                .map(|(_, n)| *n)
+                .sum::<usize>()
+        };
+        let before = sent();
+        assert!(cache.set_many_nx(Vec::new(), 0).await);
+        assert_eq!(sent(), before, "nothing sent for an empty batch");
+    }
+
+    /// A `WAIT` refused on a replica after a nil `SET` on the local `WAIT` connection: the reply
+    /// is an ordinary error reply (the connection stays open, the client has no reason to
+    /// reconnect by itself), and the failover signal makes the connection unusable at once
+    /// (`StoreConn::observe_error` starts the replacement before it returns): no later command
+    /// goes to it, and its replacement is asked its `ROLE` (here a replica: refused).
+    #[tokio::test]
+    async fn a_wait_refusal_after_a_nil_set_takes_the_connection_out_at_once() {
+        let Some(conn) = local_redis().await else {
+            return;
+        };
+        let (url, counts) = named_reply_store(|name, _| match name {
+            b"ROLE" => {
+                b"*5\r\n$5\r\nslave\r\n$9\r\n192.0.2.1\r\n:6379\r\n$9\r\nconnected\r\n:0\r\n"
+            }
+            b"SET" => b"$-1\r\n",
+            b"WAIT" => b"-ERR WAIT cannot be used with replica instances.\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let c = test_cache(conn.clone(), Some(conn), "testnet-wait-out-at-once")
+            .with_write_wait_conns(
+                &url,
+                WriteWaitConfig {
+                    replicas: 1,
+                    timeout_ms: 30,
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        let ww = c.write_wait.as_ref().unwrap();
+        let key = c.nonce_key(&unique("out at once"));
+        let outcome = c.wait_local(ww, &key).await;
+        assert!(matches!(outcome, LocalWait::Failed(_)), "{outcome:?}");
+        assert!(
+            !ww.conns[0].usable_now(),
+            "out of use when the confirm returns"
+        );
+        let sets = |c: &parking_lot::Mutex<std::collections::HashMap<Vec<u8>, usize>>| {
+            c.lock().get(&b"SET"[..]).copied().unwrap_or(0)
+        };
+        assert_eq!(sets(&counts), 1);
+        // A later confirm finds no usable connection: nothing is sent to the old one.
+        let later = c
+            .wait_local(ww, &c.nonce_key(&unique("out at once, later")))
+            .await;
+        assert!(!matches!(later, LocalWait::Acked), "{later:?}");
+        assert_eq!(
+            sets(&counts),
+            1,
+            "no command on the connection to the replica"
+        );
+        // Its replacement was asked its ROLE (and refused: a replica).
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while counts.lock().get(&b"ROLE"[..]).copied().unwrap_or(0) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no role-checked reopen"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!ww.conns[0].usable_now());
+    }
+
+    /// The local AOF site (`SET XX` + `WAITAOF`): a nil `SET` decides, and an `UNBLOCKED`
+    /// `WAITAOF` still replaces its connection.
+    #[tokio::test]
+    async fn an_unblocked_waitaof_after_a_nil_set_replaces_its_connection() {
+        let Some(conn) = local_redis().await else {
+            return;
+        };
+        let (url, _) = named_reply_store(|name, n| match (name, n) {
+            (b"ROLE", _) => PRIMARY_ROLE,
+            // The startup probe answers; the confirm's WAITAOF is unblocked.
+            (b"WAITAOF", 0) => b"*2\r\n:1\r\n:0\r\n",
+            (b"WAITAOF", _) => b"-UNBLOCKED force unblock from blocking operation\r\n",
+            (b"SET", _) => b"$-1\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let c = test_cache(conn.clone(), Some(conn), "testnet-aof-scripted")
+            .with_local_waitaof(&url, LocalAofConfig::Required(50))
+            .await
+            .unwrap();
+        let la = c.local_aof.as_ref().unwrap();
+        let before = la.conn.failover_generation();
+        let key = c.nonce_key(&unique("scripted aof"));
+        let e = c.confirm_nonce_local_aof(&key).await.unwrap_err();
+        assert!(e.to_string().contains("no longer"), "{e}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while la.conn.failover_generation() == before {
+            assert!(std::time::Instant::now() < deadline, "not replaced");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The peer confirm site (`SET XX` + `WAIT` of a pending acknowledgement): the nonce gone
+    /// from the peer decides, and the `WAIT`'s refusal on a replica still drops the peer's
+    /// connections.
+    #[tokio::test]
+    async fn a_wait_refusal_after_a_nil_peer_confirm_drops_the_peer() {
+        let (url, _) = named_reply_store(|name, n| match (name, n) {
+            (b"ROLE", _) => PRIMARY_ROLE,
+            (b"PING", _) => b"+PONG\r\n",
+            // The pipelined SET NX takes the nonce, its WAIT is short: pending.
+            (b"SET", 0) => b"+OK\r\n",
+            (b"WAIT", 0) => b":0\r\n",
+            // The confirm: SET XX finds nothing, its WAIT is refused on a replica.
+            (b"SET", _) => b"$-1\r\n",
+            (b"WAIT", _) => b"-ERR WAIT cannot be used with replica instances.\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let peers = ReplayPeers::connect(
+            &[url],
+            "testnet-peer-confirm-scripted".to_string(),
+            LOCAL_TEST_OP_TIMEOUT.as_millis() as u64,
+            false,
+        )
+        .await
+        .with_mode(ReplayPeerMode::AsyncReads, true)
+        .with_wait_conns(
+            Some(WriteWaitConfig {
+                replicas: 1,
+                timeout_ms: 50,
+            }),
+            // Two: a pipelined hub check needs one besides the others.
+            2,
+        );
+        for _ in 0..80 {
+            if peers.peers[0]
+                .wait
+                .slots
+                .iter()
+                .all(|s| s.conn.load().is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let k = format!(
+            "replay:testnet-peer-confirm-scripted:{}",
+            hex::encode(unique("confirm"))
+        );
+        let (outcomes, acks) = peers.write_nonce_acked(&k, REPLAY_TTL_SECS, true).await;
+        assert_eq!(outcomes, vec![PeerOutcome::Fresh]);
+        assert!(matches!(acks[0], PeerAck::Pending(_)), "{:?}", acks[0]);
+        let f = peers
+            .confirm_pending(&k, &acks, |_| true)
+            .await
+            .unwrap_err();
+        assert!(!f.message.is_empty());
+        // A signal about the node drops the peer's main connection (counted: it reopens at
+        // once, through the ROLE check this store passes).
+        assert!(peer_drops("testnet-peer-confirm-scripted", "ERR") >= 1.0);
+    }
+
+    /// A conversion failure (`ErrorKind::Parse`) on a replay peer's installed main connection
+    /// replaces nothing (a plain command failure, no signal); a role signal there does.
+    #[tokio::test]
+    async fn a_parse_error_on_a_peer_connection_drops_nothing() {
+        if local_redis().await.is_none() {
+            return;
+        }
+        let network = "testnet-peer-parse";
+        let peers = ReplayPeers::connect(
+            &["redis://127.0.0.1:6379/12".to_string()],
+            network.to_string(),
+            250,
+            true,
+        )
+        .await;
+        let p = &peers.peers[0];
+        let main = p.conn.load_full().expect("connected");
+        let parse: redis::RedisError =
+            redis::from_redis_value::<u64>(redis::Value::SimpleString("x".into()))
+                .unwrap_err()
+                .into();
+        assert_eq!(parse.kind(), redis::ErrorKind::Parse);
+        assert!(!is_failover_signal(&parse, Role::Primary));
+        p.links()
+            .command_failed(network, FailedOn::Main(&main), &parse);
+        assert!(p.primary_usable());
+        assert!(
+            Arc::ptr_eq(&p.conn.load_full().unwrap(), &main),
+            "still installed"
+        );
+        let readonly = redis::RedisError::from((
+            redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly),
+            "READONLY",
+            "You can't write against a read only replica.".to_string(),
+        ));
+        p.links()
+            .command_failed(network, FailedOn::Main(&main), &readonly);
+        assert!(!p.primary_usable(), "a role signal drops it");
     }
 
     /// A refresh from the local store that read its epoch before a switch for a bump seen at a
@@ -10445,8 +12048,8 @@ mod tests {
             return;
         };
         let open = |db: u8| async move {
-            ConnectionManager::new(
-                redis::Client::open(format!("redis://127.0.0.1:6379/{db}")).unwrap(),
+            crate::store_conn::manager(
+                crate::store_conn::client(format!("redis://127.0.0.1:6379/{db}")).unwrap(),
             )
             .await
             .unwrap()
@@ -10552,8 +12155,8 @@ mod tests {
         ConnectionManager,
     ) {
         let open = |db: u8| async move {
-            ConnectionManager::new(
-                redis::Client::open(format!("redis://127.0.0.1:6379/{db}")).unwrap(),
+            crate::store_conn::manager(
+                crate::store_conn::client(format!("redis://127.0.0.1:6379/{db}")).unwrap(),
             )
             .await
             .unwrap()
@@ -10717,8 +12320,8 @@ mod tests {
         };
         let net = "testnet-peer-wait";
         let open = |db: u8| async move {
-            ConnectionManager::new(
-                redis::Client::open(format!("redis://127.0.0.1:6379/{db}")).unwrap(),
+            crate::store_conn::manager(
+                crate::store_conn::client(format!("redis://127.0.0.1:6379/{db}")).unwrap(),
             )
             .await
             .unwrap()
@@ -10845,9 +12448,10 @@ mod tests {
         };
         let net = "testnet-hub-one-round-trip";
         let url = "redis://127.0.0.1:6379/9".to_string();
-        let mut store = ConnectionManager::new(redis::Client::open(url.as_str()).unwrap())
-            .await
-            .unwrap();
+        let mut store =
+            crate::store_conn::manager(crate::store_conn::client(url.as_str()).unwrap())
+                .await
+                .unwrap();
         let hub = |replicas: u32, conns: usize| {
             let url = url.clone();
             async move {
@@ -11018,7 +12622,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let mut replica =
-            ConnectionManager::new(redis::Client::open(format!("{replica}/5")).unwrap())
+            crate::store_conn::manager(crate::store_conn::client(format!("{replica}/5")).unwrap())
                 .await
                 .unwrap();
         for n in 0..20 {
@@ -11091,7 +12695,7 @@ mod tests {
         };
         let net = "testnet-local-waitaof";
         let url = "redis://127.0.0.1:6379/4";
-        let sec = ConnectionManager::new(redis::Client::open(url).unwrap())
+        let sec = crate::store_conn::manager(crate::store_conn::client(url).unwrap())
             .await
             .unwrap();
         let peer_origin = || {
@@ -11117,7 +12721,7 @@ mod tests {
                     .arg(if on { "yes" } else { "no" })
                     .arg("appendfsync")
                     .arg(if on { "always" } else { "everysec" })
-                    .query_async::<_, ()>(&mut admin)
+                    .query_async::<()>(&mut admin)
                     .await
             }
         };
@@ -11214,15 +12818,15 @@ mod tests {
         assert!(!mixed.replicate_nonce(&h4, WRITE, ONE_SIDED).await.unwrap());
 
         set_aof(false).await.unwrap();
-        let _: () = redis::cmd("FLUSHDB")
-            .query_async(&mut sec_conn)
-            .await
-            .unwrap();
-        let mut peer5 =
-            ConnectionManager::new(redis::Client::open("redis://127.0.0.1:6379/5").unwrap())
-                .await
-                .unwrap();
-        let _: () = redis::cmd("FLUSHDB").query_async(&mut peer5).await.unwrap();
+        // Only this test's keys: DB 4 and 5 are shared with tests that run at the same time
+        // (the handler tests' security and peer stores), whose nonces a FLUSHDB would remove.
+        drop_network_keys(&mut sec_conn, net).await;
+        let mut peer5 = crate::store_conn::manager(
+            crate::store_conn::client("redis://127.0.0.1:6379/5").unwrap(),
+        )
+        .await
+        .unwrap();
+        drop_network_keys(&mut peer5, net).await;
     }
 
     #[test]
@@ -11628,10 +13232,11 @@ mod tests {
                 held.push(sock);
             }
         });
-        let security_client = redis::Client::open(format!("redis://127.0.0.1:{port}")).unwrap();
+        let security_client =
+            crate::store_conn::client(format!("redis://127.0.0.1:{port}")).unwrap();
         let security_conn = timeout(
             Duration::from_secs(5),
-            ConnectionManager::new(security_client),
+            crate::store_conn::manager(security_client),
         )
         .await
         .ok()
@@ -11657,14 +13262,16 @@ mod tests {
     async fn test_cache_write_with_split_redis() {
         // With separate cache and security Redis the epoch lives only in the security Redis;
         // the write check must read it there. DB 14 is the cache Redis, DB 15 the security one.
-        let cache_conn =
-            ConnectionManager::new(redis::Client::open("redis://127.0.0.1:6379/14").unwrap())
-                .await
-                .unwrap();
-        let security_conn =
-            ConnectionManager::new(redis::Client::open("redis://127.0.0.1:6379/15").unwrap())
-                .await
-                .unwrap();
+        let cache_conn = crate::store_conn::manager(
+            crate::store_conn::client("redis://127.0.0.1:6379/14").unwrap(),
+        )
+        .await
+        .unwrap();
+        let security_conn = crate::store_conn::manager(
+            crate::store_conn::client("redis://127.0.0.1:6379/15").unwrap(),
+        )
+        .await
+        .unwrap();
         let cache = test_cache(
             cache_conn.clone(),
             Some(security_conn.clone()),
@@ -11794,7 +13401,7 @@ mod tests {
         let conn = required_redis().await?;
         let mut cache = test_cache(conn.clone(), None, network);
         let pinned = StoreConn::from_parts(
-            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+            crate::store_conn::client("redis://127.0.0.1:6379").unwrap(),
             conn.clone(),
             "pinned",
             network.to_string(),
@@ -11998,23 +13605,25 @@ mod tests {
         else {
             return;
         };
-        let _: () = redis::pipe()
-            .cmd("SADD")
-            .arg(cache.pinned_holes_key())
-            .arg(9)
-            .ignore()
-            .cmd("HSET")
-            .arg(cache.pinned_hole_attempts_key())
-            .arg(9)
-            .arg(PINNED_SWEEP_HOLE_ATTEMPTS - 1)
-            .ignore()
-            .cmd("SET")
-            .arg(cache.pinned_verified_key())
-            .arg(41)
-            .ignore()
-            .query_async(&mut c)
-            .await
-            .unwrap();
+        let _: () = crate::store_conn::query_pipe(
+            redis::pipe()
+                .cmd("SADD")
+                .arg(cache.pinned_holes_key())
+                .arg(9)
+                .ignore()
+                .cmd("HSET")
+                .arg(cache.pinned_hole_attempts_key())
+                .arg(9)
+                .arg(PINNED_SWEEP_HOLE_ATTEMPTS - 1)
+                .ignore()
+                .cmd("SET")
+                .arg(cache.pinned_verified_key())
+                .arg(41)
+                .ignore(),
+            &mut c,
+        )
+        .await
+        .unwrap();
         // The upstream is down: a pass counts no attempt.
         let (fetched, fetch) = sweep_fetch(Arc::new(parking_lot::Mutex::new(vec![9])));
         let pass = pinned_sweep_pass(&cache, &bound(&cache, &pinned), (1, 200), 0, &fetch)
@@ -12068,7 +13677,7 @@ mod tests {
             async move {
                 redis::cmd("GET")
                     .arg(key)
-                    .query_async::<_, Option<u64>>(&mut c)
+                    .query_async::<Option<u64>>(&mut c)
                     .await
                     .unwrap()
             }
@@ -12161,7 +13770,7 @@ mod tests {
         let network = unique_network("pinned-depth");
         let mut cache = test_cache(conn.clone(), None, &network);
         cache.pinned_conn = Some(StoreConn::from_parts(
-            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+            crate::store_conn::client("redis://127.0.0.1:6379").unwrap(),
             conn,
             "pinned",
             network.clone(),
@@ -12235,7 +13844,7 @@ mod tests {
         let network = unique_network("pinned-read-only");
         let mut cache = test_cache(conn.clone(), None, &network);
         cache.pinned_conn = Some(StoreConn::from_parts(
-            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+            crate::store_conn::client("redis://127.0.0.1:6379").unwrap(),
             conn.clone(),
             "pinned",
             network.clone(),
@@ -12275,7 +13884,7 @@ mod tests {
         let network = unique_network("pinned-backfill-resume");
         let mut cache = test_cache(conn.clone(), None, &network);
         cache.pinned_conn = Some(StoreConn::from_parts(
-            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+            crate::store_conn::client("redis://127.0.0.1:6379").unwrap(),
             conn.clone(),
             "pinned",
             network.clone(),
@@ -12414,7 +14023,7 @@ mod tests {
         let mut cache = test_cache(conn.clone(), None, &network);
         let pinned = |name| {
             StoreConn::from_parts(
-                redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+                crate::store_conn::client("redis://127.0.0.1:6379").unwrap(),
                 conn.clone(),
                 name,
                 network.clone(),
@@ -12459,8 +14068,8 @@ mod tests {
 
     /// A second pinned store: another database of the local test Redis (a keyspace of its own).
     async fn second_pinned_store(network: &str) -> (Arc<StoreConn>, ConnectionManager) {
-        let client = redis::Client::open("redis://127.0.0.1:6379/13").unwrap();
-        let conn = ConnectionManager::new(client.clone()).await.unwrap();
+        let client = crate::store_conn::client("redis://127.0.0.1:6379/13").unwrap();
+        let conn = crate::store_conn::manager(client.clone()).await.unwrap();
         let store = StoreConn::from_parts(
             client,
             conn.clone(),
@@ -12475,7 +14084,7 @@ mod tests {
         let mut c = conn.clone();
         redis::cmd("EXISTS")
             .arg(key)
-            .query_async::<_, bool>(&mut c)
+            .query_async::<bool>(&mut c)
             .await
             .unwrap()
     }
@@ -12516,7 +14125,7 @@ mod tests {
         let network = unique_network("pinned-fill-switch");
         let mut cache = test_cache(conn.clone(), None, &network);
         let first = StoreConn::from_parts(
-            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+            crate::store_conn::client("redis://127.0.0.1:6379").unwrap(),
             conn.clone(),
             "pinned",
             network.clone(),
@@ -12658,7 +14267,7 @@ mod tests {
         cache.pinned_range = Some((1, u64::MAX));
         cache.pinned_read_only_until.store(1, Ordering::SeqCst);
         let write = StoreConn::from_parts(
-            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+            crate::store_conn::client("redis://127.0.0.1:6379").unwrap(),
             conn,
             "pinned_write",
             network,
@@ -12882,7 +14491,7 @@ mod tests {
         let network = unique_network("pinned-backfill-superseded");
         let mut cache = test_cache(conn.clone(), None, &network);
         cache.pinned_conn = Some(StoreConn::from_parts(
-            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+            crate::store_conn::client("redis://127.0.0.1:6379").unwrap(),
             conn.clone(),
             "pinned",
             network.clone(),
@@ -13910,25 +15519,27 @@ mod tests {
             return;
         };
         cache.pinned_fill_from = 600;
-        let _: () = redis::pipe()
-            .cmd("SADD")
-            .arg(cache.pinned_holes_key())
-            .arg(62)
-            .arg(113)
-            .arg(388)
-            .ignore()
-            .cmd("HSET")
-            .arg(cache.pinned_hole_attempts_key())
-            .arg(62)
-            .arg(3)
-            .ignore()
-            .cmd("SET")
-            .arg(cache.pinned_verified_key())
-            .arg(500)
-            .ignore()
-            .query_async(&mut c)
-            .await
-            .unwrap();
+        let _: () = crate::store_conn::query_pipe(
+            redis::pipe()
+                .cmd("SADD")
+                .arg(cache.pinned_holes_key())
+                .arg(62)
+                .arg(113)
+                .arg(388)
+                .ignore()
+                .cmd("HSET")
+                .arg(cache.pinned_hole_attempts_key())
+                .arg(62)
+                .arg(3)
+                .ignore()
+                .cmd("SET")
+                .arg(cache.pinned_verified_key())
+                .arg(500)
+                .ignore(),
+            &mut c,
+        )
+        .await
+        .unwrap();
         let (fetched, fetch) = sweep_fetch(Arc::default());
         let pass = pinned_sweep_pass(&cache, &bound(&cache, &pinned), (1, 2000), 0, &fetch)
             .await
@@ -13952,7 +15563,7 @@ mod tests {
         let network = unique_network("pinned-backfill-floor");
         let mut cache = test_cache(conn.clone(), None, &network);
         cache.pinned_conn = Some(StoreConn::from_parts(
-            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+            crate::store_conn::client("redis://127.0.0.1:6379").unwrap(),
             conn.clone(),
             "pinned",
             network.clone(),
@@ -14131,8 +15742,8 @@ mod tests {
 
     /// `Some(true)` when the Redis at `url` is a replica, `Some(false)` for a primary.
     async fn is_replica(url: &str) -> Option<bool> {
-        let client = redis::Client::open(url).ok()?;
-        let mut c = timeout(Duration::from_secs(5), ConnectionManager::new(client))
+        let client = crate::store_conn::client(url).ok()?;
+        let mut c = timeout(Duration::from_secs(5), crate::store_conn::manager(client))
             .await
             .ok()?
             .ok()?;
@@ -14169,7 +15780,7 @@ mod tests {
             ($k:expr) => {
                 redis::cmd("GET")
                     .arg($k)
-                    .query_async::<_, Option<Vec<u8>>>(&mut c)
+                    .query_async::<Option<Vec<u8>>>(&mut c)
                     .await
                     .unwrap()
             };
@@ -14178,7 +15789,7 @@ mod tests {
             ($cmd:expr, $k:expr) => {
                 redis::cmd($cmd)
                     .arg($k)
-                    .query_async::<_, i64>(&mut c)
+                    .query_async::<i64>(&mut c)
                     .await
                     .unwrap()
             };
@@ -14377,7 +15988,7 @@ mod tests {
                     v.push(
                         redis::cmd("GET")
                             .arg(k)
-                            .query_async::<_, Option<Vec<u8>>>(&mut c)
+                            .query_async::<Option<Vec<u8>>>(&mut c)
                             .await
                             .unwrap(),
                     );
@@ -14515,7 +16126,7 @@ mod tests {
         let network = unique_network("pinned-repair");
         let mut cache = test_cache(conn.clone(), None, &network);
         cache.pinned_conn = Some(StoreConn::from_parts(
-            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+            crate::store_conn::client("redis://127.0.0.1:6379").unwrap(),
             conn.clone(),
             "pinned",
             network.clone(),
@@ -14570,7 +16181,7 @@ mod tests {
         assert!(cache.pinned_exists(502).await);
         // A separate write store that is a primary under a pause: nothing decided now either.
         cache.pinned_write_conn.store(Some(StoreConn::from_parts(
-            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+            crate::store_conn::client("redis://127.0.0.1:6379").unwrap(),
             conn.clone(),
             "pinned_write",
             network.clone(),
@@ -15223,6 +16834,40 @@ mod tests {
         cache.del(vec![a, b]).await;
     }
 
+    /// `set_many_nx` with the epoch in a security store, its pipeline cut by an error of one
+    /// `SET` (here `OOM`): every `SET` of the batch was sent and run (a pipeline is not a
+    /// transaction), the result is false, and nothing written is undone; the callers stop
+    /// writing further batches (`chain.rs`). A retry of the batch converges: a `SET NX` of an
+    /// entry already written answers nil, which is no error. The same outcome as with
+    /// redis-rs 0.25, whose pipeline also ran every command and reported the first error.
+    #[tokio::test]
+    async fn a_cut_set_many_nx_reports_false_and_its_retry_converges() {
+        let Some(sec) = required_redis().await else {
+            return;
+        };
+        let (url, counts) = named_reply_store(|name, n| match (name, n) {
+            (b"SET", 1) => b"-OOM command not allowed when used memory > 'maxmemory'.\r\n",
+            // The retry: the first two entries are there already (nil), the third is written.
+            (b"SET", 3 | 4) => b"$-1\r\n",
+            _ => b"+OK\r\n",
+        })
+        .await;
+        let conn = crate::store_conn::manager(crate::store_conn::client(url.as_str()).unwrap())
+            .await
+            .unwrap();
+        let network = unique_network("cache-set-nx-cut");
+        let cache = test_cache(conn, Some(sec), &network);
+        let entries: Vec<(String, Bytes)> = ["a", "b", "c"]
+            .iter()
+            .map(|k| (format!("{network}:{k}"), Bytes::from_static(b"v")))
+            .collect();
+        let sets = || counts.lock().get(&b"SET"[..]).copied().unwrap_or(0);
+        assert!(!cache.set_many_nx(entries.clone(), 0).await, "cut: false");
+        assert_eq!(sets(), 3, "every SET of the batch was sent");
+        assert!(cache.set_many_nx(entries, 0).await, "the retry converges");
+        assert_eq!(sets(), 6);
+    }
+
     /// Delete every key of `network` on `conn` (the repair test's keys).
     async fn drop_network_keys(conn: &mut ConnectionManager, network: &str) {
         let mut cursor = 0u64;
@@ -15387,8 +17032,8 @@ mod tests {
         let mut c = conn;
         drop_network_keys(&mut c, &network).await;
         if perm_url != "redis://127.0.0.1:6379" {
-            let client = redis::Client::open(perm_url.as_str()).unwrap();
-            let mut p = ConnectionManager::new(client).await.unwrap();
+            let client = crate::store_conn::client(perm_url.as_str()).unwrap();
+            let mut p = crate::store_conn::manager(client).await.unwrap();
             drop_network_keys(&mut p, &network).await;
         }
     }
