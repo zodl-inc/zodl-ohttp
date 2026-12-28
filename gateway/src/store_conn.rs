@@ -160,6 +160,12 @@ fn checked_info<T: redis::IntoConnectionInfo>(url: T) -> redis::RedisResult<redi
 /// anchor (redis-rs takes one only through `Client::build_with_tls`); everything else as `client`.
 #[cfg(test)]
 fn client_trusting(url: &str, root: &str) -> redis::RedisResult<redis::Client> {
+    // As `main`: the gateway's process default, before redis-rs builds a rustls configuration
+    // (which would otherwise install rustls's own default).
+    assert!(
+        crate::forward_tls::install_default_provider(),
+        "another rustls process default was installed before the gateway's"
+    );
     redis::Client::build_with_tls(
         checked_info(url)?,
         redis::TlsCertificates {
@@ -2303,16 +2309,13 @@ mod tests {
             suites.contains(&rustls::CipherSuite::TLS13_AES_128_GCM_SHA256),
             "{suites:?}"
         );
-        // TLS 1.2 stores too (an ECDHE AES-GCM suite), and the signatures of the usual
-        // certificate chains: RSA (PKCS#1 v1.5 and PSS) and ECDSA P-256 / P-384.
+        // TLS 1.3 only (the gateway's rustls has no TLS 1.2: a store limited to TLS 1.2 does
+        // not connect), and the signatures of the usual certificate chains: RSA (PKCS#1 v1.5
+        // and PSS) and ECDSA P-256 / P-384.
         assert!(
-            suites.iter().any(|s| matches!(
-                s,
-                rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-                    | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
-                    | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-                    | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
-            )),
+            p.cipher_suites
+                .iter()
+                .all(|s| s.version() == &rustls::version::TLS13),
             "{suites:?}"
         );
         let schemes = p.signature_verification_algorithms.supported_schemes();
@@ -2402,7 +2405,8 @@ mod tests {
 
     /// End to end through redis-rs and tokio-rustls (not a hand-built error): a store that
     /// requires a client certificate the client does not have refuses the handshake with a
-    /// fatal alert, which `tls_failure` names "alert received".
+    /// fatal alert (on TLS 1.3, read after the client's side of the handshake is done), which
+    /// `tls_failure` names "alert received".
     #[tokio::test]
     async fn a_store_that_refuses_the_handshake_is_an_alert_received() {
         crate::forward_tls::install_default_provider();
@@ -2420,7 +2424,7 @@ mod tests {
         .build()
         .unwrap();
         let config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS12])
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_client_cert_verifier(verifier)
             .with_single_cert(
@@ -2435,7 +2439,17 @@ mod tests {
             while let Ok((tcp, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
-                    let _ = acceptor.accept(tcp).await;
+                    // After the refusal, read until the client closes: on TLS 1.3 the client
+                    // writes its first command before it reads the alert, which a closed
+                    // socket could turn into a reset.
+                    if let Err((_, mut tcp)) = acceptor.accept(tcp).into_fallible().await {
+                        let mut buf = [0u8; 1024];
+                        while let Ok(n) = tokio::io::AsyncReadExt::read(&mut tcp, &mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                    }
                 });
             }
         });
@@ -2451,29 +2465,51 @@ mod tests {
         assert_eq!(tls_failure(&e), Some("alert received"), "{e}");
     }
 
-    /// A store that speaks TLS 1.2 only: reached, on TLS 1.2.
+    /// A store that speaks TLS 1.2 at most (an OpenSSL server, as `pq_tls`'s tests use): refused
+    /// at the handshake, a TLS failure (`tls_failure` names it), not a hang: the gateway's rustls
+    /// offers TLS 1.3 only.
     #[tokio::test]
-    async fn a_tls12_only_store_is_reached() {
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-        let config = store_server_config(
-            &[&rustls::version::TLS12],
-            cert.cert.der().clone(),
-            rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into()),
+    async fn a_tls12_only_store_is_refused() {
+        use crate::pq_tls::tests::{identity, spawn_server, Identity, Server};
+        let (key, cert) = identity(Identity::Trusted);
+        let pem = String::from_utf8(cert.to_pem().unwrap()).unwrap();
+        let addr = spawn_server(Server::Tls12Only);
+        let c = client_trusting(&format!("rediss://{addr}"), &pem).unwrap();
+        let Err(e) = timeout(
+            Duration::from_secs(5),
+            c.get_multiplexed_async_connection_with_config(&async_config()),
+        )
+        .await
+        .expect("answered") else {
+            panic!("connected to a store limited to TLS 1.2");
+        };
+        // The server's protocol_version alert (or, should it answer with TLS 1.2, rustls's own
+        // refusal of that version).
+        assert!(
+            matches!(
+                tls_failure(&e),
+                Some("alert received" | "peer incompatible")
+            ),
+            "{e}"
         );
-        let (version, _) = tls_store_ping(config, &cert.cert.pem()).await;
-        assert_eq!(version, "Some(TLSv1_2)");
+        // The control: the same certificate and trust anchor pass a TLS 1.3 handshake.
+        let config = store_server_config(
+            &[&rustls::version::TLS13],
+            rustls::pki_types::CertificateDer::from(cert.to_der().unwrap()),
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.private_key_to_pkcs8().unwrap().into()),
+        );
+        let (version, _) = tls_store_ping(config, &pem).await;
+        assert_eq!(version, "Some(TLSv1_3)");
     }
 
-    /// A store with an RSA certificate: reached (TLS 1.3 and TLS 1.2).
+    /// A store with an RSA certificate: reached (on TLS 1.3, the only version of the gateway's
+    /// rustls).
     #[tokio::test]
     async fn a_store_with_an_rsa_certificate_is_reached() {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
         let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
         let cert = params.self_signed(&key).unwrap();
-        for (versions, want) in [
-            (&[&rustls::version::TLS13][..], "Some(TLSv1_3)"),
-            (&[&rustls::version::TLS12][..], "Some(TLSv1_2)"),
-        ] {
+        for (versions, want) in [(&[&rustls::version::TLS13][..], "Some(TLSv1_3)")] {
             let config = store_server_config(
                 versions,
                 cert.der().clone(),

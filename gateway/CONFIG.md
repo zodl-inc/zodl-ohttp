@@ -882,7 +882,7 @@ The Encapsulated Request body is limited to 10 MiB (outer 413 above it) and must
 
 | Key (variable) | Default | Meaning |
 |---|---|---|
-| `redis_security_url` (`REDIS_SECURITY_URL`) | unset | Redis (`redis://` or `rediss://`) for replay nonces and the cache epoch; must use `maxmemory-policy noeviction`. Its user (and the users of `REPLAY_PEER_URLS` / `REPLAY_STANDBY_URLS`) should be allowed `ROLE`: every new connection is accepted only on a node that says `ROLE master`; where the ACL refuses `ROLE` (`NOPERM`) connections are accepted without that check (a write on a replica still fails closed with `READONLY`). Required in `ohttp` mode together with `REDIS_URL`. While it is unreachable at startup the gateway retries every 5 s before listening. |
+| `redis_security_url` (`REDIS_SECURITY_URL`) | unset | Redis (`redis://` or `rediss://`, TLS 1.3 only) for replay nonces and the cache epoch; must use `maxmemory-policy noeviction`. Its user (and the users of `REPLAY_PEER_URLS` / `REPLAY_STANDBY_URLS`) should be allowed `ROLE`: every new connection is accepted only on a node that says `ROLE master`; where the ACL refuses `ROLE` (`NOPERM`) connections are accepted without that check (a write on a replica still fails closed with `READONLY`). Required in `ohttp` mode together with `REDIS_URL`. While it is unreachable at startup the gateway retries every 5 s before listening. |
 | `replay_freshness` (`REPLAY_FRESHNESS`) | `observe` | Inner `ohttp-freshness` timestamp check. `off`: ignored. `observe`: missing or stale timestamps are counted (`ohttp_freshness_total`) but served. `enforce`: refused with inner 400 carrying `ohttp-freshness: rejected`. |
 | `replay_freshness_window_secs` (`REPLAY_FRESHNESS_WINDOW_SECS`) | `300` | Accepted distance from the gateway clock, either direction. At most half the nonce TTL (600 s). |
 | `replay_write_wait_replicas` (`REPLAY_WRITE_WAIT_REPLICAS`) | `0` | When above 0, a WRITE request (anything not on `REPLAY_READ_ROUTES`) runs only after its nonce is acknowledged by this many replicas of the security Redis (`WAIT` on a dedicated connection); otherwise it is refused with inner 503 (grpc-status 14 for lightwalletd calls). For a replicated store with automatic failover. |
@@ -947,7 +947,7 @@ never forwarded.
 
 | Key (variable) | Default | Meaning |
 |---|---|---|
-| `redis_url` (`REDIS_URL`) | unset | Cache Redis (`redis://` or `rediss://`), an evicting policy such as `allkeys-lfu`. Required in `ohttp` mode. |
+| `redis_url` (`REDIS_URL`) | unset | Cache Redis (`redis://` or `rediss://`), an evicting policy such as `allkeys-lfu`. Required in `ohttp` mode. A `rediss://` store, this one or any other, is connected to over TLS 1.3 only. |
 | `local_cache_bytes` (`LOCAL_CACHE_BYTES`) | `268435456` (256 MiB) | In-process LRU in front of the cache Redis for blocks and tree states; `0` disables it. |
 | `local_cache_max_entry_bytes` (`LOCAL_CACHE_MAX_ENTRY_BYTES`) | `65536` | Values larger than this are not admitted to the in-process LRU. |
 | `permanent_redis_url` (`PERMANENT_REDIS_URL`) | unset | Disk-backed store speaking the Redis protocol, without eviction, for final blocks (100 or more below the tip) and final `GetTransaction` answers (README, "Caching"; at most 4 GiB of these). It is written only when it is a primary; a read-only replica of it is read only. An epoch bump does not remove these answers: to drop them, delete `perm:{network}:tx:v1:*` and `perm:{network}:txbytes:v1` (which also reopens a spent budget). Unreachable at startup: disabled until the next restart. |

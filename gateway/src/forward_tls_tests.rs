@@ -1245,6 +1245,37 @@ fn the_provider_offers_x25519mlkem768_first() {
     );
 }
 
+/// The process default (store connections): aws-lc-rs with the classical groups only and the
+/// TLS 1.3 cipher suites of aws-lc-rs's default provider; and it is what
+/// `install_default_provider` installs (or finds installed).
+#[test]
+fn the_process_default_is_aws_lc_rs_with_classical_groups() {
+    let groups = |p: &rustls::crypto::CryptoProvider| -> Vec<NamedGroup> {
+        p.kx_groups.iter().map(|g| g.name()).collect()
+    };
+    let suites = |p: &rustls::crypto::CryptoProvider| -> Vec<rustls::CipherSuite> {
+        p.cipher_suites.iter().map(|s| s.suite()).collect()
+    };
+    let p = process_default_provider();
+    assert_eq!(
+        groups(&p),
+        [
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1
+        ]
+    );
+    assert_eq!(
+        suites(&p),
+        [
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+            rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        ]
+    );
+    assert!(install_default_provider());
+}
+
 /// The connector refuses a URL whose scheme its TLS configuration does not match (no cleartext
 /// for an https:// URL, no TLS for an http:// one): a connect error, decided locally.
 #[tokio::test]

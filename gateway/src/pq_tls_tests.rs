@@ -126,7 +126,7 @@ fn self_signed(cn: &str, ip: Option<&str>, dns: &str) -> (PKey<Private>, X509) {
     (key, cert.build())
 }
 
-fn identity(which: Identity) -> &'static (PKey<Private>, X509) {
+pub(crate) fn identity(which: Identity) -> &'static (PKey<Private>, X509) {
     static TRUSTED: OnceLock<(PKey<Private>, X509)> = OnceLock::new();
     static OTHER: OnceLock<(PKey<Private>, X509)> = OnceLock::new();
     static UNTRUSTED: OnceLock<(PKey<Private>, X509)> = OnceLock::new();
