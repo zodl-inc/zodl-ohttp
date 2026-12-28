@@ -148,7 +148,17 @@ anyhow = "1.0"
 thiserror = "2.0"
 
 # Response cache
-redis = { version = "0.25", features = ["tokio-comp", "connection-manager", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+# `store_conn` relies on redis-rs's error kinds, pipeline errors, timeouts and retry pacing:
+# pinned exactly to the reviewed release, so no `cargo update` moves it; a newer one is taken
+# only after its changelog is read, with `store_conn`'s tests as the behaviour check (they
+# include `tls_failure` and `auth_failure`, which match the text of rustls and redis-rs errors:
+# rustls is held by the lock files only, so their tests are the check on any lock change, not
+# this pin).
+# The default features except num-bigint (unused: RESP2 only). TCP keepalive: `store_conn::tcp_settings`.
+redis = { version = "=1.8.6", default-features = false, features = ["acl", "streams", "geospatial", "script", "tokio-comp", "connection-manager", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+# TCP keepalive of the store connections (`store_conn::tcp_settings`); already in the tree through
+# redis.
+socket2 = { version = "0.6", features = ["all"] }
 # The repair's digest of a pinned entry (the SHA-1 Redis computes in a script); already in the
 # tree through redis.
 sha1_smol = "=1.0.1"

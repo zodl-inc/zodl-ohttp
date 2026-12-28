@@ -504,9 +504,106 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   refreshes of the relay weights block file that kept the previous state; the first of a run of
   failures is logged (and its end), and the `not_after` gauge is 0 when the file could never be
   read.
+- **Breaking for operators** (store client update below), check before upgrading:
+  - every non-empty store URL setting (`REDIS_URL`, `REDIS_SECURITY_URL`, `REDIS_PINNED_URL`,
+    `REDIS_PINNED_WRITE_URL`, `PERMANENT_REDIS_URL`, each entry of `REPLAY_PEER_URLS` and
+    `REPLAY_STANDBY_URLS`) must parse, use RESP2 (no `?protocol=resp3`) and verify TLS (no
+    `#insecure`), or the start aborts naming the setting; before, a bad cache, peer or standby
+    URL only left that store unused;
+  - a cache Redis ACL user needs at the least `PING` and `MGET` on `ohttp:*` (and, without a
+    separate `REDIS_SECURITY_URL`, `GET` and `SET` on `epoch:<network>`), else the cache is off;
+  - errors about `REPLAY_PEER_URLS` / `REPLAY_STANDBY_URLS` entries number them from 1 (before:
+    "position", from 0).
+- The store client moves to redis-rs 1.8 (1.8.6, pinned exactly: the store behaviour this
+  gateway relies on, error kinds, pipeline errors, timeouts and retry pacing, is checked by the
+  `store_conn` tests for that release, and a newer one is taken only after its changes are read;
+  in 1.8.6 an empty DNS answer is an I/O error, a failover signal retried like a lost store,
+  where 0.25 reported a configuration error; on rustls 0.23; rustls 0.22 and its webpki 0.102 leave
+  the tree). Breaking for users of the gateway library crate (the fuzz crate, the client's tests;
+  the crate is not published): the redis types of its API (`store_conn`, `cache`) are redis-rs
+  1.x ones, a `rediss://` store needs the process default TLS provider installed first, and
+  `settings::Setting` has a new field `store` and is `#[non_exhaustive]` (no struct literal or
+  exhaustive pattern of it outside the crate). Store commands, keys, TTLs, pipelines and the TLS trust anchors are unchanged, except for the
+  cache Redis connection probe below. Store
+  connections set their timeouts and retry pacing explicitly (no response timeout of the
+  client's own, the same connect budgets and average reconnect delays except for the cache Redis, below) and TCP keepalive
+  with a first probe after 30 s idle, then every 10 s, 3 probes (before: the system's timing;
+  interval and count set on Linux, Android, macOS, iOS, FreeBSD and NetBSD as socket2 has them,
+  checked on Linux). A `rediss://` store uses the process default TLS provider, which the
+  gateway always installs at start (ring, `forward_tls::install_default_provider`), so the
+  gateway itself never lacks one. The checks guard embedders of the library crate: a store
+  client for a `rediss://` URL is refused without a provider (`store_conn::client`,
+  `store_conn::validate_store_urls` names the setting; `redis://` stores need none), and a
+  `rediss://` replay peer built without one never connects, logged at error level and counted in
+  the new `ohttp_store_no_tls_provider_total`. A store URL setting whose value is not valid
+  Unicode fails the start, naming the setting. A reply that does not parse or
+  convert fails its command (replay checks refuse) and is no reconnect signal on any store; after
+  a malformed reply the client reconnects by itself, and a demoted node is caught by the next
+  refused write or the periodic `ROLE` check.
+  When a pipeline reports several errors, the strongest verdict about the node is the one acted
+  on: a node-role one first (`READONLY`, `MOVED`, `MASTERDOWN`, `UNBLOCKED`, `WAIT` refused on a
+  replica: every connection to that node), else another failover signal (`LOADING`), else the
+  first error. A replay nonce's `SET` that wrote nothing decides its outcome,
+  whatever the `WAIT` after it answered. Every store connection attempt, the client's own
+  reconnects included, is bounded to 5 s; the cache Redis connection attempt (at start and each
+  reconnect, with its retries) to 10 s, within which its 3 retries of 2 s attempts always fit
+  (before: 6 retries, delays of 6.3 s on average and up to 12.6 s, no budget per attempt or in
+  total). A cache Redis that refuses connections is now retried by the connection for 0.47 s to
+  0.93 s (before: 6.3 s on average); one that is still down after that is connected by the
+  cache's background reconnect loop (first retry after 1 s), the start going on without the cache
+  meanwhile. `ohttp_cache_redis_connected` is set at start (0 when the cache was not reached) and
+  on every reconnect attempt (1 only for an open, probed cache). New: each cache Redis connection
+  (at start and each reconnect) is probed once it is open, within 1 s, with reads only: `PING`
+  and `MGET` (as the cache's own reads) of the key `ohttp:{network}:{backend_host}:probe` (in the cache's key namespace,
+  never written). The cache must stay usable for reads whatever its writes, scripts or ACL
+  allow beyond them (refused writes show in the cache error metrics). ACL requirement for a
+  cache user: `PING` and `MGET` on the key pattern `ohttp:*` at the least, else the cache is off;
+  without a separate `REDIS_SECURITY_URL` the shared epoch lives on the cache store too, so
+  `GET` and `SET` on `epoch:<network>` as well (not probed: its reads and writes fail as cache
+  errors). A `NOAUTH` or `NOPERM`
+  refusal of the probe is a credentials or rights failure as below; any other refusal is logged
+  at warn level with its error code only, the start going on without the cache; no answer
+  within 1 s is a failed attempt. A cache attempt therefore takes up to 11 s (10 s to connect,
+  1 s to probe). Replies no store gives to the probe (not `PONG` to `PING`, not one value to
+  `MGET` of one key) turn the cache off as well (fail-open: the start goes on without it, warn
+  with field `probe`, gauge 0). Store URLs are RESP2 only (the store code relies on RESP2 replies and on
+  a broken connection reaching the command). At start every non-empty store URL setting
+  (`REDIS_URL`, `REDIS_SECURITY_URL`, `REDIS_PINNED_URL`, `REDIS_PINNED_WRITE_URL`,
+  `PERMANENT_REDIS_URL`, each entry of `REPLAY_PEER_URLS` and `REPLAY_STANDBY_URLS`) is checked
+  as every store client checks it (`store_conn::validate_store_urls`), whether or not a TLS
+  provider is installed: a `?protocol=resp3` URL, a URL that does not parse, or a `rediss://`
+  URL without a provider fails the start, naming the setting (a list by its entry), never the
+  URL. Before, an invalid cache URL left the gateway running without a cache and an invalid
+  peer or standby URL left that store disconnected for good. `rediss://...#insecure` (no
+  certificate or name check) is refused the same way. The errors about `REPLAY_PEER_URLS` and
+  `REPLAY_STANDBY_URLS` entries now number them from 1 ("empty entry 2", "entry 3: must start
+  with ...", "entry 2 is a duplicate"; before: from 0, "position 1"), as the start's check does. A cache Redis that refuses the credentials or rights (`WRONGPASS`, `NOAUTH`, `NOPERM`, a refused `SELECT`) is
+  logged at warn level on every attempt with the kind only (before: debug level on reconnects;
+  any other failed reconnect attempt of the cache is now logged at warn level as well)
+  and keeps `ohttp_cache_redis_connected` at 0: the cache stays fail-open, the refusal is visible
+  to the cache-down alert. On the security stores the same refusals fail closed: a refused `AUTH`
+  fails the start or, on a reconnect, keeps the store unusable until it is accepted (a failover
+  signal, retried); a command refused with `NOAUTH` or `NOPERM` fails that command (the replay
+  check refuses), with no reconnect. Store TLS keeps TLS 1.2 and 1.3, RSA and ECDSA
+  certificates. Store TLS now takes its key exchange groups and cipher suites from the process
+  default provider, so a change of that default changes store TLS too. The gateway's default
+  is ring (`forward_tls::install_default_provider`): groups X25519, P-256 and P-384 (in that
+  order), the TLS 1.3 AES-GCM and ChaCha20-Poly1305 suites and the TLS 1.2 ECDHE ones with the
+  same ciphers.
+  Lock files only: the fuzz crate's lock (it builds the gateway) changes as the client's
+  (client/CHANGELOG.md): `redis` 0.25.5, `rustls` 0.22.4, `rustls-webpki` 0.102.8,
+  `tokio-rustls` 0.25.0, `webpki-roots` 0.26.11, `rustls-native-certs` 0.7.3, `tokio-retry`,
+  `futures`, `futures-executor`, `futures-io`, `core-foundation` 0.9.4, `security-framework`
+  2.11.1 and `openssl-probe` 0.1.6 leave it, as do `rand` 0.10.3 and `chacha20` 0.10.2
+  (`getrandom` 0.4.3 no longer depends on `rand_core` 0.10.1); redis 1.8.6's dependencies come in
+  (`arcstr`, `async-lock`, `backon`, `event-listener`, `event-listener-strategy`, `parking`,
+  `xxhash-rust`, `rustls-native-certs` 0.8.5). The fuzz crate does not ship.
 
 ### e2e client
 
+- Every `https://` connection (relays, key configurations, DNS-over-HTTPS resolvers, an origin
+  checked directly) uses the client crate's `Client` TLS: TLS 1.3 with the post-quantum hybrid
+  key exchange X25519MLKEM768 only; a server without it is refused.
 - `OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2` reads the version 2 envelope (`/ohttp-configs/signed/v2`)
   at `<config_url>`, verifies both of its signatures against `OHTTP_E2E_ENVELOPE_V2_KEYS_<NET>` (the
   network's public key list: `ed25519:<generation>:<hex>` and `slh-dsa-sha2-256s:<generation>:<hex>`

@@ -131,10 +131,17 @@ serde = { version = "1", features = ["derive"] }
 # `raw_value`: the relay weights block is read as the envelope carries it.
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
-# `Client`: fetching key configurations and posting to the relay.
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"], optional = true }
-# Telling a TLS failure apart in `HttpError` (the rustls reqwest uses; no provider of its own).
-rustls = { version = "0.23", default-features = false, optional = true }
+# `Client`: fetching key configurations and posting to the relay. reqwest takes the client's own
+# TLS configuration (`client::relay_tls_config`, through `use_preconfigured_tls`): no provider
+# and no root certificates of reqwest's own.
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-manual-roots-no-provider"], optional = true }
+# The relay connections' TLS (`client::relay_tls_config`) and telling a TLS failure apart in
+# `HttpError`: rustls with aws-lc-rs, the post-quantum hybrid key exchange only, TLS 1.3 only.
+# aws-lc-rs builds the AWS-LC C library (a C compiler for the target; README "Building").
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
+# The root certificates of the relay connections: the web PKI set (Mozilla's), the one reqwest's
+# `rustls-tls-webpki-roots` uses.
+webpki-roots = { version = "1", optional = true }
 # URL parsing: the checks of `Client`'s URLs and of the relay URL.
 url = "2.5"
 # The second signature of a version 2 relay weights object (feature `unstable-relay-weights-v2`):
@@ -149,7 +156,10 @@ ml-dsa = { version = "=0.1.2", default-features = false, optional = true }
 default = ["client"]
 ## `Client`, over reqwest. Without it the crate is the encapsulation alone, for callers
 ## that do their own I/O.
-client = ["dep:reqwest", "dep:rustls"]
+client = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]
+## `relay_tls_config`, the TLS configuration of a `Client`'s connections (rustls types), for this
+## repository's e2e client. Unstable: not covered by semantic versioning, no wallet build needs it.
+unstable-relay-tls = ["client"]
 ## `KeyConfigSource::Plain`, an unsigned key configuration, for tests against a local gateway
 ## (`Client::insecure_for_local_testing` only). Never enable it in a wallet build.
 insecure-plain-key-config = ["client"]
@@ -179,6 +189,10 @@ name = "gateway"
 required-features = ["client", "insecure-plain-key-config"]
 
 [[test]]
+name = "tls_process_default"
+required-features = ["client"]
+
+[[test]]
 name = "envelope_v2"
 required-features = ["unstable-anti-rollback"]
 
@@ -192,7 +206,7 @@ required-features = ["unstable-anti-rollback"]
 zodl-ohttp-gateway = { path = "../gateway" }
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "test-util", "io-util"] }
-# A local TLS server for the `Client` tests, on the ring provider reqwest uses (rustls itself
+# A local TLS server for the `Client` tests, on rustls's aws-lc-rs provider (rustls itself
 # is a dependency of the feature `client`), with a root and leaf generated at test time by
 # rcgen (no key material is shipped).
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
@@ -201,11 +215,7 @@ tokio-rustls = { version = "0.26", default-features = false }
 # items are `anyhow::Result<UpFrame>`).
 futures-util = "0.3"
 bytes = "1"
-# The HTTP/2 refusal test: a local HTTP/2 server that refuses a stream after reading it, and
-# the client's HTTP stack speaking HTTP/2 to it (in the tests only).
-h2 = "0.4"
-http = "1"
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "http2"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-manual-roots-no-provider"] }
 anyhow = "1"
 # The benchmarks of the two suites (`benches/`), classic against hybrid.
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }

@@ -1323,6 +1323,7 @@ pub fn init_metrics() {
         &*OHTTP_BLOCK_PERMANENT_TOTAL,
         &*OHTTP_CHAIN_REORGS_TOTAL,
         &*OHTTP_STORE_RECONNECT_TOTAL,
+        &*OHTTP_STORE_NO_TLS_PROVIDER_TOTAL,
         &*OHTTP_REPLAY_WRITE_FALLBACK_TOTAL,
         &*OHTTP_REPLAY_WRITE_BACK_TOTAL,
         &*OHTTP_REPLAY_READ_FALLBACK_TOTAL,
@@ -2618,6 +2619,11 @@ lazy_static::lazy_static! {
         &["network", "store", "reason"]
     )
     .unwrap();
+    static ref OHTTP_STORE_NO_TLS_PROVIDER_TOTAL: IntCounterVec = IntCounterVec::new(
+        Opts::new("ohttp_store_no_tls_provider_total", "rediss:// stores that cannot be reached because the process has no default TLS provider (a fault of the process, never of the store), by store: replay_peer / replay_standby once per such URL when the peers are built, cache once per connection attempt"),
+        &["network", "store"]
+    )
+    .unwrap();
     static ref OHTTP_REPLAY_WRITE_FALLBACK_TOTAL: IntCounterVec = IntCounterVec::new(
         Opts::new("ohttp_replay_write_fallback_total", "WRITE replay nonces decided at a second store (write_fallback.rs). path: short_ack (the local replica acknowledgement was short, e.g. a resync after a failover of the local store), local_unavailable (the local store gave no verdict, REPLAY_UNAVAILABLE_FALLBACK), hub_short_ack / hub_unavailable (the same for the hub of an async-reads origin), window / hub_window (the check of every WRITE at the fallback store, inside the window after startup or a disruption), check / hub_check (the same check outside the window), peer_tolerated (a peer that gave no verdict was tolerated: REPLAY_PEER_FAIL_CLOSED=0 in sync mode, REPLAY_PEER_FAIL_CLOSED_WRITES=0). result: accepted (the WRITE runs), replay (a store held the nonce: refused), unavailable (a store did not answer: the fallbacks fail closed, the checks keep the first verdict of a route on REPLAY_ONE_SIDED_WRITE_ROUTES), unacknowledged (the store's own replicas did not confirm: fail-closed), overflow (write-back queue full: fail-closed), one_sided_refused (only one store took the nonce and the route is not on REPLAY_ONE_SIDED_WRITE_ROUTES: fail-closed); kem: the HPKE suite of the request's key (x25519, mlkem1024p384), as in ohttp_requests_total; - outside the handling of a decapsulated request"),
         &["network", "path", "result", "kem"]
@@ -3091,6 +3097,15 @@ pub fn record_replay_write_back_pending(network: &str, n: usize) {
     OHTTP_REPLAY_WRITE_BACK_PENDING
         .with_label_values(&[network])
         .set(n as i64);
+}
+
+/// A `rediss://` store that cannot be reached because the process has no default TLS provider
+/// (`store_conn::is_no_tls_provider`). `store`: replay_peer | replay_standby (once per such URL
+/// when the peers are built) | cache (once per connection attempt).
+pub fn record_store_no_tls_provider(network: &str, store: &str) {
+    OHTTP_STORE_NO_TLS_PROVIDER_TOTAL
+        .with_label_values(&[network, store])
+        .inc();
 }
 
 /// `store`: security | write_wait | write_back | local_aof | pinned | permanent (no URLs: they carry

@@ -240,8 +240,10 @@ fn command_args(frame: &[u8]) -> Vec<Vec<u8>> {
 /// line on stderr: the policy of the crate's own store-backed tests).
 async fn test_store() -> Option<redis::aio::MultiplexedConnection> {
     let connect = async {
-        redis::Client::open(format!("redis://{REDIS}/9"))?
-            .get_multiplexed_async_connection()
+        zodl_ohttp_gateway::store_conn::client(format!("redis://{REDIS}/9"))?
+            .get_multiplexed_async_connection_with_config(
+                &zodl_ohttp_gateway::store_conn::async_config(),
+            )
             .await
     };
     let error = match tokio::time::timeout(Duration::from_secs(5), connect).await {
@@ -297,7 +299,7 @@ async fn peer(port: u16) -> ReplayPeers {
 async fn exists(store: &mut redis::aio::MultiplexedConnection, key: &str) -> bool {
     redis::cmd("EXISTS")
         .arg(key)
-        .query_async::<_, bool>(store)
+        .query_async::<bool>(store)
         .await
         .unwrap()
 }

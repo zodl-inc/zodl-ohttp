@@ -370,7 +370,11 @@ impl WriteBackSink for LocalWriteBack {
             }
             pipe.cmd("WAIT").arg(wait.replicas).arg(wait.timeout_ms);
             let mut c = conn.get();
-            let r = timeout(budget, pipe.query_async::<_, (i64,)>(&mut c)).await;
+            let r = timeout(
+                budget,
+                crate::store_conn::query_pipe::<(i64,)>(&pipe, &mut c),
+            )
+            .await;
             conn.observe_timed(&r);
             match r {
                 Ok(Ok((acked,))) if acked >= wait.replicas as i64 => WriteBackResult::Acked,

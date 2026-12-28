@@ -450,6 +450,17 @@ async fn run(command: config_source::Command) -> anyhow::Result<()> {
 
     // OHTTP mode requires both Redis URLs (settings::startup_checks).
 
+    // Every store client is made after this: a `rediss://` store needs the process default TLS
+    // provider (none is needed for `redis://` stores only). `main` installs it; installed here
+    // as well (a no-op once installed), so that this start path does not depend on `main`'s
+    // order. Every store URL setting of the settings table is read (a value that is not valid
+    // Unicode fails the start, naming the setting), and each is then checked as every store
+    // client checks it (`validate_store_urls`): a non-RESP2 or unparsable URL fails the start,
+    // naming the setting; the TLS provider part cannot fail after the install above (it stays
+    // as an explicit assertion of the precondition every store client relies on).
+    forward_tls::install_default_provider();
+    let stores = store_conn::configured_store_urls(crate::config_source::var)?;
+    store_conn::validate_store_urls(stores.iter().map(|(name, url)| (name, url.as_str())))?;
     let cache_state = if config.redis_url.is_empty() {
         info!("Response cache disabled (REDIS_URL not set)");
         None
@@ -4134,8 +4145,8 @@ mod handler_tests {
     async fn store_up(url: &str, what: &str) -> bool {
         use crate::store::test_support::{store_missing, STORE_CONNECT_TIMEOUT};
         let connect = async {
-            let client = redis::Client::open(url)?;
-            redis::aio::ConnectionManager::new(client).await
+            let client = crate::store_conn::client(url)?;
+            crate::store_conn::manager(client).await
         };
         let error = match tokio::time::timeout(STORE_CONNECT_TIMEOUT, connect).await {
             Ok(Ok(_)) => return true,
@@ -6388,8 +6399,8 @@ mod handler_tests {
         let (sealed, enc, secret) = seal(&key_config, &inner);
         let cases = malformed(&sealed);
 
-        let store = redis::aio::ConnectionManager::new(
-            redis::Client::open("redis://127.0.0.1:6379/1").unwrap(),
+        let store = crate::store_conn::manager(
+            crate::store_conn::client("redis://127.0.0.1:6379/1").unwrap(),
         )
         .await
         .unwrap();
@@ -6532,8 +6543,8 @@ mod handler_tests {
         assert_eq!(&sealed[1..3], &[0x00, 0x51]);
         let cases = malformed_hybrid(&sealed);
 
-        let store = redis::aio::ConnectionManager::new(
-            redis::Client::open("redis://127.0.0.1:6379/1").unwrap(),
+        let store = crate::store_conn::manager(
+            crate::store_conn::client("redis://127.0.0.1:6379/1").unwrap(),
         )
         .await
         .unwrap();
@@ -8738,8 +8749,8 @@ mod handler_tests {
             "replay:{net}:{}",
             hex::encode(sha2::Sha256::digest(&sealed))
         );
-        let mut peer = redis::aio::ConnectionManager::new(
-            redis::Client::open("redis://127.0.0.1:6379/10").unwrap(),
+        let mut peer = crate::store_conn::manager(
+            crate::store_conn::client("redis://127.0.0.1:6379/10").unwrap(),
         )
         .await
         .unwrap();

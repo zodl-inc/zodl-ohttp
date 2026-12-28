@@ -4,11 +4,31 @@
 
 ## Unreleased
 
+### Changed
+
+- Lock file only, for the gateway's redis update (the gateway is a development dependency of
+  the client's tests). Crates removed: `core-foundation` 0.9.4, `futures` 0.3.34,
+  `futures-executor` 0.3.34, `futures-io` 0.3.34, `openssl-probe` 0.1.6, `redis` 0.25.5,
+  `rustls` 0.22.4, `rustls-native-certs` 0.7.3, `rustls-webpki` 0.102.8, `security-framework`
+  2.11.1, `tokio-retry` 0.3.2, `tokio-rustls` 0.25.0, `webpki-roots` 0.26.11. Crates added:
+  `arcstr` 1.2.0, `async-lock` 3.5.0, `backon` 1.7.1, `event-listener` 5.4.2,
+  `event-listener-strategy` 0.5.4, `parking` 2.2.1, `redis` 1.8.6, `rustls-native-certs` 0.8.5,
+  `xxhash-rust` 0.8.21. Edges moved: `futures-util` no longer depends on `futures-channel`,
+  `futures-io` and `memchr`, nor `futures-channel` on `futures-sink` (features that only the
+  removed `futures` enabled); the gateway now depends on `redis` 1.8.6 and `socket2` 0.6.5. No
+  other edge moves. None of this is in the normal or build dependency graph of a target the
+  wallets ship: `cargo tree -e no-dev --target <t>` of the client is the same before and after,
+  edge for edge, for aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios,
+  aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android and i686-linux-android,
+  each with the default, all and no default features. The commands and their outputs are recorded with the change's review
+  (regenerated on the final revision before it is merged).
+
 ## 3.0.0
 
-A breaking release: the Ed25519 dependency moves to a new major version, and signer and relay
-weights keys that no honest key generation yields are refused (a new error path). Signing,
-signature verification and the wire format are byte for byte as before.
+A breaking release: the Ed25519 dependency moves to a new major version, signer and relay
+weights keys that no honest key generation yields are refused (a new error path), and a
+`Client`'s relay TLS is post-quantum hybrid only. Signing, signature verification and the wire
+format are byte for byte as before.
 
 ### Breaking changes / migration
 
@@ -41,6 +61,22 @@ signature verification and the wire format are byte for byte as before.
   (`Error::Setup`). The signature checks themselves (`SignatureCheck::Strict` = `verify_strict`,
   `SignatureCheck::Standard` = `verify`) are unchanged; the standard one relies on an honest key,
   which these checks now ensure.
+- **BREAKING:** relay TLS is post-quantum hybrid only. Every connection of a `Client` (relays,
+  key-configuration URLs) uses the client's own TLS configuration, handed to reqwest as is:
+  TLS 1.3, the key exchange X25519MLKEM768 only, the web PKI root certificates, HTTP/1.1 only
+  (ALPN `http/1.1`, also in a build where another crate turns on reqwest's `http2`). A relay or
+  endpoint without X25519MLKEM768 is refused (`HttpErrorKind::Tls`). The rustls process default
+  provider is neither read nor installed. The crate now builds the AWS-LC C library
+  (`aws-lc-sys`, README "Building").
+- **BREAKING, for builds that use rustls or reqwest themselves:** the feature `client` turns on
+  rustls's `aws_lc_rs` provider and no longer reqwest's `rustls-tls` (ring's provider and the web
+  PKI roots). Such a build may now need to install a process default or turn on reqwest features
+  of its own, else it panics at run time: INTEGRATION.md §3 "TLS".
+
+### Added
+
+- Feature `unstable-relay-tls` (not covered by semantic versioning): `relay_tls_config`, the TLS
+  configuration of a `Client`'s connections, for this repository's e2e client.
 
 ### Fixed
 

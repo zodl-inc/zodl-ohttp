@@ -6,12 +6,15 @@ edition = "2021"
 publish = false
 
 [dependencies]
-# The encapsulation only: this binary sends the outer request itself. With the version 2
-# envelope (`OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2`), its verifier and anti-rollback state.
-zodl-ohttp-client = { path = "../client", default-features = false, features = ["unstable-anti-rollback"] }
+# The encapsulation (this binary sends the outer request itself). With the version 2
+# envelope (`OHTTP_E2E_KEY_CONFIG_SOURCE=signed-v2`), its verifier and anti-rollback state; and
+# the TLS of the crate's `Client` (`relay_tls_config`, unstable), which this binary uses.
+zodl-ohttp-client = { path = "../client", default-features = false, features = ["unstable-relay-tls", "unstable-anti-rollback"] }
 hex = "0.4"
 anyhow = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+# rustls without a provider or root certificates of reqwest's own: the client crate's TLS
+# configuration is handed to it.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-manual-roots-no-provider"] }
 url = "2.5"
 
 [dev-dependencies]

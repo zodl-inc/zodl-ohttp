@@ -170,6 +170,12 @@ impl Node {
         let replica = self.replica.load(Ordering::SeqCst);
         match cmd.as_str() {
             "PING" => "+PONG\r\n".into(),
+            // As a store answers it (the cache's probe and reads): nil for each key.
+            "MGET" => format!(
+                "*{}\r\n{}",
+                args.len() - 1,
+                "$-1\r\n".repeat(args.len() - 1)
+            ),
             "ROLE" if replica => {
                 "*5\r\n$5\r\nslave\r\n$9\r\n127.0.0.1\r\n:6379\r\n$9\r\nconnected\r\n:0\r\n".into()
             }
@@ -469,7 +475,7 @@ impl Drop for RestoreRoles {
         // Bounded: a store that does not answer must not hang the end of the test.
         let timeout = Duration::from_secs(2);
         let run = |addr: &str, args: &[&str]| -> redis::RedisResult<redis::Value> {
-            let mut conn = redis::Client::open(format!("redis://{addr}"))?
+            let mut conn = zodl_ohttp_gateway::store_conn::client(format!("redis://{addr}"))?
                 .get_connection_with_timeout(timeout)?;
             conn.set_read_timeout(Some(timeout))?;
             conn.set_write_timeout(Some(timeout))?;
@@ -481,8 +487,8 @@ impl Drop for RestoreRoles {
         };
         // The first word of `ROLE` (`master`, `slave`), or why there is none.
         let role = |addr: &str| match run(addr, &["ROLE"]) {
-            Ok(redis::Value::Bulk(items)) => match items.first() {
-                Some(redis::Value::Data(d)) => String::from_utf8_lossy(d).into_owned(),
+            Ok(redis::Value::Array(items)) => match items.first() {
+                Some(redis::Value::BulkString(d)) => String::from_utf8_lossy(d).into_owned(),
                 other => format!("{other:?}"),
             },
             Ok(other) => format!("{other:?}"),
@@ -517,7 +523,7 @@ impl Drop for RestoreRoles {
         // Then the replica's link up, 10 s at most.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Ok(redis::Value::Data(info)) = run(self.b, &["INFO", "replication"]) {
+            if let Ok(redis::Value::BulkString(info)) = run(self.b, &["INFO", "replication"]) {
                 if String::from_utf8_lossy(&info).contains("master_link_status:up") {
                     return;
                 }
@@ -532,8 +538,12 @@ impl Drop for RestoreRoles {
 }
 
 async fn redis_cmd(addr: &str, args: &[&str]) -> redis::RedisResult<redis::Value> {
-    let client = redis::Client::open(format!("redis://{addr}"))?;
-    let mut conn = client.get_multiplexed_async_connection().await?;
+    let client = zodl_ohttp_gateway::store_conn::client(format!("redis://{addr}"))?;
+    let mut conn = client
+        .get_multiplexed_async_connection_with_config(
+            &zodl_ohttp_gateway::store_conn::async_config(),
+        )
+        .await?;
     let mut cmd = redis::cmd(args[0]);
     for a in &args[1..] {
         cmd.arg(*a);
@@ -551,7 +561,9 @@ async fn exists(addr: &str, key: &str) -> bool {
 async fn wait_replica_link(primary: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Ok(redis::Value::Data(info)) = redis_cmd(primary, &["INFO", "replication"]).await {
+        if let Ok(redis::Value::BulkString(info)) =
+            redis_cmd(primary, &["INFO", "replication"]).await
+        {
             let info = String::from_utf8_lossy(&info);
             if info.contains("connected_slaves:1") && info.contains("state=online") {
                 return;

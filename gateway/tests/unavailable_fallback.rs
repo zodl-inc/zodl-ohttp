@@ -364,6 +364,12 @@ impl Store {
             .unwrap_or_default();
         match cmd.as_str() {
             "PING" => "+PONG\r\n".into(),
+            // As a store answers it (the cache's probe and reads): nil for each key.
+            "MGET" => format!(
+                "*{}\r\n{}",
+                args.len() - 1,
+                "$-1\r\n".repeat(args.len() - 1)
+            ),
             "ROLE" if self.role_noperm.load(Ordering::SeqCst) => {
                 "-NOPERM User default has no permissions to run the 'role' command\r\n".into()
             }

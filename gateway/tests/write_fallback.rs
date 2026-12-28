@@ -188,6 +188,12 @@ impl Store {
             .unwrap_or_default();
         match cmd.as_str() {
             "PING" => "+PONG\r\n".into(),
+            // As a store answers it (the cache's probe and reads): nil for each key.
+            "MGET" => format!(
+                "*{}\r\n{}",
+                args.len() - 1,
+                "$-1\r\n".repeat(args.len() - 1)
+            ),
             "ROLE" => "*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n".into(),
             "SET" => {
                 let key = args[1].clone();

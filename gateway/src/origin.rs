@@ -484,8 +484,11 @@ impl OriginSettings {
             .iter()
             .position(|u| replay_peer_urls.contains(u))
         {
+            // Entries numbered from 1, as the start's check of every store URL names them
+            // (`store_conn::configured_store_urls`: "REPLAY_PEER_URLS entry 2").
             anyhow::bail!(
-                "Malformed REPLAY_STANDBY_URLS: entry at position {i} is also in REPLAY_PEER_URLS"
+                "Malformed REPLAY_STANDBY_URLS: entry {} is also in REPLAY_PEER_URLS",
+                i + 1
             );
         }
 
@@ -553,27 +556,23 @@ impl OriginSettings {
 }
 
 /// A comma-separated list of `redis://` / `rediss://` URLs (credentials in the URL): no empty
-/// entries, no duplicates. Errors name the position only, never the URL.
+/// entries, no duplicates. Errors name the entry (numbered from 1, as the start's check of every
+/// store URL does) only, never the URL.
 fn parse_store_urls(name: &str, raw: Option<&str>) -> anyhow::Result<Vec<String>> {
     let mut urls: Vec<String> = Vec::new();
-    let raw = raw.unwrap_or_default();
-    if raw.trim().is_empty() {
-        return Ok(urls);
-    }
-    for (i, url) in raw.split(',').enumerate() {
-        let url = url.trim();
+    // The same entries as the start's check of every store URL
+    // (`store_conn::configured_store_urls`).
+    for (n, url) in (1..).zip(crate::store_conn::split_store_url_list(
+        raw.unwrap_or_default(),
+    )) {
         if url.is_empty() {
-            anyhow::bail!(
-                "Malformed {name}: empty entry at position {i} (check for trailing commas)"
-            );
+            anyhow::bail!("Malformed {name}: empty entry {n} (check for trailing commas)");
         }
         if !url.starts_with("redis://") && !url.starts_with("rediss://") {
-            anyhow::bail!(
-                "Malformed {name} entry at position {i}: must start with redis:// or rediss://"
-            );
+            anyhow::bail!("Malformed {name} entry {n}: must start with redis:// or rediss://");
         }
         if urls.iter().any(|u| u == url) {
-            anyhow::bail!("Malformed {name}: entry at position {i} is a duplicate");
+            anyhow::bail!("Malformed {name}: entry {n} is a duplicate");
         }
         urls.push(url.to_string());
     }
@@ -703,12 +702,16 @@ mod tests {
         assert_eq!(s.replay_peer_timeout_ms, 200);
         assert!(s.replay_peer_fail_closed);
 
+        // Entries named from 1, as the start's check of every store URL names them.
         let err = OriginSettings::parse(None, Some("redis://a,"), None, None).unwrap_err();
-        assert!(err.to_string().contains("empty entry"), "{err}");
+        assert!(err.to_string().contains("empty entry 2 "), "{err}");
         let err = OriginSettings::parse(None, Some("http://a"), None, None).unwrap_err();
         assert!(err.to_string().contains("redis://"), "{err}");
+        let err = OriginSettings::parse(None, Some("redis://a,redis://b,http://c"), None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("entry 3: must start"), "{err}");
         let err = OriginSettings::parse(None, Some("redis://a,redis://a"), None, None).unwrap_err();
-        assert!(err.to_string().contains("duplicate"), "{err}");
+        assert!(err.to_string().contains("entry 2 is a duplicate"), "{err}");
         assert!(OriginSettings::parse(None, None, Some("0"), None).is_err());
         assert!(OriginSettings::parse(None, None, Some("fast"), None).is_err());
     }
@@ -756,7 +759,7 @@ mod tests {
         let err = parse(Some("redis://hub,redis://b"), "redis://c,redis://b").unwrap_err();
         assert!(
             err.to_string()
-                .contains("position 1 is also in REPLAY_PEER_URLS"),
+                .contains("entry 2 is also in REPLAY_PEER_URLS"),
             "{err}"
         );
         // The URL (credentials) is never part of an error.

@@ -18,9 +18,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels its older run. Runs on main (push, schedule, manual) are never
+# cancelled: each commit of main keeps a complete Fuzz result.
 concurrency:
-  group: fuzz-${{ github.ref }}
-  cancel-in-progress: true
+  group: fuzz-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # cargo-fuzz needs nightly (-Zsanitizer); this job only. RUSTUP_TOOLCHAIN beats the

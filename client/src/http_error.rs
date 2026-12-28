@@ -187,7 +187,12 @@ mod tests {
     /// is a kind, and the URL is in neither output.
     #[tokio::test]
     async fn a_refused_scheme_is_a_kind_without_its_url() {
-        let http = reqwest::Client::builder().https_only(true).build().unwrap();
+        // reqwest has no provider of its own: the client's TLS configuration, as every `Client`.
+        let http = reqwest::Client::builder()
+            .use_preconfigured_tls(crate::client::relay_tls_config().unwrap())
+            .https_only(true)
+            .build()
+            .unwrap();
         let error = http
             .get("http://keys.example:8080/ohttp-configs/signed")
             .send()
