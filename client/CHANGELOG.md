@@ -2,10 +2,60 @@
 
 [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## 4.0.0
+
+A breaking release: the RNG traits of the `*_with_rng` functions move to `rand_core` 0.10, the
+release `hpke` 0.15 takes. The response direction (the chunked responses' key and nonce
+derivation and AEAD) moves to the same releases of `aes-gcm`, `hkdf` and `sha2` as the HPKE suites
+themselves, so one RustCrypto line remains in the crate's dependency graph. The wire format is
+byte for byte as before: every pinned request and response vector passes unchanged.
+
+### Breaking changes / migration
+
+- **BREAKING:** `encapsulate_chunked_request_with_rng`, `encapsulate_chunked_request_for_with_rng`,
+  `encapsulate_chunked_request_checked_with_rng` and `prepare_chunked_request_for_with_rng` take
+  `R: rand_core::CryptoRng` of `rand_core` 0.10 (was `R: CryptoRng + RngCore` of `rand_core` 0.9).
+  The crate re-exports that release as `zodl_ohttp_client::rand_core`. Migration:
+  - a caller that passes the operating system's generator: `rand_core` 0.10 has no `OsRng`; pass
+    `rand::rngs::SysRng` of `rand` 0.10 behind `rand_core::UnwrapErr`, or call the functions
+    without `_with_rng`, which draw from the operating system themselves (and fail the sealing
+    with `Error::Seal` when it fails);
+  - a caller's own generator (a test's fixed bytes, a seeded generator) implements
+    `rand_core::TryRng` with `type Error = core::convert::Infallible` (`try_next_u32`,
+    `try_next_u64`, `try_fill_bytes`, each returning `Ok`) and the marker
+    `rand_core::TryCryptoRng`; `rand_core` 0.10 then provides `Rng` (`next_u32`, `next_u64`,
+    `fill_bytes`) and `CryptoRng` for it. `RngCore` remains in 0.10 only as a deprecated alias of
+    `Rng`.
+  Nothing else in the public API changes. The functions draw the same bytes, in the same order,
+  as before.
+- **For builds that configure the operating system's random source:** the crate's own draws now go
+  through `getrandom` 0.4 (was 0.3, through `rand_core` 0.9). A build that selected a `getrandom`
+  backend for 0.3 (the `getrandom_backend` cfg, a custom backend, `wasm_js` on
+  wasm32-unknown-unknown) must select it for 0.4 as well (getrandom 0.4's documentation). The iOS
+  and Android targets need nothing.
 
 ### Changed
 
+- The response direction uses `aes-gcm` 0.11.1, `hkdf` 0.13.0 and `sha2` 0.11.3 (were 0.10.3,
+  0.12.4, 0.10.9), the releases `hpke` already used; every SHA-256 of the crate (signed
+  configurations, the version 2 envelope, relay weights, the rollback state's digest) uses
+  `sha2` 0.11.3 too. A new test checks both suites' response key, nonce and chunks against values
+  computed without these crates. The AES key schedule and the GHASH key of every response cipher
+  are still wiped when it is dropped.
+- The crate's own random draws (the `encapsulate_chunked_request*` and
+  `prepare_chunked_request_for` functions without `_with_rng`, relay choice, trace ids) call
+  `getrandom` 0.4 directly (was `rand_core` 0.9's `OsRng` over `getrandom` 0.3); what happens
+  when the operating system's source fails is unchanged.
+- Dependency graph (`client/dependency-graph.txt`, normal and build dependencies, all targets,
+  default and all features): crates removed: `aead` 0.5.2, `aes` 0.8.4, `aes-gcm` 0.10.3,
+  `block-buffer` 0.10.4, `cipher` 0.4.4, `cpufeatures` 0.2.17, `crypto-common` 0.1.7, `ctr` 0.9.2,
+  `digest` 0.10.7, `generic-array` 0.14.7, `getrandom` 0.2.17 and 0.3.4, `ghash` 0.5.1, `hkdf`
+  0.12.4, `hmac` 0.12.1, `inout` 0.1.4, `opaque-debug` 0.3.1, `polyval` 0.6.2, `r-efi` 5.3.0,
+  `rand_core` 0.6.4 and 0.9.5, `sha2` 0.10.9, `universal-hash` 0.5.1, `version_check` 0.9.5,
+  `wasip2` 1.0.4, `wit-bindgen` 0.57.1. Added: none (`getrandom` 0.4.3, before a build dependency
+  only, is now also a normal one). `zeroize` no longer has its `aarch64` feature on (it was
+  enabled through `aes` 0.8). The manifest no longer pins the 0.10 line (the `pin-*-0-*`
+  entries and `aes-zeroize`, `ghash-zeroize`, `polyval-zeroize`, `aes-gcm-zeroize`).
 - Lock file only, for the gateway's prost update (the gateway is a development dependency of
   the client's tests): `prost` and `prost-derive` 0.13.5 become 0.14.6. Neither is in the
   client's normal or build dependency graph (`client/dependency-graph.txt` is unchanged).

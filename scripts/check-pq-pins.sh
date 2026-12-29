@@ -18,7 +18,7 @@
 # The crates that implement the hybrid suite's construction (`docs/pq-pins.md`, table "Crates"),
 # checked in Cargo lock files: each must resolve the version and checksum of the table, and no
 # other release of the same semver-compatible line (`0.x`, or the major version from 1 on). A crate
-# of two lines in the table (`sha2 0.10` and `0.11`) has a row for each.
+# of two lines has a row for each (`sha2 0.11` in "Crates", `sha2 0.10` in the signer's table).
 #
 # With `--envelope-v2` the crates of the version 2 envelope (table "Crates of the version 2
 # envelope") are checked too: for the lock files of builds with the client's feature

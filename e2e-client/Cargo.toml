@@ -20,7 +20,7 @@ url = "2.5"
 [dev-dependencies]
 # The tests of the binary (tests/e2e_tool.rs) sign the envelopes their local server serves.
 ed25519-dalek = "3"
-sha2 = "0.10"
+sha2 = "0.11"
 base64 = "0.22"
 # The version 2 envelopes of those tests: their SLH-DSA-SHA2-256s signature, and the hybrid
 # key pair (the versions the client resolves, docs/pq-pins.md).
@@ -28,8 +28,8 @@ slh-dsa = { version = "=0.2.0", default-features = false }
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "aes", "nistp", "mlkem", "hkdfsha2"] }
 # The tests' stand-in gateway, which opens a hybrid request and seals its answer
 # (draft-ietf-ohai-chunked-ohttp-08 §6.2): the versions the client resolves.
-hkdf = "=0.12.4"
-aes-gcm = "=0.10.3"
+hkdf = "=0.13.0"
+aes-gcm = "=0.11.1"
 
 # SLH-DSA-SHA2-256s signs and verifies with many thousands of hashes: their compression
 # functions (sha2) run optimized in the tests. The generic SLH-DSA code is instantiated by its

@@ -22,8 +22,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rand_core::{OsRng, TryRngCore as _};
-
 /// The longest trace id, in characters.
 const MAX_LEN: usize = 64;
 
@@ -129,7 +127,7 @@ fn uuid_v4() -> String {
     // A trace id is a debug label, not a secret: if the random source fails the id is the
     // fixed UUID 00000000-0000-4000-8000-000000000000 rather than a panic.
     let mut b = [0u8; 16];
-    if OsRng.try_fill_bytes(&mut b).is_err() {
+    if getrandom::fill(&mut b).is_err() {
         b = [0; 16];
     }
     b[6] = (b[6] & 0x0f) | 0x40;

@@ -100,11 +100,11 @@ encapsulated key as the `hpke` crate does (`gateway/tests/hybrid_interop.rs`).
 
 The versions that implement the suite, in both directions: hpke and every crate beneath it whose
 code the suite runs (the KEM, the KDF, the AEAD and the arithmetic, hashing and constant-time
-crates they are built on), then the crates of the response direction, which this repository
-computes itself outside hpke (the chunked-response key and nonce with HKDF-SHA384 over `hkdf`
-0.12 and `sha2` 0.10 from the HPKE export, the response chunks with AES-256-GCM of `aes-gcm`
-0.10), with the checksums of `gateway/Cargo.lock` (every lock file of the repository names the
-same):
+crates they are built on), with the checksums of `gateway/Cargo.lock` (every lock file of the
+repository names the same). The response direction, which this repository computes itself outside
+hpke (the chunked-response key and nonce with HKDF-SHA384 over `hkdf` and `sha2` from the HPKE
+export, the response chunks with AES-256-GCM of `aes-gcm`), runs the same releases of those crates
+as hpke's own key schedule and AEAD: one line of each, the rows below.
 
 | Crate | Version | Checksum | What it computes |
 |---|---|---|---|
@@ -130,14 +130,14 @@ same):
 | ctutils | 0.4.8 | `261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f` | constant-time selection |
 | cmov | 0.5.4 | `0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a` | constant-time moves |
 | subtle | 2.6.1 | `13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292` | constant-time comparison and selection |
-| hkdf | 0.13.0 | `4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018` | HKDF (HKDF-SHA384) |
+| hkdf | 0.13.0 | `4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018` | HKDF (HKDF-SHA384; the response key and nonce, HKDF-SHA256 classic) |
 | hmac | 0.13.0 | `6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f` | HMAC |
-| sha2 | 0.11.3 | `820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c` | SHA-384 |
+| sha2 | 0.11.3 | `820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c` | SHA-384 (and SHA-256 of the classic responses) |
 | digest | 0.11.3 | `f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2` | hash traits |
 | block-buffer | 0.12.1 | `d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa` | hash block buffering |
 | crypto-common | 0.2.2 | `ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453` | common cipher and hash traits |
 | aead | 0.6.1 | `1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99` | AEAD traits |
-| aes-gcm | 0.11.1 | `7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f` | AES-256-GCM |
+| aes-gcm | 0.11.1 | `7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f` | AES-256-GCM (requests and responses; AES-128-GCM of the classic responses) |
 | aes | 0.9.4 | `fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1` | AES |
 | ctr | 0.10.1 | `baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21` | CTR mode |
 | cipher | 0.5.2 | `e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c` | cipher traits |
@@ -145,30 +145,15 @@ same):
 | polyval | 0.7.3 | `f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd` | POLYVAL (GHASH arithmetic) |
 | universal-hash | 0.6.1 | `f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96` | universal hash traits |
 | inout | 0.2.6 | `3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9` | in-place buffers of the ciphers |
-| aes-gcm | 0.10.3 | `831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1` | AES-256-GCM of the chunked responses |
-| aes | 0.8.4 | `b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0` | AES (responses) |
-| ctr | 0.9.2 | `0369ee1ad671834580515889b80f2ea915f23b8be8d0daa4bbaf2ac5c7590835` | CTR mode (responses) |
-| cipher | 0.4.4 | `773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad` | cipher traits (responses) |
-| ghash | 0.5.1 | `f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1` | GHASH (responses) |
-| polyval | 0.6.2 | `9d1fe60d06143b2430aa532c94cfe9e29783047f06c0d7fd359a9a51b729fa25` | POLYVAL (responses) |
-| universal-hash | 0.5.1 | `fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea` | universal hash traits (responses) |
-| aead | 0.5.2 | `d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0` | AEAD traits (responses) |
-| inout | 0.1.4 | `879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01` | in-place buffers (responses) |
-| hkdf | 0.12.4 | `7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7` | HKDF of the response key and nonce (SHA-384 hybrid, SHA-256 classic) |
-| hmac | 0.12.1 | `6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e` | HMAC (responses) |
-| sha2 | 0.10.9 | `a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283` | SHA-384 and SHA-256 (responses) |
-| digest | 0.10.7 | `9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292` | hash traits (responses) |
-| block-buffer | 0.10.4 | `3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71` | hash block buffering (responses) |
-| crypto-common | 0.1.7 | `78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a` | common traits (responses) |
-| generic-array | 0.14.7 | `85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a` | fixed-size arrays (responses) |
 
 Not listed, as they compute none of the suite's values: `zeroize` (wiping), `typenum` (sizes at
 compile time), `rand_core` (the random source's traits), `getrandom` (the operating system's
 random source: it computes no value of the suite, but every ephemeral secret of the client's
 sealings and every key `keygen` writes comes from it, so it is in the scope of every audit of these
-crates and a release of it is reviewed like one of the table), `cpufeatures` and `cpubits` (CPU detection; `cpufeatures` picks the AES and
+crates and a release of it is reviewed like one of the table; the client calls `getrandom` 0.4
+itself), `cpufeatures` and `cpubits` (CPU detection; `cpufeatures` picks the AES and
 carry-less multiplication backend, so it matters for the side-channel profile, not for the
-values), `opaque-debug`, `num-traits`, `cfg-if`, `libc`, and the crates of the other suites hpke
+values), `num-traits`, `cfg-if`, `libc`, and the crates of the other suites hpke
 is built with (X25519, P-256, P-521, X-Wing, TurboSHAKE).
 
 An upgrade of any of them is accepted only with every vector and pinned seed above passing, and
@@ -179,8 +164,11 @@ accepted request has exactly one encoding and its replay identity, the hash of i
 it. The response direction's known-answer vector must pass too: a fixed hybrid request (from a
 fixed `ikmE`) opened by the gateway and its response sealed under a fixed 32-byte nonce, compared
 byte for byte (`test_the_hybrid_suite_is_pinned_byte_for_byte` in `gateway/src/hpke.rs`; the client
-opens the same bytes in `client/tests/chunked.rs`), which runs HKDF-SHA384 of `hkdf` 0.12 / `sha2`
-0.10 and AES-256-GCM of `aes-gcm` 0.10.
+opens the same bytes in `client/tests/chunked.rs`), which runs HKDF-SHA384 of `hkdf` 0.13 / `sha2`
+0.11 and AES-256-GCM of `aes-gcm` 0.11; so does its classic counterpart
+(`the_classic_suite_is_pinned_byte_for_byte` in `client/tests/chunked.rs`: HKDF-SHA256 and
+AES-128-GCM), and both suites' response key, nonce and chunks match values computed without these
+crates (`the_response_direction_matches_an_independent_computation` in `client/src/chunked.rs`).
 
 Every crate of the table is pinned exactly (`=<version>`) in the client and the gateway
 manifests (hpke, `ml-kem`, `p384`, `sha3` and the response direction's direct dependencies
@@ -190,8 +178,8 @@ its pin), so a consumer of the
 published client resolves exactly these releases whatever its own lock file holds: a newer release
 of any of them is a change of this file and of the manifests. `scripts/check-pq-pins.sh` checks a
 lock file: each crate of the table at its version and checksum, and no other release of the same
-semver-compatible line (a crate of two lines, `sha2 0.10` and `sha2 0.11` for example, has a row
-for each: Cargo resolves one release per line). CI runs it on every lock file of the repository
+semver-compatible line (a crate of two lines has a row for each, in the table of the code that
+uses it: `sha2 0.11` here, `sha2 0.10` of the signer below; Cargo resolves one release per line). CI runs it on every lock file of the repository
 that builds the suite, on the one `cargo package` writes for the published client, and on a fresh
 project that depends on the packaged client and resolves its own lock file; with
 `--only-file=scripts/pq-pins-integrations.txt` (and every table) on the integrations' lock file,
@@ -246,13 +234,20 @@ tests check it against signatures of the signer's independent verifier.
 The gateway makes the SLH-DSA-SHA2-256s signature with `fips205` (key generation from the stored
 seeds with `keygen_from_seed`, deterministic pure signing with a context) and checks it before
 publishing with `slh-dsa`, the crate the clients verify with. `scripts/check-pq-pins.sh --signer`
-checks it in the gateway's lock files (the client has it as a test dependency only). It hashes
-with `sha2` 0.10.9 of the table above; its `sha3` (SHAKE parameter sets) is not used by
-SLH-DSA-SHA2-256s.
+checks it in the gateway's lock files and in the client's (where it is a test dependency only). It
+hashes with the `sha2` 0.10 line, older than the suite's, pinned with the crates beneath it in the
+rows below (the gateway's `pin-<crate>-<line>` entries); no build of the client outside its tests
+links any of them (`client/dependency-graph.txt`, the client's normal and build dependencies for
+every target, names none). Its `sha3` (SHAKE parameter sets) is not used by SLH-DSA-SHA2-256s.
 
 | Crate | Version | Checksum | What it computes |
 |---|---|---|---|
 | fips205 | 0.5.0 | `4a5a5dcc490a93ad15deabf0534af8b2b6e9d20e01e8066f6fcba4da7e316100` | SLH-DSA-SHA2-256s key generation and signing on the gateway |
+| sha2 | 0.10.9 | `a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283` | SHA-256 and SHA-512 of the signer |
+| digest | 0.10.7 | `9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292` | hash traits (signer) |
+| block-buffer | 0.10.4 | `3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71` | hash block buffering (signer) |
+| crypto-common | 0.1.7 | `78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a` | common traits (signer) |
+| generic-array | 0.14.7 | `85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a` | fixed-size arrays (signer) |
 
 Review status, as recorded on 2026-12-04: neither crate has been independently audited. `slh-dsa`
 says so in its README. `fips205` claims no audit. Its constant-time claim for key generation and

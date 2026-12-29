@@ -3,15 +3,10 @@
 # --only-file=scripts/pq-pins-integrations.txt integrations/Cargo.lock` (CI and
 # scripts/check-pq-pins-test.sh; every table is loaded, so that a row of any of them the lock file
 # gains and this file does not name fails): crate@line, one per line.
-sha2@0.10
 sha2@0.11
-digest@0.10
 digest@0.11
-block-buffer@0.10
 block-buffer@0.12
-crypto-common@0.1
 crypto-common@0.2
-generic-array@0.14
 hybrid-array@0.4
 subtle@2
 ctutils@0.4

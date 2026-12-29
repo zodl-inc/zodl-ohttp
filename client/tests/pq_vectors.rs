@@ -128,25 +128,28 @@ impl TryRng for Fixed {
 
 impl TryCryptoRng for Fixed {}
 
-/// The same bytes behind the `rand_core` 0.9 traits of this crate's API.
+/// The same bytes, passed through the RNG parameter of this crate's API.
 struct FixedCore(Vec<u8>);
 
-impl rand_core::RngCore for FixedCore {
-    fn next_u32(&mut self) -> u32 {
+impl rand_core::TryRng for FixedCore {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
         unimplemented!("the sender reads bytes")
     }
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
         unimplemented!("the sender reads bytes")
     }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
         assert!(dest.len() <= self.0.len(), "the fixed RNG ran dry");
         let rest = self.0.split_off(dest.len());
         dest.copy_from_slice(&self.0);
         self.0 = rest;
+        Ok(())
     }
 }
 
-impl rand_core::CryptoRng for FixedCore {}
+impl rand_core::TryCryptoRng for FixedCore {}
 
 #[test]
 fn the_key_pair_and_the_stored_seed_give_the_published_public_key() {
@@ -328,7 +331,10 @@ mod key_schedule {
         use aes_gcm::aead::{Aead, KeyInit, Payload};
         aes_gcm::Aes256Gcm::new_from_slice(key)
             .unwrap()
-            .encrypt(aes_gcm::Nonce::from_slice(nonce), Payload { msg: pt, aad })
+            .encrypt(
+                &aes_gcm::Nonce::try_from(nonce).unwrap(),
+                Payload { msg: pt, aad },
+            )
             .unwrap()
     }
 }

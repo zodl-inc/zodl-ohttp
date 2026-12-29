@@ -159,7 +159,7 @@ fn open_wire(enc: &[u8], secret: &[u8], wire: &[u8]) -> (Vec<u8>, Vec<usize>) {
         };
         let chunk = cipher
             .decrypt(
-                Nonce::from_slice(&chunk_nonce(&base_nonce, counter)),
+                &Nonce::from(chunk_nonce(&base_nonce, counter)),
                 Payload { msg: sealed, aad },
             )
             .expect("chunk opens under the client's keys");

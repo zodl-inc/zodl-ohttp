@@ -447,7 +447,7 @@ async fn an_empty_non_final_chunk_is_refused() {
     let seal = |counter: u64, msg: &[u8], aad: &[u8]| {
         cipher
             .encrypt(
-                Nonce::from_slice(&chunk_nonce(&base_nonce, counter)),
+                &Nonce::from(chunk_nonce(&base_nonce, counter)),
                 Payload { msg, aad },
             )
             .unwrap()
@@ -664,24 +664,27 @@ const PINNED_SEALED_RESPONSE: &str =
 /// panics on any other read: the number of random bytes the sender draws is pinned as well.
 struct PinnedIkm(Option<[u8; 32]>);
 
-impl rand_core::RngCore for PinnedIkm {
-    fn next_u32(&mut self) -> u32 {
+impl rand_core::TryRng for PinnedIkm {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
         unimplemented!("the sender reads its ephemeral seed as bytes")
     }
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
         unimplemented!("the sender reads its ephemeral seed as bytes")
     }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
         let ikm = self
             .0
             .take()
             .expect("the sender reads its ephemeral seed once");
         assert_eq!(dest.len(), ikm.len(), "the ephemeral seed is 32 bytes");
         dest.copy_from_slice(&ikm);
+        Ok(())
     }
 }
 
-impl rand_core::CryptoRng for PinnedIkm {}
+impl rand_core::TryCryptoRng for PinnedIkm {}
 
 #[tokio::test]
 async fn the_classic_suite_is_pinned_byte_for_byte() {
@@ -1004,22 +1007,25 @@ fn hybrid_key_state() -> KeyState {
 /// Yields its bytes in order and fails the test past their end.
 struct FixedBytes(Vec<u8>);
 
-impl rand_core::RngCore for FixedBytes {
-    fn next_u32(&mut self) -> u32 {
+impl rand_core::TryRng for FixedBytes {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
         unimplemented!("the sender reads bytes")
     }
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
         unimplemented!("the sender reads bytes")
     }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
         assert!(dest.len() <= self.0.len(), "the fixed RNG ran dry");
         let rest = self.0.split_off(dest.len());
         dest.copy_from_slice(&self.0);
         self.0 = rest;
+        Ok(())
     }
 }
 
-impl rand_core::CryptoRng for FixedBytes {}
+impl rand_core::TryCryptoRng for FixedBytes {}
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;

@@ -199,7 +199,7 @@ fn hybrid_gateway_keeping(
         let sealed = aes_gcm::Aes256Gcm::new_from_slice(&key)
             .ok()?
             .encrypt(
-                aes_gcm::Nonce::from_slice(&nonce),
+                &aes_gcm::Nonce::from(nonce),
                 Payload {
                     msg: &grpc_answer(grpc_status),
                     aad: b"final",

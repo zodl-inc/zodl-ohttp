@@ -205,6 +205,10 @@ pub use outer::{
     RELAY_ACCEPT_LANGUAGE, RELAY_USER_AGENT, SIGNED_CONFIG_MEDIA_TYPE, UNSIGNED_DEFAULT_CACHE_SECS,
 };
 pub use profile::ClientProfile;
+/// The RNG traits of the `*_with_rng` functions (`rand_core` 0.10, the release `hpke` takes): a
+/// caller's generator implements [`rand_core::TryRng`] and [`rand_core::TryCryptoRng`] with
+/// `Error = Infallible`, which makes it a [`rand_core::CryptoRng`].
+pub use rand_core;
 pub use relays::{
     relay_status_answered, relay_status_fails_over, Relay, RelayProbe, RelaySelector,
     MASKED_FAILURES_TO_HOLD, MASKED_FAILURE_WINDOW, MAX_HELD_RELAYS, MAX_RELAYS,

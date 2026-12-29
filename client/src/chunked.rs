@@ -26,14 +26,14 @@
 use crate::encapsulation::{KeyConfig, SuiteKeyConfig, N_N, N_T};
 use crate::suite::{PqFloor, Suite};
 use crate::{Error, Response};
-use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
+use aes_gcm::aead::{AeadInOut, KeyInit};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce, Tag};
 use hkdf::Hkdf;
 use hpke::aead::{AesGcm128, AesGcm256};
 use hpke::kdf::{HkdfSha256, HkdfSha384};
 use hpke::kem::{MlKem1024P384, X25519HkdfSha256};
 use hpke::{Deserializable, OpModeS, Serializable};
-use rand_core::{CryptoRng, OsRng, RngCore};
+use rand_core::{CryptoRng, Rng};
 use sha2::{Sha256, Sha384};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -114,7 +114,7 @@ pub fn encapsulate_chunked_request(
 }
 
 /// Encapsulate a chunked request with a specific RNG (for testing).
-pub fn encapsulate_chunked_request_with_rng<R: CryptoRng + RngCore>(
+pub fn encapsulate_chunked_request_with_rng<R: CryptoRng>(
     config: &KeyConfig,
     request: &[u8],
     rng: &mut R,
@@ -146,7 +146,7 @@ pub fn encapsulate_chunked_request_for(
 
 /// [`encapsulate_chunked_request_for`] with a specific RNG (for testing). The classic suite
 /// draws from `rng` exactly as [`encapsulate_chunked_request_with_rng`] does.
-pub fn encapsulate_chunked_request_for_with_rng<R: CryptoRng + RngCore>(
+pub fn encapsulate_chunked_request_for_with_rng<R: CryptoRng>(
     config: &SuiteKeyConfig,
     request: &[u8],
     rng: &mut R,
@@ -246,7 +246,7 @@ pub fn encapsulate_chunked_request_checked(
 }
 
 /// [`encapsulate_chunked_request_checked`] with a specific RNG (for testing).
-pub fn encapsulate_chunked_request_checked_with_rng<R: CryptoRng + RngCore>(
+pub fn encapsulate_chunked_request_checked_with_rng<R: CryptoRng>(
     config: &SuiteKeyConfig,
     floor: PqFloor,
     pin: &mut SuitePin,
@@ -324,7 +324,7 @@ pub fn prepare_chunked_request_for(
 /// [`prepare_chunked_request_for`] with a specific RNG (for testing). It draws from `rng`
 /// exactly what [`encapsulate_chunked_request_for_with_rng`] draws, so preparing and then
 /// sealing gives the bytes the inline call gives from the same RNG.
-pub fn prepare_chunked_request_for_with_rng<R: CryptoRng + RngCore>(
+pub fn prepare_chunked_request_for_with_rng<R: CryptoRng>(
     config: &SuiteKeyConfig,
     rng: &mut R,
 ) -> Result<PreparedChunkedRequest, Error> {
@@ -359,7 +359,7 @@ fn sealing_key(
 }
 
 /// [`prepare_chunked_request_for_with_rng`] for a classic configuration.
-fn prepare_classic<R: CryptoRng + RngCore>(
+fn prepare_classic<R: CryptoRng>(
     config: &KeyConfig,
     rng: &mut R,
 ) -> Result<PreparedChunkedRequest, Error> {
@@ -490,7 +490,7 @@ where
     A: hpke::aead::Aead,
     Kdf: hpke::kdf::Kdf,
     K: hpke::Kem,
-    R: CryptoRng + RngCore,
+    R: CryptoRng,
 {
     let seal_error = |e: hpke::HpkeError| Error::Seal(e.to_string());
 
@@ -748,7 +748,7 @@ where
     A: hpke::aead::Aead,
     Kdf: hpke::kdf::Kdf,
     K: hpke::Kem,
-    R: CryptoRng + RngCore,
+    R: CryptoRng,
 {
     let mut hpke_rng = HpkeRng::new(rng);
     let (enc, context) =
@@ -773,7 +773,7 @@ impl<'a, R> HpkeRng<'a, R> {
     }
 }
 
-impl<R: RngCore> HpkeRng<'_, R> {
+impl<R: Rng> HpkeRng<'_, R> {
     fn fill(&mut self, dst: &mut [u8]) {
         if self.exhausted || self.drawn.saturating_add(dst.len()) > MAX_SENDER_DRAW {
             self.exhausted = true;
@@ -786,7 +786,7 @@ impl<R: RngCore> HpkeRng<'_, R> {
     }
 }
 
-impl<R: RngCore> hpke::rand_core::TryRng for HpkeRng<'_, R> {
+impl<R: Rng> hpke::rand_core::TryRng for HpkeRng<'_, R> {
     type Error = core::convert::Infallible;
 
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
@@ -815,7 +815,7 @@ impl<R: RngCore> hpke::rand_core::TryRng for HpkeRng<'_, R> {
     }
 }
 
-impl<R: CryptoRng + RngCore> hpke::rand_core::TryCryptoRng for HpkeRng<'_, R> {}
+impl<R: CryptoRng> hpke::rand_core::TryCryptoRng for HpkeRng<'_, R> {}
 
 /// Opens chunked OHTTP responses.
 pub struct ChunkedResponseOpener {
@@ -1414,17 +1414,17 @@ fn open_chunk(
     let invalid_key = |_| Error::Seal("Invalid AEAD key".into());
 
     let tag_pos = buffer.len() - N_T;
-    let tag = aes_gcm::Tag::clone_from_slice(&buffer[tag_pos..]);
+    let tag = Tag::try_from(&buffer[tag_pos..]).map_err(|_| Error::Open)?;
     buffer.truncate(tag_pos);
 
-    let nonce = Nonce::from_slice(&chunk_nonce);
+    let nonce = Nonce::from(chunk_nonce);
     match aead_key {
         ResponseKey::Aes128(key) => Aes128Gcm::new_from_slice(key)
             .map_err(invalid_key)?
-            .decrypt_in_place_detached(nonce, aad, &mut buffer, &tag),
+            .decrypt_inout_detached(&nonce, aad, buffer.as_mut_slice().into(), &tag),
         ResponseKey::Aes256(key) => Aes256Gcm::new_from_slice(key)
             .map_err(invalid_key)?
-            .decrypt_in_place_detached(nonce, aad, &mut buffer, &tag),
+            .decrypt_inout_detached(&nonce, aad, buffer.as_mut_slice().into(), &tag),
     }
     .map_err(|_| Error::Open)?;
 
@@ -1467,33 +1467,41 @@ struct OsEntropy {
     failed: bool,
 }
 
-impl RngCore for OsEntropy {
-    fn next_u32(&mut self) -> u32 {
-        let mut bytes = [0u8; 4];
-        self.fill_bytes(&mut bytes);
-        u32::from_le_bytes(bytes)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut bytes = [0u8; 8];
-        self.fill_bytes(&mut bytes);
-        u64::from_le_bytes(bytes)
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        use rand_core::TryRngCore;
+impl OsEntropy {
+    fn fill(&mut self, dest: &mut [u8]) {
         #[cfg(test)]
         let fail = tests::OS_ENTROPY_FAILS.with(|f| f.get());
         #[cfg(not(test))]
         let fail = false;
-        if fail || OsRng.try_fill_bytes(dest).is_err() {
+        if fail || getrandom::fill(dest).is_err() {
             self.failed = true;
             dest.fill(0);
         }
     }
 }
 
-impl CryptoRng for OsEntropy {}
+impl rand_core::TryRng for OsEntropy {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0u8; 4];
+        self.fill(&mut bytes);
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0u8; 8];
+        self.fill(&mut bytes);
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        self.fill(dest);
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for OsEntropy {}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1679,10 +1687,10 @@ pub(crate) mod tests {
         match key {
             ResponseKey::Aes128(k) => Aes128Gcm::new_from_slice(k)
                 .unwrap()
-                .encrypt(Nonce::from_slice(&nonce), payload),
+                .encrypt(&Nonce::from(nonce), payload),
             ResponseKey::Aes256(k) => Aes256Gcm::new_from_slice(k)
                 .unwrap()
-                .encrypt(Nonce::from_slice(&nonce), payload),
+                .encrypt(&Nonce::from(nonce), payload),
         }
         .unwrap()
     }
@@ -1894,7 +1902,7 @@ pub(crate) mod tests {
         A: hpke::aead::Aead,
         Kdf: hpke::kdf::Kdf,
         K: hpke::Kem,
-        R: CryptoRng + RngCore,
+        R: CryptoRng,
     {
         let seal_error = |e: hpke::HpkeError| Error::Seal(e.to_string());
         let mut header = [0u8; REQUEST_HEADER_LEN];
@@ -1937,7 +1945,7 @@ pub(crate) mod tests {
     }
 
     /// [`reference_seal`] under the suite of `config`.
-    fn reference_for<R: CryptoRng + RngCore>(
+    fn reference_for<R: CryptoRng>(
         config: &SuiteKeyConfig,
         request: &[u8],
         rng: &mut R,
@@ -1982,18 +1990,20 @@ pub(crate) mod tests {
         }
     }
 
-    impl RngCore for SeededRng {
-        fn next_u32(&mut self) -> u32 {
+    impl rand_core::TryRng for SeededRng {
+        type Error = core::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
             let mut b = [0u8; 4];
             self.fill_bytes(&mut b);
-            u32::from_le_bytes(b)
+            Ok(u32::from_le_bytes(b))
         }
-        fn next_u64(&mut self) -> u64 {
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
             let mut b = [0u8; 8];
             self.fill_bytes(&mut b);
-            u64::from_le_bytes(b)
+            Ok(u64::from_le_bytes(b))
         }
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
             use sha2::Digest;
             while self.buffer.len() < dest.len() {
                 let mut h = Sha256::new();
@@ -2005,10 +2015,11 @@ pub(crate) mod tests {
             let rest = self.buffer.split_off(dest.len());
             dest.copy_from_slice(&self.buffer);
             self.buffer = rest;
+            Ok(())
         }
     }
 
-    impl CryptoRng for SeededRng {}
+    impl rand_core::TryCryptoRng for SeededRng {}
 
     /// A key document of one configuration: `key_id`, `kem`, `public_key`, one `(kdf, aead)`.
     fn document(key_id: u8, kem: u16, public_key: &[u8], kdf: u16, aead: u16) -> Vec<u8> {
@@ -2150,18 +2161,90 @@ pub(crate) mod tests {
         }
     }
 
+    /// The response direction (§6.2) against values computed outside this crate's dependencies (an
+    /// HKDF written over HMAC and an AES-GCM of another implementation): the key and nonce derived
+    /// from a fixed `enc`, export secret and response nonce, and a non-final and a final chunk
+    /// sealed under them, for both suites. Opening those chunks and the derived values are pinned
+    /// byte for byte, whatever releases of the AEAD and KDF crates the build resolves. The values:
+    /// `scripts/response-direction-vector.py`.
+    #[test]
+    fn the_response_direction_matches_an_independent_computation() {
+        struct Case {
+            suite: Suite,
+            enc_len: usize,
+            secret_len: usize,
+            nonce_len: usize,
+            key: &'static str,
+            nonce: &'static str,
+            chunk: &'static str,
+            last: &'static str,
+        }
+        let cases = [
+            Case {
+                suite: Suite::X25519HkdfSha256Aes128Gcm,
+                enc_len: 32,
+                secret_len: 16,
+                nonce_len: 16,
+                key: "0a609dfdb6b4d3749b8b727f1463720d",
+                nonce: "3244c946157a13ca947e70c0",
+                chunk: "75e13252f8b0813bd6ef15f254749d48d308d504b0eabe6e896b8d3339a4cbbd",
+                last: "4ce828687f71923ef7f436c3c7b66884",
+            },
+            Case {
+                suite: Suite::MlKem1024P384HkdfSha384Aes256Gcm,
+                enc_len: 1665,
+                secret_len: 32,
+                nonce_len: 32,
+                key: "382811759d055bf86731a0ebd5b8a0a392c62448b151c8591c763dede4b2bba6",
+                nonce: "d76334df3114ee88d8fdd310",
+                chunk: "893a9803fbfa7becd2dc76d466531adff18b9887d73b1503963c42f4cfa5fed3",
+                last: "db1a828d4d16c48a1965969a0c9cc3bb",
+            },
+        ];
+        for case in cases {
+            let enc: Vec<u8> = (0..case.enc_len).map(|i| (i * 7 + 1) as u8).collect();
+            let secret: Vec<u8> = (0..case.secret_len).map(|i| (0x40 + i) as u8).collect();
+            let response_nonce: Vec<u8> = (0..case.nonce_len).map(|i| (0xa0 + i) as u8).collect();
+            let (key, nonce) =
+                derive_response_keys(case.suite, &enc, &secret, &response_nonce).unwrap();
+            let key_bytes = match &key {
+                ResponseKey::Aes128(k) => k.to_vec(),
+                ResponseKey::Aes256(k) => k.to_vec(),
+            };
+            assert_eq!(hex::encode(key_bytes), case.key, "{:?}", case.suite);
+            assert_eq!(hex::encode(nonce), case.nonce, "{:?}", case.suite);
+            let chunk = hex::decode(case.chunk).unwrap();
+            let last = hex::decode(case.last).unwrap();
+            assert_eq!(
+                open_chunk(&key, &nonce, 0, &chunk, b"").unwrap(),
+                b"a response chunk"
+            );
+            assert_eq!(open_chunk(&key, &nonce, 1, &last, AAD_FINAL).unwrap(), b"");
+            assert_eq!(seal_chunk(&key, &nonce, 0, b"a response chunk", b""), chunk);
+            assert_eq!(seal_chunk(&key, &nonce, 1, b"", AAD_FINAL), last);
+            // Another counter, another AAD or one changed byte does not open.
+            assert!(open_chunk(&key, &nonce, 1, &chunk, b"").is_err());
+            assert!(open_chunk(&key, &nonce, 1, &last, b"").is_err());
+            let mut flipped = chunk.clone();
+            flipped[0] ^= 1;
+            assert!(open_chunk(&key, &nonce, 0, &flipped, b"").is_err());
+        }
+    }
+
     /// The secrets of a context are zeroized on drop: hpke's AEAD state (the AES key schedule
     /// and the GHASH key, with the `zeroize` feature of its `aes-gcm`) as well as its own base
     /// nonce and exporter secret, and the response secret (`Zeroizing`). The base nonce type is
     /// checked here (`Zeroize`, with drop glue: hpke 0.15.2, pinned exactly, zeroizes it in its
     /// `Drop`); the exporter secret's type is private to hpke, whose `Drop` for it zeroizes it
-    /// in the same pinned release (`src/setup.rs`). The response ciphers (aes-gcm 0.10) wipe
-    /// their AES key schedule on drop (the `zeroize` feature of aes 0.8, checked here).
+    /// in the same pinned release (`src/setup.rs`). The response ciphers are the same aes-gcm
+    /// types as hpke's and wipe their AES key schedule and GHASH key on drop as well.
     #[test]
     fn a_context_zeroizes_its_secrets_and_moves_between_threads() {
         fn zeroized_on_drop<T: zeroize::ZeroizeOnDrop>() {}
         zeroized_on_drop::<<AesGcm128 as hpke::aead::Aead>::AeadImpl>();
         zeroized_on_drop::<<AesGcm256 as hpke::aead::Aead>::AeadImpl>();
+        zeroized_on_drop::<Aes128Gcm>();
+        zeroized_on_drop::<Aes256Gcm>();
         zeroized_on_drop::<aes_gcm::aes::Aes128>();
         zeroized_on_drop::<aes_gcm::aes::Aes256>();
         fn wiped_when_dropped<T: zeroize::Zeroize>() -> bool {
@@ -2380,19 +2463,21 @@ pub(crate) mod tests {
     /// A source that must never be drawn from.
     struct UntouchedRng;
 
-    impl RngCore for UntouchedRng {
-        fn next_u32(&mut self) -> u32 {
+    impl rand_core::TryRng for UntouchedRng {
+        type Error = core::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
             panic!("drawn from for a key that is refused")
         }
-        fn next_u64(&mut self) -> u64 {
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
             panic!("drawn from for a key that is refused")
         }
-        fn fill_bytes(&mut self, _: &mut [u8]) {
+        fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), Self::Error> {
             panic!("drawn from for a key that is refused")
         }
     }
 
-    impl CryptoRng for UntouchedRng {}
+    impl rand_core::TryCryptoRng for UntouchedRng {}
 
     /// Selection checks a hybrid key by its encoding only, under every preset, and leaves its
     /// encapsulation to the first sealing: a key that sealing refuses is selected, then refused
@@ -2566,18 +2651,20 @@ pub(crate) mod tests {
         }
     }
 
-    impl RngCore for RejectingRng {
-        fn next_u32(&mut self) -> u32 {
+    impl rand_core::TryRng for RejectingRng {
+        type Error = core::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
             let mut b = [0u8; 4];
             self.fill_bytes(&mut b);
-            u32::from_le_bytes(b)
+            Ok(u32::from_le_bytes(b))
         }
-        fn next_u64(&mut self) -> u64 {
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
             let mut b = [0u8; 8];
             self.fill_bytes(&mut b);
-            u64::from_le_bytes(b)
+            Ok(u64::from_le_bytes(b))
         }
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
             self.inner.fill_bytes(dest);
             for byte in dest.iter_mut() {
                 if self.drawn >= 32 && self.drawn - 32 < self.rejected_bytes {
@@ -2585,10 +2672,11 @@ pub(crate) mod tests {
                 }
                 self.drawn += 1;
             }
+            Ok(())
         }
     }
 
-    impl CryptoRng for RejectingRng {}
+    impl rand_core::TryCryptoRng for RejectingRng {}
 
     /// The ephemeral P-384 scalar of the hybrid suite is drawn by rejection sampling: a sealing
     /// draws exactly 80 bytes (32 classic) when nothing is rejected; rejected candidates are

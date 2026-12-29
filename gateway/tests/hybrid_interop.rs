@@ -194,7 +194,7 @@ fn requests_of_the_second_implementation_open_at_the_gateway() {
         let opened = aes_gcm::Aes256Gcm::new_from_slice(&key)
             .unwrap()
             .decrypt(
-                aes_gcm::Nonce::from_slice(&base),
+                &aes_gcm::Nonce::from(base),
                 Payload {
                     msg: &wire[1..],
                     aad: b"final",

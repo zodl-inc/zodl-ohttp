@@ -21,6 +21,13 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- The chunked responses are sealed with the same releases of `aes-gcm` (0.11), `hkdf` (0.13) and
+  `sha2` (0.11) as the HPKE suites themselves; the older RustCrypto line stays only beneath the
+  SLH-DSA signer (`fips205`). The key and nonce derivation and the sealed bytes are unchanged (the
+  pinned response vectors pass as before), and so are the third-party cache keys. The
+  integrations' base58check checksum and the HASH160 of the coinbase session signature use `sha2`
+  0.11 and `ripemd` 0.2 (were 0.10 and 0.1); the published signature vectors and the independent
+  Python reference pass unchanged.
 - The light client server's messages that the gateway decodes and encodes itself move to prost
   0.14. The wire format is unchanged: the same bytes are read and written. No behaviour change.
 - Cached responses are read and written by the gateway's own code instead of bincode 1, which is
