@@ -34,7 +34,7 @@ use hpke::{
     kem::{MlKem1024P384, X25519HkdfSha256},
     Deserializable, Kem, OpModeR, Serializable,
 };
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryCryptoRng, TryRng as _};
 use sha2::{Sha256, Sha384};
 use tracing::{info, warn};
 use zeroize::{Zeroize, Zeroizing};
@@ -414,7 +414,9 @@ impl KeyState {
 
             // Ephemeral mode (proxy mode only, for testing)
             let mut sk_bytes = Zeroizing::new([0u8; 32]);
-            OsRng.fill_bytes(sk_bytes.as_mut());
+            SysRng
+                .try_fill_bytes(sk_bytes.as_mut())
+                .map_err(|_| anyhow!("the operating system's random source failed"))?;
             let sk = <OhttpKem as Kem>::PrivateKey::from_bytes(sk_bytes.as_ref())
                 .map_err(|_| anyhow!("Failed to derive X25519 private key"))?;
             let pk = OhttpKem::sk_to_pk(&sk);
@@ -852,7 +854,7 @@ pub fn keygen_command(args: &[String]) -> Option<i32> {
             }
         }
     }
-    let mut rng = OsRng;
+    let mut rng = SysRng;
     match keygen_to_file(std::path::Path::new(&out), &secrets, &mut rng) {
         Ok(fingerprint) => {
             println!("{HYBRID_KEY_TAG} public key sha256:{fingerprint}");
@@ -922,7 +924,7 @@ fn key_secrets_in(text: &str) -> Result<Vec<Zeroizing<Vec<u8>>>> {
 /// The file appears whole or not at all: the seed is written to a temporary file next to
 /// `out`, synced, then linked to `out` (which fails if `out` exists, so nothing is ever
 /// overwritten) and the directory synced. A random source that fails is an error.
-fn keygen_to_file<R: RngCore>(
+fn keygen_to_file<R: TryCryptoRng>(
     out: &std::path::Path,
     existing: &[Zeroizing<Vec<u8>>],
     rng: &mut R,
@@ -1895,21 +1897,20 @@ mod tests {
     #[test]
     fn test_keygen_writes_a_fresh_seed_and_prints_only_its_fingerprint() {
         struct Fixed([u8; 32]);
-        impl RngCore for Fixed {
-            fn next_u32(&mut self) -> u32 {
+        impl rand::TryRng for Fixed {
+            type Error = std::convert::Infallible;
+            fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
                 unimplemented!()
             }
-            fn next_u64(&mut self) -> u64 {
+            fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
                 unimplemented!()
             }
-            fn fill_bytes(&mut self, dest: &mut [u8]) {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), Self::Error> {
                 dest.copy_from_slice(&self.0);
-            }
-            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rand::Error> {
-                self.fill_bytes(dest);
                 Ok(())
             }
         }
+        impl TryCryptoRng for Fixed {}
         let dir = std::env::temp_dir().join(format!("zodl-ohttp-keygen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1956,21 +1957,28 @@ mod tests {
         }
         assert!(key_secrets_in("\n\n").unwrap().is_empty());
         // A failing random source writes nothing.
-        struct Broken;
-        impl RngCore for Broken {
-            fn next_u32(&mut self) -> u32 {
-                unimplemented!()
-            }
-            fn next_u64(&mut self) -> u64 {
-                unimplemented!()
-            }
-            fn fill_bytes(&mut self, _: &mut [u8]) {
-                panic!("fill_bytes must not be used: it cannot report a failure")
-            }
-            fn try_fill_bytes(&mut self, _: &mut [u8]) -> std::result::Result<(), rand::Error> {
-                Err(rand::Error::new("no entropy"))
+        #[derive(Debug)]
+        struct NoEntropy;
+        impl std::fmt::Display for NoEntropy {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("no entropy")
             }
         }
+        impl std::error::Error for NoEntropy {}
+        struct Broken;
+        impl rand::TryRng for Broken {
+            type Error = NoEntropy;
+            fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+                Err(NoEntropy)
+            }
+            fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+                Err(NoEntropy)
+            }
+            fn try_fill_bytes(&mut self, _: &mut [u8]) -> std::result::Result<(), Self::Error> {
+                Err(NoEntropy)
+            }
+        }
+        impl TryCryptoRng for Broken {}
         let e = keygen_to_file(&other, &[], &mut Broken).unwrap_err();
         assert!(e.to_string().contains("random source failed"), "{e}");
         assert!(!other.exists());

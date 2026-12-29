@@ -21,7 +21,7 @@
 
 use super::*;
 use parking_lot::Mutex;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -583,20 +583,20 @@ fn random_utxos(
     let mut out = Vec::new();
     let mut tx = 0u64;
     for height in 1..=blocks {
-        if rng.gen_bool(0.5) {
+        if rng.random_bool(0.5) {
             continue;
         }
-        let txs = if rng.gen_bool(several_txs) {
-            rng.gen_range(2..4)
+        let txs = if rng.random_bool(several_txs) {
+            rng.random_range(2..4)
         } else {
             1
         };
         for tx_index in 0..txs {
             tx += 1;
-            let outputs = rng.gen_range(1..4);
+            let outputs = rng.random_range(1..4);
             for index in 0..outputs {
                 out.push(Utxo {
-                    address: addresses[rng.gen_range(0..addresses.len())].clone(),
+                    address: addresses[rng.random_range(0..addresses.len())].clone(),
                     txid: txid(tx),
                     index,
                     height,
@@ -646,31 +646,31 @@ async fn a_split_answer_is_the_unsplit_answer_on_random_inputs() {
         } else {
             Kind::Unary
         };
-        let n = rng.gen_range(17..120);
+        let n = rng.random_range(17..120);
         let wallet = names(&format!("w{round}-"), n);
         let others = names(&format!("o{round}-"), 8);
         let mut everyone = wallet.clone();
         everyone.extend(others);
-        let blocks = rng.gen_range(1..80);
+        let blocks = rng.random_range(1..80);
         // Half of the rounds pay one transaction per block, the others sometimes several.
         let several = if round % 4 < 2 { 0.0 } else { 0.1 };
         let utxos = random_utxos(&mut rng, &everyone, blocks, several);
         // Some requests repeat addresses, some ask from a height on.
         let mut req = wallet.clone();
-        if rng.gen_bool(0.3) {
-            for _ in 0..rng.gen_range(1..10) {
-                let i = rng.gen_range(0..wallet.len());
-                req.insert(rng.gen_range(0..req.len()), wallet[i].clone());
+        if rng.random_bool(0.3) {
+            for _ in 0..rng.random_range(1..10) {
+                let i = rng.random_range(0..wallet.len());
+                req.insert(rng.random_range(0..req.len()), wallet[i].clone());
             }
         }
-        let start = if rng.gen_bool(0.3) {
-            rng.gen_range(0..40)
+        let start = if rng.random_bool(0.3) {
+            rng.random_range(0..40)
         } else {
             0
         };
         let body = body_of(&req, start, 0);
-        let mock = Mock::same(utxos.clone(), rng.gen_range(1..4));
-        let splitter = Splitter::new(settings(rng.gen_range(2..6), 16), "test");
+        let mock = Mock::same(utxos.clone(), rng.random_range(1..4));
+        let splitter = Splitter::new(settings(rng.random_range(2..6), 16), "test");
         let p = plan(path_of(kind), &body, 16).unwrap();
         let expect_declined = ambiguous(&utxos, &p, start);
         match split(&splitter, &mock, kind, &body).await {

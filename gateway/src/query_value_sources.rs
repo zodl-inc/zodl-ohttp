@@ -154,8 +154,8 @@ impl QueryValueSources {
             let state = state.clone();
             tokio::spawn(async move {
                 let first = {
-                    use rand::Rng;
-                    Duration::from_millis(rand::thread_rng().gen_range(0..5000))
+                    use rand::RngExt as _;
+                    Duration::from_millis(rand::rng().random_range(0..5000))
                 };
                 tokio::time::sleep(first).await;
                 let mut failures = 0u32;
@@ -174,13 +174,13 @@ impl QueryValueSources {
 
 /// The wait before the next fetch, +-10 %: `refresh` after a success, else [`retry_delay`].
 pub fn next_delay(refresh: Duration, consecutive_failures: u32) -> Duration {
-    use rand::Rng;
+    use rand::RngExt as _;
     let base = if consecutive_failures == 0 {
         refresh
     } else {
         retry_delay(refresh, consecutive_failures)
     };
-    base.mul_f64(rand::thread_rng().gen_range(0.9..1.1))
+    base.mul_f64(rand::rng().random_range(0.9..1.1))
 }
 
 /// One `GET` of the source through the gateway's forwarder (the alias's base URL and headers),

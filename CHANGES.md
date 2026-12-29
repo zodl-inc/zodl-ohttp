@@ -21,6 +21,32 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- The inner request parser moves to bhttp 0.9, which applies the field and control data checks
+  of RFC 9292. A decapsulated request is now refused (as any other malformed request) when a
+  header or trailer field name is not a token, a field value holds NUL, CR or LF or starts or
+  ends with white space, the method is not a token, the scheme is not a URI scheme, the authority
+  holds anything but visible ASCII or a userinfo `@`, or the path holds anything but visible
+  ASCII, holds a fragment `#`, or is neither empty, `*` nor rooted at `/`. A path with raw
+  non-ASCII bytes (not percent-encoded) and a header value with leading or trailing white space
+  are therefore refused. The gateway also refuses any pseudo-field (a name starting with `:`)
+  in the header section, which RFC 9292 allows when it is not control data and which no request
+  it serves carries. Such a request is answered `400` and counted and logged as a BHTTP parse
+  failure (`parse_error`), as any malformed request. Sample requests shaped like the wallets'
+  (lightwalletd gRPC calls with a gRPC client's metadata, extension calls with a port, a
+  percent-encoded query, any case of field names, an empty value), encoded under every client
+  profile, pass these checks (a test pins it); the client library does not itself refuse or
+  rewrite a request that breaks them. An indeterminate-length request may now end right
+  after its control data, its header section or its content, as RFC 9292 §3.8 allows (the
+  clients send known-length requests), and a repeated `cookie` field with an empty value is
+  dropped (it used to add `; ` to the first one). The parser's dependency on thiserror 1 is gone.
+- The gateway's own locks move to parking_lot 0.13, and the gateway, the relay simulator and the
+  e2e client (and the fuzz targets) to tokio 1.55. Behaviour change under lock contention: parking_lot 0.13 no longer
+  hands a contended lock to a waiting thread every 0.5 ms on its own (automatic eventual fairness
+  is gone), so a thread that keeps re-taking a busy lock can delay a waiter longer than before;
+  the gateway calls no fair-unlock API. tokio's `full` feature no longer enables parking_lot, so
+  tokio's own internal locks are now the standard library's. parking_lot 0.13 needs Rust 1.95;
+  the gateway is built with the pinned toolchain (1.100.1). The calls the gateway makes (`new`,
+  `lock`, `read`, `write`) are otherwise unchanged.
 - The chunked responses are sealed with the same releases of `aes-gcm` (0.11), `hkdf` (0.13) and
   `sha2` (0.11) as the HPKE suites themselves; the older RustCrypto line stays only beneath the
   SLH-DSA signer (`fips205`). The key and nonce derivation and the sealed bytes are unchanged (the
@@ -28,6 +54,25 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
   integrations' base58check checksum and the HASH160 of the coinbase session signature use `sha2`
   0.11 and `ripemd` 0.2 (were 0.10 and 0.1); the published signature vectors and the independent
   Python reference pass unchanged.
+- The gateway moves to rand 0.10 (0.10.5; the 0.10.3 that the interoperability tests' crates
+  used is unified with it). Every random value keeps its source: key material written by
+  `keygen`, the chunked response nonce and the other secrets come from the operating system's
+  random source, jitter and load-balancing picks from the thread-local generator. The SLH-DSA
+  signer (`fips205`) keeps its rand_core 0.6 traits for its failing source of deterministic
+  signing only, and the signatures are unchanged. One behaviour change: if the operating system's
+  random source fails while the ephemeral key of proxy mode (testing only) is generated, startup
+  fails with an error instead of a panic.
+- The hybrid suite's construction crates move to the newest release of each one's line, pinned
+  exactly as before (docs/pq-pins.md): `hpke` 0.15.3, `ml-kem` 0.3.8, `module-lattice` 0.2.7,
+  `keccak` 0.2.3, `crypto-bigint` 0.7.12, `hybrid-array` 0.4.16, `ctutils` 0.4.9, and
+  `cpufeatures` 0.3.2, now pinned too. The keys, the sealed and opened bytes and the published key
+  configurations are unchanged (the pinned vectors and the interoperability tests pass as before).
+  The code paths change: ML-KEM's arithmetic is rewritten on every target (its NTT on shared
+  Montgomery kernels, compression, sampling, key decoding), its NTT runs with NEON on AArch64 and
+  with AVX2 on x86-64 CPUs that have it, Keccak runs with AVX-512VL or AVX2 when available, and
+  cpufeatures 0.3.2 brings a build script and stricter CPU feature detection. The integrations'
+  lock file moves to the same hybrid-array, ctutils, crypto-bigint and cpufeatures releases
+  (cpufeatures is beneath their `sha2`); their signature vectors pass unchanged.
 - The light client server's messages that the gateway decodes and encodes itself move to prost
   0.14. The wire format is unchanged: the same bytes are read and written. No behaviour change.
 - Cached responses are read and written by the gateway's own code instead of bincode 1, which is

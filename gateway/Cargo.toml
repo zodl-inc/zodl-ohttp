@@ -46,35 +46,35 @@ tokio-rustls = { version = "0.26", default-features = false }
 # OHTTP / HPKE: the classic suite (`x25519`, `aes`) and the hybrid MLKEM1024-P384, HKDF-SHA384,
 # AES-256-GCM (`mlkem`, `nistp`, `hkdfsha2`). Pinned exactly, as in the client: the release that
 # implements the construction `0x0051` means (docs/pq-pins.md).
-hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "aes", "nistp", "mlkem", "hkdfsha2"] }
+hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "x25519", "aes", "nistp", "mlkem", "hkdfsha2"] }
 # The crates beneath hpke that implement the hybrid construction (ML-KEM-1024, P-384, and the
 # combiner's SHA3-256 and SHAKE256), pinned exactly as hpke is, so that every build of this crate
 # (a consumer's included: a lock file of its own resolves these versions) runs the reviewed versions
 # (docs/pq-pins.md, table "Crates"; scripts/check-pq-pins.sh). Only the pins are used: no features
 # beyond what hpke enables.
-ml-kem = { version = "=0.3.4", default-features = false }
+ml-kem = { version = "=0.3.8", default-features = false }
 p384 = { version = "=0.14.0", default-features = false }
 sha3 = { version = "=0.12.0", default-features = false }
 # The rest of the construction's closure, pinned the same way: the crates whose code the suite
 # runs beneath hpke (ML-KEM's lattice arithmetic, SHAKE256 and Keccak, P-384's field and group
 # arithmetic, HKDF-SHA384, AES-256-GCM, the constant-time selection). Renamed, as other releases
 # of some of them are dependencies of this crate under their own names; never used by name.
-pin-module-lattice = { package = "module-lattice", version = "=0.2.4", default-features = false }
+pin-module-lattice = { package = "module-lattice", version = "=0.2.7", default-features = false }
 pin-kem = { package = "kem", version = "=0.3.0", default-features = false }
 pin-shake = { package = "shake", version = "=0.1.0", default-features = false }
-pin-keccak = { package = "keccak", version = "=0.2.2", default-features = false }
+pin-keccak = { package = "keccak", version = "=0.2.3", default-features = false }
 pin-sponge-cursor = { package = "sponge-cursor", version = "=0.1.0", default-features = false }
 pin-primefield = { package = "primefield", version = "=0.14.0", default-features = false }
 pin-primeorder = { package = "primeorder", version = "=0.14.0", default-features = false }
 pin-elliptic-curve = { package = "elliptic-curve", version = "=0.14.3", default-features = false }
-pin-crypto-bigint = { package = "crypto-bigint", version = "=0.7.11", default-features = false }
+pin-crypto-bigint = { package = "crypto-bigint", version = "=0.7.12", default-features = false }
 pin-fiat-crypto = { package = "fiat-crypto", version = "=0.3.0", default-features = false }
 pin-ff = { package = "ff", version = "=0.14.0", default-features = false }
 pin-group = { package = "group", version = "=0.14.0", default-features = false }
 pin-wnaf = { package = "wnaf", version = "=0.14.1", default-features = false }
 pin-sec1 = { package = "sec1", version = "=0.8.1", default-features = false }
-pin-hybrid-array = { package = "hybrid-array", version = "=0.4.15", default-features = false }
-pin-ctutils = { package = "ctutils", version = "=0.4.8", default-features = false }
+pin-hybrid-array = { package = "hybrid-array", version = "=0.4.16", default-features = false }
+pin-ctutils = { package = "ctutils", version = "=0.4.9", default-features = false }
 pin-cmov = { package = "cmov", version = "=0.5.4", default-features = false }
 pin-hmac = { package = "hmac", version = "=0.13.0", default-features = false }
 pin-digest = { package = "digest", version = "=0.11.3", default-features = false }
@@ -94,7 +94,7 @@ pin-inout = { package = "inout", version = "=0.2.6", default-features = false }
 # the AES key schedule and the GHASH key of every response cipher, and of every HPKE receiver
 # context (the request chunks' opener), are wiped when it is dropped (hpke wipes its base nonce
 # and exporter secret itself).
-bhttp = "0.5"  # Binary HTTP for OHTTP encapsulation
+bhttp = "0.9"  # Binary HTTP for OHTTP encapsulation
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 hkdf = { version = "=0.13.0", default-features = false }
 sha2 = "=0.11.3"
@@ -106,7 +106,11 @@ pin-digest-0-10 = { package = "digest", version = "=0.10.7", default-features = 
 pin-block-buffer-0-10 = { package = "block-buffer", version = "=0.10.4", default-features = false }
 pin-crypto-common-0-1 = { package = "crypto-common", version = "=0.1.7", default-features = false }
 pin-generic-array-0-14 = { package = "generic-array", version = "=0.14.7", default-features = false }
-rand = "0.8"
+rand = "0.10.5"
+# The random source traits of `fips205` (rand_core 0.6): only `signing_v2::NoRandom`, the failing
+# source of deterministic SLH-DSA signing, implements them. No random bytes come from this
+# version; every other random draw uses `rand` above (key material: the operating system's source).
+rand_core_06 = { package = "rand_core", version = "0.6.4", default-features = false }
 bytes = "1.5"
 futures-util = "0.3"
 async-stream = "0.3"
@@ -122,7 +126,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # The configuration files (`config_source.rs`, `settings.rs`); the version of the integrations crate.
 toml = "1"
-base64 = "0.22"
+base64 = "0.23"
 
 # Observability
 tracing = "0.1"
@@ -158,7 +162,7 @@ libc = "0.2"
 # UUID for request correlation
 uuid = { version = "1.0", features = ["v4", "serde"] }
 scopeguard = "1.2"
-parking_lot = "0.12"
+parking_lot = "0.13"
 arc-swap = "1.7"
 # Per-process in-memory LRU in front of Redis (blocks, tree states), weighed by bytes.
 moka = { version = "0.12", features = ["sync"] }
@@ -177,6 +181,12 @@ pin-signature = { package = "signature", version = "=3.0.0", default-features = 
 # Key material of the coinbase integrations wiped when dropped (already in the lock).
 zeroize = "1"
 
+# `cpufeatures` (docs/pq-pins.md, table "Crates") builds only for these architectures (a compile
+# error elsewhere; its users depend on it for some of them only): pinned there, absent on other
+# targets. The lock file holds the pin whatever the target.
+[target.'cfg(any(target_arch = "aarch64", target_arch = "loongarch64", target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+pin-cpufeatures = { package = "cpufeatures", version = "=0.3.2", default-features = false }
+
 [dev-dependencies]
 # Throwaway certificate authorities and certificates for the WRITE forwarding TLS tests.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
@@ -184,15 +194,15 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 tokio = { version = "1.42", features = ["full", "test-util"] }
 # The client half of the chunked HPKE exchange in the tests, with hpke's own random source
 # (a test-only feature: the gateway itself only opens requests).
-hpke = { version = "=0.15.2", default-features = false, features = ["getrandom"] }
+hpke = { version = "=0.15.3", default-features = false, features = ["getrandom"] }
 # The wallet's signature of a coinbase session request in the tests (the integrations' k256).
 k256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 # The benchmarks of the two suites (`benches/`), classic against hybrid.
-criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # A second, independent implementation of the hybrid suite for the interoperability tests
 # (`tests/hybrid_interop.rs`): hpke-rs with the libcrux backend. Tests only.
-hpke-rs = { version = "=0.8.1", features = ["libcrux", "draft-ietf-hpke-pq"] }
-hpke-rs-libcrux = { version = "=0.8.1", features = ["draft-ietf-hpke-pq"] }
+hpke-rs = { version = "=0.8.3", features = ["libcrux", "draft-ietf-hpke-pq"] }
+hpke-rs-libcrux = { version = "=0.8.3", features = ["draft-ietf-hpke-pq"] }
 
 [[bench]]
 name = "decap"

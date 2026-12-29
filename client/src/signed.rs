@@ -548,6 +548,35 @@ pub(crate) fn top_level_keys(json: &[u8]) -> Result<Vec<String>, serde_json::Err
 mod tests {
     use super::*;
 
+    /// What each base64 policy accepts, as fixed vectors: strict is canonical padded standard
+    /// base64; lenient also takes missing padding and non-zero trailing bits. Neither takes
+    /// white space, the URL-safe alphabet or excess padding.
+    #[test]
+    fn the_base64_policies_accept_exactly_their_inputs() {
+        /// The text, then what the strict and the lenient policy decode it to.
+        type Case<'a> = (&'a str, Option<&'a [u8]>, Option<&'a [u8]>);
+        let cases: [Case; 10] = [
+            ("aGk=", Some(b"hi"), Some(b"hi")),
+            ("aGk", None, Some(b"hi")),
+            ("aGl=", None, Some(b"hi")),
+            ("aGl", None, Some(b"hi")),
+            ("aGVsbG8=", Some(b"hello"), Some(b"hello")),
+            ("", Some(b""), Some(b"")),
+            ("aGk==", None, None),
+            ("aG k=", None, None),
+            ("aGk\n", None, None),
+            ("_-8=", None, None),
+        ];
+        for (text, strict, lenient) in cases {
+            assert_eq!(BASE64.decode(text).ok().as_deref(), strict, "{text:?}");
+            assert_eq!(
+                LENIENT_BASE64.decode(text).ok().as_deref(),
+                lenient,
+                "{text:?}"
+            );
+        }
+    }
+
     /// The memory of the last good key never lets a defective key through, whatever came before
     /// it, and gives the same answer as the full check.
     #[test]

@@ -2234,7 +2234,7 @@ pub(crate) mod tests {
     /// The secrets of a context are zeroized on drop: hpke's AEAD state (the AES key schedule
     /// and the GHASH key, with the `zeroize` feature of its `aes-gcm`) as well as its own base
     /// nonce and exporter secret, and the response secret (`Zeroizing`). The base nonce type is
-    /// checked here (`Zeroize`, with drop glue: hpke 0.15.2, pinned exactly, zeroizes it in its
+    /// checked here (`Zeroize`, with drop glue: hpke 0.15.3, pinned exactly, zeroizes it in its
     /// `Drop`); the exporter secret's type is private to hpke, whose `Drop` for it zeroizes it
     /// in the same pinned release (`src/setup.rs`). The response ciphers are the same aes-gcm
     /// types as hpke's and wipe their AES key schedule and GHASH key on drop as well.

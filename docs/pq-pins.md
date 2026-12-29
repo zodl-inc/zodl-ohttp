@@ -66,7 +66,7 @@ values (`key`, `base_nonce`, `exporter_secret`, every nonce, ciphertext and expo
 recomputed in the test from the shared secret by an RFC 9180 key schedule written there without
 the `hpke` crate, and so is the client's own sealing of a request under its own `info`.
 
-A second implementation, `hpke-rs` 0.8.1 with the libcrux backend (a dev-dependency of the gateway's
+A second implementation, `hpke-rs` 0.8.3 with the libcrux backend (a dev-dependency of the gateway's
 tests only), reproduces every vector (key pair, decapsulation, encryptions, exports) and
 interoperates with the gateway and the `hpke` crate both ways, and decides every mutated
 encapsulated key as the `hpke` crate does (`gateway/tests/hybrid_interop.rs`).
@@ -108,27 +108,28 @@ as hpke's own key schedule and AEAD: one line of each, the rows below.
 
 | Crate | Version | Checksum | What it computes |
 |---|---|---|---|
-| hpke | 0.15.2 | `34d620bb85b79e01a3447fa82ac496a7b8e1c4e63d961c18593f0a80f2f4741b` | the HPKE suite: key schedule, KEM combiner and AEAD calls |
-| ml-kem | 0.3.4 | `84ca78b66f46050d49fa21693ae8adab2081d8101b65d8067316b6b70b64a0d1` | ML-KEM-1024 |
-| module-lattice | 0.2.4 | `c4a1e412c8ee83a1c678f427806219c49c96b2511b9f07497514f0e43fb26155` | ML-KEM polynomial arithmetic and encoding |
+| hpke | 0.15.3 | `3b4701beb608543585b5bfe6bb8e8b3cad9ed9164146917f438d40bd02878b38` | the HPKE suite: key schedule, KEM combiner and AEAD calls |
+| ml-kem | 0.3.8 | `9925a4d0a6f32ee14147ecbc92a268e7caf4d763225c7c71241d2bae0ac61d4c` | ML-KEM-1024 |
+| module-lattice | 0.2.7 | `c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4` | ML-KEM polynomial arithmetic and encoding |
 | kem | 0.3.0 | `01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd` | the KEM traits ML-KEM implements |
 | sha3 | 0.12.0 | `bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759` | SHA3-256 (the combiner) |
 | shake | 0.1.0 | `09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a` | SHAKE256 (seed expansion) |
-| keccak | 0.2.2 | `d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598` | the Keccak permutation |
+| keccak | 0.2.3 | `6e02f1e37c90b7e3bbc99980de74d43c7e4c926069ab6265c66237d9b1e90fa8` | the Keccak permutation |
 | sponge-cursor | 0.1.0 | `3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620` | the sponge state of SHA3 and SHAKE |
 | p384 | 0.14.0 | `d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f` | P-384 |
 | primefield | 0.14.0 | `c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4` | P-384 field arithmetic |
 | primeorder | 0.14.0 | `5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06` | P-384 group arithmetic |
 | elliptic-curve | 0.14.3 | `900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c` | point and scalar types, SEC1 decoding |
-| crypto-bigint | 0.7.11 | `914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82` | big-integer arithmetic |
+| crypto-bigint | 0.7.12 | `c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd` | big-integer arithmetic |
 | fiat-crypto | 0.3.0 | `64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24` | P-384 field arithmetic (generated) |
 | ff | 0.14.0 | `a1f686ab92a9fb0eaf188f6c6c87b89490baa6fdb0db4544ba4dc47f7942489f` | field traits |
 | group | 0.14.0 | `7fd1a1c7a5206c5b7a3f5a0d7ccd3ff85d0c8f5133d62a02680255b0004af5f4` | group traits |
 | wnaf | 0.14.1 | `795ca18b3fdb5e62bf982199278341ddcf7ebf7d32e25e212ad05d496e95f6fa` | scalar multiplication |
 | sec1 | 0.8.1 | `d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d` | SEC1 point encoding |
-| hybrid-array | 0.4.15 | `27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17` | fixed-size arrays of every component |
-| ctutils | 0.4.8 | `261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f` | constant-time selection |
+| hybrid-array | 0.4.16 | `bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89` | fixed-size arrays of every component |
+| ctutils | 0.4.9 | `46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13` | constant-time selection |
 | cmov | 0.5.4 | `0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a` | constant-time moves |
+| cpufeatures | 0.3.2 | `792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f` | CPU feature detection: picks the ML-KEM NTT backend (AVX2 or portable on x86), the Keccak backend (AVX-512VL, AVX2 or soft on x86-64; SHA3 or soft on AArch64), the AES and carry-less multiplication backends, and the backends of `sha2`, `curve25519-dalek` and `chacha20`; outputs are the same on every backend |
 | subtle | 2.6.1 | `13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292` | constant-time comparison and selection |
 | hkdf | 0.13.0 | `4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018` | HKDF (HKDF-SHA384; the response key and nonce, HKDF-SHA256 classic) |
 | hmac | 0.13.0 | `6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f` | HMAC |
@@ -151,9 +152,7 @@ compile time), `rand_core` (the random source's traits), `getrandom` (the operat
 random source: it computes no value of the suite, but every ephemeral secret of the client's
 sealings and every key `keygen` writes comes from it, so it is in the scope of every audit of these
 crates and a release of it is reviewed like one of the table; the client calls `getrandom` 0.4
-itself), `cpufeatures` and `cpubits` (CPU detection; `cpufeatures` picks the AES and
-carry-less multiplication backend, so it matters for the side-channel profile, not for the
-values), `num-traits`, `cfg-if`, `libc`, and the crates of the other suites hpke
+itself), `cpubits` (CPU word-size detection), `num-traits`, `cfg-if`, `libc`, and the crates of the other suites hpke
 is built with (X25519, P-256, P-521, X-Wing, TurboSHAKE).
 
 An upgrade of any of them is accepted only with every vector and pinned seed above passing, and
@@ -227,7 +226,7 @@ tests check it against signatures of the signer's independent verifier.
 
 | Crate | Version | Checksum | What it computes |
 |---|---|---|---|
-| ml-dsa | 0.1.2 | `6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c` | ML-DSA-87 (FIPS 204) verification: the version 2 relay weights object's second signature |
+| ml-dsa | 0.1.3 | `38e28827319205698f363692c269e81a627ed8a4817b0e2e94e26a062c39614f` | ML-DSA-87 (FIPS 204) verification: the version 2 relay weights object's second signature |
 
 ## Crate of the version 2 envelope's signer
 

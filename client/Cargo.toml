@@ -36,35 +36,35 @@ name = "zodl_ohttp_client"
 # Pinned exactly: this release implements the construction `0x0051` means here (docs/pq-pins.md
 # in the repository), for every build of this crate, a consumer's included; an upgrade is a
 # reviewed change with every pinned vector passing.
-hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "aes", "nistp", "mlkem", "hkdfsha2"] }
+hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "x25519", "aes", "nistp", "mlkem", "hkdfsha2"] }
 # The crates beneath hpke that implement the hybrid construction (ML-KEM-1024, P-384, and the
 # combiner's SHA3-256 and SHAKE256), pinned exactly as hpke is, so that every build of this crate
 # (a consumer's included: a lock file of its own resolves these versions) runs the reviewed versions
 # (docs/pq-pins.md, table "Crates"; scripts/check-pq-pins.sh). Only the pins are used: no features
 # beyond what hpke enables.
-ml-kem = { version = "=0.3.4", default-features = false }
+ml-kem = { version = "=0.3.8", default-features = false }
 p384 = { version = "=0.14.0", default-features = false }
 sha3 = { version = "=0.12.0", default-features = false }
 # The rest of the construction's closure, pinned the same way: the crates whose code the suite
 # runs beneath hpke (ML-KEM's lattice arithmetic, SHAKE256 and Keccak, P-384's field and group
 # arithmetic, HKDF-SHA384, AES-256-GCM, the constant-time selection). Renamed, as other releases
 # of some of them are dependencies of this crate under their own names; never used by name.
-pin-module-lattice = { package = "module-lattice", version = "=0.2.4", default-features = false }
+pin-module-lattice = { package = "module-lattice", version = "=0.2.7", default-features = false }
 pin-kem = { package = "kem", version = "=0.3.0", default-features = false }
 pin-shake = { package = "shake", version = "=0.1.0", default-features = false }
-pin-keccak = { package = "keccak", version = "=0.2.2", default-features = false }
+pin-keccak = { package = "keccak", version = "=0.2.3", default-features = false }
 pin-sponge-cursor = { package = "sponge-cursor", version = "=0.1.0", default-features = false }
 pin-primefield = { package = "primefield", version = "=0.14.0", default-features = false }
 pin-primeorder = { package = "primeorder", version = "=0.14.0", default-features = false }
 pin-elliptic-curve = { package = "elliptic-curve", version = "=0.14.3", default-features = false }
-pin-crypto-bigint = { package = "crypto-bigint", version = "=0.7.11", default-features = false }
+pin-crypto-bigint = { package = "crypto-bigint", version = "=0.7.12", default-features = false }
 pin-fiat-crypto = { package = "fiat-crypto", version = "=0.3.0", default-features = false }
 pin-ff = { package = "ff", version = "=0.14.0", default-features = false }
 pin-group = { package = "group", version = "=0.14.0", default-features = false }
 pin-wnaf = { package = "wnaf", version = "=0.14.1", default-features = false }
 pin-sec1 = { package = "sec1", version = "=0.8.1", default-features = false }
-pin-hybrid-array = { package = "hybrid-array", version = "=0.4.15", default-features = false }
-pin-ctutils = { package = "ctutils", version = "=0.4.8", default-features = false }
+pin-hybrid-array = { package = "hybrid-array", version = "=0.4.16", default-features = false }
+pin-ctutils = { package = "ctutils", version = "=0.4.9", default-features = false }
 pin-cmov = { package = "cmov", version = "=0.5.4", default-features = false }
 pin-hmac = { package = "hmac", version = "=0.13.0", default-features = false }
 pin-digest = { package = "digest", version = "=0.11.3", default-features = false }
@@ -108,7 +108,8 @@ curve25519-dalek = { version = "5.1", default-features = false }
 # the reviewed release. Only in builds with the feature `unstable-anti-rollback`.
 slh-dsa = { version = "=0.2.0", default-features = false, optional = true }
 pin-signature = { package = "signature", version = "=3.0.0", default-features = false, optional = true }
-base64 = "0.22"
+# Without the default feature `simd-unsafe`: only the scalar `GeneralPurpose` engine is used.
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 # `raw_value`: the relay weights block is read as the envelope carries it.
@@ -133,7 +134,13 @@ url = "2.5"
 # post-quantum crates (docs/pq-pins.md, table "Crate of the version 2 relay weights object"),
 # with the traits crate it implements (`pin-signature`, above). Only in builds with the feature
 # `unstable-relay-weights-v2`.
-ml-dsa = { version = "=0.1.2", default-features = false, optional = true }
+ml-dsa = { version = "=0.1.3", default-features = false, optional = true }
+
+# `cpufeatures` (docs/pq-pins.md, table "Crates") builds only for these architectures (a compile
+# error elsewhere; its users depend on it for some of them only): pinned there, absent on other
+# targets. The lock file holds the pin whatever the target.
+[target.'cfg(any(target_arch = "aarch64", target_arch = "loongarch64", target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+pin-cpufeatures = { package = "cpufeatures", version = "=0.3.2", default-features = false }
 
 [features]
 default = ["client"]
@@ -203,7 +210,7 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["alloc"] }
 anyhow = "1"
 # The benchmarks of the two suites (`benches/`), classic against hybrid.
-criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # A second, independent SLH-DSA implementation for the tests of the version 2 envelope
 # (`tests/envelope_v2.rs`, `tests/slh_dsa_acvp.rs`): the gateway's signatures and the NIST
 # vectors checked by both. Tests only.

@@ -59,7 +59,7 @@ use ed25519_dalek::Signer as _;
 use fips205::slh_dsa_sha2_256s as f205;
 use fips205::traits::{KeyGen as _, SerDes as _, Signer as _};
 use parking_lot::{Mutex, RwLock};
-use rand::RngCore;
+use rand::TryCryptoRng;
 use sha2::{Digest, Sha256};
 use slh_dsa::Sha2_256s;
 use tracing::{error, info, warn};
@@ -646,10 +646,11 @@ fn check_writable(path: &Path) -> std::io::Result<()> {
 }
 
 /// A random source that fails: deterministic SLH-DSA signing must draw nothing, and a change of
-/// that in the crate would fail here instead of signing hedged.
+/// that in the crate would fail here instead of signing hedged. It implements the random source
+/// traits of `fips205` (`rand_core` 0.6), which is all that version of `rand_core` is used for.
 struct NoRandom;
 
-impl rand::RngCore for NoRandom {
+impl rand_core_06::RngCore for NoRandom {
     fn next_u32(&mut self) -> u32 {
         panic!("deterministic signing drew from the random source")
     }
@@ -659,12 +660,19 @@ impl rand::RngCore for NoRandom {
     fn fill_bytes(&mut self, _: &mut [u8]) {
         panic!("deterministic signing drew from the random source")
     }
-    fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), rand::Error> {
-        Err(rand::Error::new("deterministic signing draws nothing"))
+    fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), rand_core_06::Error> {
+        // A custom error code: `Error::new` needs `rand_core`'s `std` feature, which this
+        // dependency does not enable.
+        const CODE: std::num::NonZeroU32 =
+            match std::num::NonZeroU32::new(rand_core_06::Error::CUSTOM_START) {
+                Some(code) => code,
+                None => unreachable!(),
+            };
+        Err(rand_core_06::Error::from(CODE))
     }
 }
 
-impl rand::CryptoRng for NoRandom {}
+impl rand_core_06::CryptoRng for NoRandom {}
 
 /// An issued envelope.
 struct Issued {
@@ -1533,7 +1541,7 @@ pub fn keygen_command(args: &[String]) -> Option<i32> {
         algs,
         generation,
         &known,
-        &mut rand::rngs::OsRng,
+        &mut rand::rngs::SysRng,
     ) {
         Ok(public) => {
             for line in public {
@@ -1580,7 +1588,7 @@ fn secret_len(alg: &str) -> usize {
 /// write their entries to `out` and return the public keys' entries. The file's text is built
 /// once, in a zeroizing buffer of its final size, the secrets hex-encoded straight into it: no
 /// copy of a secret is left in memory that is not wiped.
-fn keygen_to_file<R: RngCore>(
+fn keygen_to_file<R: TryCryptoRng>(
     out: &Path,
     algs: &[&str],
     generation: u64,
@@ -1882,7 +1890,7 @@ pub(crate) mod tests {
             assert_eq!(key.clone().into_bytes().as_slice(), sk.as_slice());
             let sig = key
                 .try_sign_with_rng(
-                    &mut rand::rngs::OsRng,
+                    &mut NoRandom,
                     &hexf(t, "message"),
                     &hexf(t, "context"),
                     false,
@@ -1908,14 +1916,14 @@ pub(crate) mod tests {
         let slh_path = dir.join("slh");
         let pair_path = dir.join("pair");
         let ed_public =
-            keygen_to_file(&ed_path, &[ALG_ED25519], 9, &[], &mut rand::rngs::OsRng).unwrap();
+            keygen_to_file(&ed_path, &[ALG_ED25519], 9, &[], &mut rand::rngs::SysRng).unwrap();
         let existing = existing_secrets(&ed_path).unwrap();
         let slh_public = keygen_to_file(
             &slh_path,
             &[ALG_SLH_DSA_SHA2_256S],
             9,
             &existing,
-            &mut rand::rngs::OsRng,
+            &mut rand::rngs::SysRng,
         )
         .unwrap();
         #[cfg(unix)]
@@ -1925,7 +1933,7 @@ pub(crate) mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         // Never overwritten.
-        assert!(keygen_to_file(&ed_path, &[ALG_ED25519], 9, &[], &mut rand::rngs::OsRng).is_err());
+        assert!(keygen_to_file(&ed_path, &[ALG_ED25519], 9, &[], &mut rand::rngs::SysRng).is_err());
         let keys = format!(
             "{}{}",
             std::fs::read_to_string(&ed_path).unwrap(),
@@ -1945,7 +1953,7 @@ pub(crate) mod tests {
             &[ALG_ED25519, ALG_SLH_DSA_SHA2_256S],
             4,
             &[],
-            &mut rand::rngs::OsRng,
+            &mut rand::rngs::SysRng,
         )
         .unwrap();
         let pair = std::fs::read_to_string(&pair_path).unwrap();
@@ -1959,23 +1967,22 @@ pub(crate) mod tests {
         );
         // A random source that repeats an existing key, or a block within the new key.
         struct Repeat(Vec<u8>);
-        impl RngCore for Repeat {
-            fn next_u32(&mut self) -> u32 {
-                0
+        impl rand::TryRng for Repeat {
+            type Error = std::convert::Infallible;
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                Ok(0)
             }
-            fn next_u64(&mut self) -> u64 {
-                0
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                Ok(0)
             }
-            fn fill_bytes(&mut self, dest: &mut [u8]) {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
                 for (d, s) in dest.iter_mut().zip(self.0.iter().cycle()) {
                     *d = *s;
                 }
-            }
-            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
-                self.fill_bytes(dest);
                 Ok(())
             }
         }
+        impl TryCryptoRng for Repeat {}
         let mut repeat = Repeat(existing[0].to_vec());
         assert!(keygen_to_file(
             &dir.join("again"),

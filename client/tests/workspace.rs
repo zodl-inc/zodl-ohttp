@@ -19,7 +19,9 @@
 //! `gateway_core.rs` and `chunked.rs`, this file is left out of the published crate
 //! (`exclude` in `Cargo.toml`), whose dev-dependencies do not include the gateway.
 
-use zodl_ohttp_client::{encode_request, Request};
+use zodl_ohttp_client::{
+    encode_bhttp_request, encode_request, BhttpRequest, ClientProfile, Request,
+};
 use zodl_ohttp_gateway::ohttp::parse_inner_request;
 
 const SEND_TRANSACTION: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/SendTransaction";
@@ -116,5 +118,101 @@ fn the_gateway_reads_a_padded_request_as_the_request() {
         let mut junk = padded.clone();
         *junk.last_mut().unwrap() = 1;
         assert!(parse_inner_request(&junk).is_err());
+    }
+}
+
+/// The requests the wallets send, encoded under every client profile, parse at the gateway as
+/// they were written: lightwalletd gRPC calls with the metadata a gRPC client adds, a
+/// `SendTransaction`, and extension calls with field names in any case, an empty value, a port
+/// and a query. The gateway's parser checks field names, values and control data (RFC 9292),
+/// so this pins that the clients' requests pass those checks.
+#[test]
+fn every_profiles_requests_parse_at_the_gateway() {
+    let grpc = |path: &str, body: Vec<u8>| {
+        BhttpRequest::new("POST", "gw.example", path)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("user-agent", "tonic/0.14.2")
+            .header("grpc-timeout", "30S")
+            .header("grpc-accept-encoding", "identity, deflate, gzip")
+            .body(body)
+    };
+    let requests = [
+        grpc(
+            "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock",
+            vec![0; 5],
+        ),
+        grpc(
+            "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange",
+            vec![0, 0, 0, 0, 4, 10, 2, 8, 1],
+        ),
+        grpc(SEND_TRANSACTION, vec![7; 20_000]),
+        BhttpRequest::new(
+            "GET",
+            "api.example:8443",
+            "/v1/rates?pair=ZEC-USD&n=%E2%82%AC",
+        )
+        .header("Accept", "application/json")
+        .header("X-Request-Id", "")
+        .header("x-ohttp-synthetic", "1"),
+        BhttpRequest::new("POST", "api.example", "/v1/quotes")
+            .header("Content-Type", "application/json; charset=utf-8")
+            .header("Authorization", "Bearer abc.def-ghi")
+            .body(br#"{"amount":"1.5"}"#.to_vec()),
+    ];
+    for id in 1..=5 {
+        let profile = ClientProfile::by_id(id).unwrap();
+        for request in &requests {
+            let encoded = encode_bhttp_request(request, &profile.encode).unwrap();
+            let inner = parse_inner_request(&encoded)
+                .unwrap_or_else(|e| panic!("profile {id}, {request:?}: {e}"));
+            assert_eq!(inner.method.as_bytes(), request.method, "profile {id}");
+            assert_eq!(
+                inner.authority.as_bytes(),
+                request.authority,
+                "profile {id}"
+            );
+            assert_eq!(inner.path.as_bytes(), request.path, "profile {id}");
+            assert_eq!(inner.body, request.body, "profile {id}");
+            let sent: Vec<(Vec<u8>, Vec<u8>)> = request
+                .headers
+                .iter()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case(b"x-ohttp-synthetic"))
+                .map(|(name, value)| {
+                    let name = if profile.encode.lowercase_header_names {
+                        name.to_ascii_lowercase()
+                    } else {
+                        name.clone()
+                    };
+                    (name, value.clone())
+                })
+                .collect();
+            let received: Vec<(Vec<u8>, Vec<u8>)> = inner
+                .headers
+                .iter()
+                .filter(|(name, _)| name != "ohttp-freshness")
+                .map(|(name, value)| (name.clone().into_bytes(), value.clone().into_bytes()))
+                .collect();
+            assert_eq!(received, sent, "profile {id}");
+        }
+    }
+}
+
+/// What the client still encodes but the gateway's parser refuses (RFC 9292 field and control
+/// data checks): a path with raw non-ASCII bytes and a header value with white space at an end.
+/// The gateway answers such a request `400`; the client does not rewrite it.
+#[test]
+fn the_gateway_refuses_what_rfc_9292_does_not_allow() {
+    let raw_path = BhttpRequest::new("GET", "api.example", "/v1/caf\u{e9}");
+    let edge_space = BhttpRequest::new("GET", "api.example", "/v1/a").header("x-note", "a ");
+    for id in 1..=5 {
+        let profile = ClientProfile::by_id(id).unwrap();
+        for request in [&raw_path, &edge_space] {
+            let encoded = encode_bhttp_request(request, &profile.encode).unwrap();
+            assert!(
+                parse_inner_request(&encoded).is_err(),
+                "profile {id}, {request:?}"
+            );
+        }
     }
 }
