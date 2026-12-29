@@ -6,6 +6,9 @@
 
 ### Changed
 
+- Lock file only, for the gateway's prost update (the gateway is a development dependency of
+  the client's tests): `prost` and `prost-derive` 0.13.5 become 0.14.6. Neither is in the
+  client's normal or build dependency graph (`client/dependency-graph.txt` is unchanged).
 - Lock file only, for the gateway's redis update (the gateway is a development dependency of
   the client's tests). Crates removed: `core-foundation` 0.9.4, `futures` 0.3.34,
   `futures-executor` 0.3.34, `futures-io` 0.3.34, `openssl-probe` 0.1.6, `redis` 0.25.5,

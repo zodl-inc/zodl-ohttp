@@ -21,6 +21,8 @@ keeps its own log in [client/CHANGELOG.md](client/CHANGELOG.md).
 
 ### Gateway
 
+- The light client server's messages that the gateway decodes and encodes itself move to prost
+  0.14. The wire format is unchanged: the same bytes are read and written. No behaviour change.
 - Cached responses are read and written by the gateway's own code instead of bincode 1, which is
   no longer maintained. The stored bytes are the same, and so is what is accepted (bytes after
   the body are ignored, as before): every tier keeps its entries, and gateways of both versions

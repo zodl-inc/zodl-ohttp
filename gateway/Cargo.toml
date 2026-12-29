@@ -127,7 +127,7 @@ async-stream = "0.3"
 subtle = "=2.6.1"
 
 # The light client server's messages the gateway decodes itself (`block_cache.rs`).
-prost = "0.13"
+prost = "0.14"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
