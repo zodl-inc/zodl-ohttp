@@ -1039,7 +1039,7 @@ impl EndpointSet {
         need: Option<Need>,
         turn: Turn,
     ) -> (Option<SocketAddr>, Option<TipChoice>, bool) {
-        use rand::seq::SliceRandom;
+        use rand::seq::IndexedRandom as _;
         let others: Vec<SocketAddr> = addrs
             .iter()
             .copied()
@@ -1091,7 +1091,7 @@ impl EndpointSet {
         let steered =
             |narrowed: &[SocketAddr], choice| (narrowed.len() < pool.len()).then_some(choice);
         match narrowed {
-            Narrowed::Unchanged => (pool.choose(&mut rand::thread_rng()).copied(), None, false),
+            Narrowed::Unchanged => (pool.choose(&mut rand::rng()).copied(), None, false),
             Narrowed::To(narrowed, choice) => (
                 two_choices(&s, &narrowed),
                 steered(&narrowed, choice),
@@ -1401,10 +1401,10 @@ fn by_tip(
 /// spreads the reads over the instances the tips leave without sending them all to the least
 /// loaded one. Uses only the instances' own state, nothing about a client.
 fn two_choices(s: &EndpointState, candidates: &[SocketAddr]) -> Option<SocketAddr> {
-    use rand::seq::SliceRandom;
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    let pair: Vec<SocketAddr> = candidates.choose_multiple(&mut rng, 2).copied().collect();
+    use rand::seq::IndexedRandom as _;
+    use rand::RngExt as _;
+    let mut rng = rand::rng();
+    let pair: Vec<SocketAddr> = candidates.sample(&mut rng, 2).copied().collect();
     match pair.as_slice() {
         [] => None,
         [one] => Some(*one),
@@ -1412,7 +1412,7 @@ fn two_choices(s: &EndpointState, candidates: &[SocketAddr]) -> Option<SocketAdd
             std::cmp::Ordering::Less => *x,
             std::cmp::Ordering::Greater => *y,
             std::cmp::Ordering::Equal => {
-                if rng.gen_bool(0.5) {
+                if rng.random_bool(0.5) {
                     *x
                 } else {
                     *y

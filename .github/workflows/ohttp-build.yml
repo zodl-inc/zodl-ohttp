@@ -285,7 +285,15 @@ jobs:
           # package wrote.
           bash "$GITHUB_WORKSPACE/scripts/check-pq-pins.sh" --envelope-v2 --relay-weights-v2 Cargo.lock
           bash "$GITHUB_WORKSPACE/scripts/check-curve25519-floor.sh" Cargo.lock
-          test "$(cargo tree --locked -e normal -i hpke | sed -n 1p)" = 'hpke v0.15.2'
+          # The packaged crate's hpke is the release of the hpke row of docs/pq-pins.md (table
+          # "Crates"), read from there so that a pin update needs no change of this file. No row,
+          # several rows or a malformed version fail the step, and so does any other hpke release.
+          hpke_pin=$(awk '/^## /{on=($0 == "## Crates")} on && /^\| hpke \| /{print $4}' "$GITHUB_WORKSPACE/docs/pq-pins.md")
+          if ! [[ "$hpke_pin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error title=hpke::no single hpke row with a version in docs/pq-pins.md (table Crates)"
+            exit 1
+          fi
+          test "$(cargo tree --locked -e normal -i hpke | sed -n 1p)" = "hpke v$hpke_pin"
           # The lock file cargo package wrote for the crate (dev-dependency on the gateway
           # stripped): the published crate's tests run on exactly the versions it resolved.
           cargo test --locked

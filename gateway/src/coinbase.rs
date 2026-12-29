@@ -147,8 +147,10 @@ struct OsNonces;
 
 impl NonceSource for OsNonces {
     fn fill(&self, out: &mut [u8]) {
-        use rand::RngCore;
-        rand::rngs::OsRng.fill_bytes(out);
+        use rand::TryRng as _;
+        rand::rngs::SysRng
+            .try_fill_bytes(out)
+            .expect("the operating system's random source failed");
     }
 }
 

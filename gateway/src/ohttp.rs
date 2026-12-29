@@ -199,7 +199,9 @@ pub fn parse_inner_request(plaintext: &[u8]) -> Result<InnerRequest> {
 /// Parse Binary HTTP request (RFC 9292) from plaintext.
 ///
 /// The message may be followed by zero padding (RFC 9292 §3.8), which clients add to hide the
-/// request size; any non-zero byte after the trailer section refuses the request.
+/// request size; any non-zero byte after the trailer section refuses the request. The field and
+/// control data checks of RFC 9292 apply (the `bhttp` crate's), and a pseudo-field in the header
+/// section is refused.
 ///
 /// Returns the inner request and whether it was marked synthetic (exactly one
 /// [`SYNTHETIC_HEADER`] field, `1`). Every such field is removed here, so no request this module
@@ -240,6 +242,11 @@ pub fn parse_inner_request_marked(plaintext: &[u8]) -> Result<(InnerRequest, boo
         .header()
         .iter()
         .map(|field| {
+            // RFC 9292 lets a header section start with pseudo-fields that are not control
+            // data; no request the gateway serves has one, so none reaches what reads headers.
+            if field.name().starts_with(b":") {
+                return Err(anyhow!("A pseudo-field in the header section"));
+            }
             let name = std::str::from_utf8(field.name())
                 .map_err(|_| anyhow!("Header name contains invalid UTF-8"))?
                 .to_string();
@@ -388,6 +395,174 @@ mod tests {
             padded.resize(padded.len() + pad, 0);
             let parsed = parse_inner_request(&padded).unwrap();
             assert_eq!(summary(&parsed), summary(&plain), "{pad}");
+        }
+    }
+
+    /// Request control data: method, scheme, authority, path.
+    type Control<'a> = [&'a [u8]; 4];
+    /// Field lines: name, value.
+    type Fields<'a> = &'a [(&'a [u8], &'a [u8])];
+
+    /// A known-length Binary HTTP request with the given control data, header fields and
+    /// trailer fields (every part shorter than 64 bytes, so each length is one byte).
+    fn message_with(control: Control, fields: Fields, trailer: Fields) -> Vec<u8> {
+        fn section(fields: Fields) -> Vec<u8> {
+            let mut s = Vec::new();
+            for (name, value) in fields {
+                s.push(name.len() as u8);
+                s.extend_from_slice(name);
+                s.push(value.len() as u8);
+                s.extend_from_slice(value);
+            }
+            s
+        }
+        let mut m = vec![0];
+        for part in control {
+            m.push(part.len() as u8);
+            m.extend_from_slice(part);
+        }
+        for s in [section(fields), b"ab".to_vec(), section(trailer)] {
+            m.push(s.len() as u8);
+            m.extend_from_slice(&s);
+        }
+        m
+    }
+
+    /// The parser applies the field and control data checks of RFC 9292: field names are
+    /// tokens, values carry no NUL, CR or LF and no white space at either end, the method is a
+    /// token, the scheme a URI scheme, the authority and path visible ASCII (no userinfo, no
+    /// fragment), the path empty, `*` or rooted, and neither section has a pseudo-field. What
+    /// the clients send (any case of field names, empty values, white space inside a value, a
+    /// port, a query) still parses as before.
+    #[test]
+    fn field_and_control_data_follow_rfc_9292() {
+        const CONTROL: [&[u8]; 4] = [b"POST", b"https", b"gw.example", b"/p"];
+        let accepted: &[(Control, Fields)] = &[
+            (CONTROL, &[(b"Content-Type", b"application/grpc")]),
+            (
+                CONTROL,
+                &[(b"grpc-accept-encoding", b"identity, deflate, gzip")],
+            ),
+            (CONTROL, &[(b"x-empty", b"")]),
+            (CONTROL, &[(b"x-utf8", "caf\u{e9}".as_bytes())]),
+            (
+                [b"GET", b"https", b"gw.example:8443", b"/v1/a?b=1&c=%20"],
+                &[],
+            ),
+            ([b"GET", b"https", b"", b"/"], &[]),
+            ([b"OPTIONS", b"https", b"gw.example", b"*"], &[]),
+        ];
+        for (control, fields) in accepted {
+            let request = parse_inner_request(&message_with(*control, fields, &[]))
+                .unwrap_or_else(|e| panic!("{control:?} {fields:?}: {e}"));
+            assert_eq!(request.method.as_bytes(), control[0]);
+            assert_eq!(request.authority.as_bytes(), control[2]);
+            assert_eq!(request.path.as_bytes(), control[3]);
+            assert_eq!(request.headers.len(), fields.len());
+            for ((name, value), (n, v)) in request.headers.iter().zip(fields.iter()) {
+                assert_eq!((name.as_bytes(), value.as_bytes()), (*n, *v));
+            }
+            assert_eq!(request.body, b"ab");
+        }
+        let refused_fields: Fields = &[
+            (b"content type", b"x"),
+            (b"x\x00", b"x"),
+            (b":path", b"/q"),
+            (b":x", b"1"),
+            (b"x-a", b"one\r\nx-b: two"),
+            (b"x-a", b"a\nb"),
+            (b"x-a", b"a\x00b"),
+            (b"x-a", b" leading"),
+            (b"x-a", b"trailing\t"),
+        ];
+        for field in refused_fields {
+            let bytes = message_with(CONTROL, &[*field], &[]);
+            assert!(parse_inner_request(&bytes).is_err(), "{field:?}");
+        }
+        let refused_control: &[Control] = &[
+            [b"", b"https", b"gw.example", b"/p"],
+            [b"POST", b"", b"gw.example", b"/p"],
+            [b"PO ST", b"https", b"gw.example", b"/p"],
+            [b"POST", b"1https", b"gw.example", b"/p"],
+            [b"POST", b"https", b"user@gw.example", b"/p"],
+            [b"POST", b"https", b"gw example", b"/p"],
+            [b"POST", b"https", b"gw.example", b"p"],
+            [b"POST", b"https", b"gw.example", b"/p#f"],
+            [b"POST", b"https", b"gw.example", b"/a b"],
+            [b"POST", b"https", b"gw.example", "/caf\u{e9}".as_bytes()],
+        ];
+        for control in refused_control {
+            let bytes = message_with(*control, &[], &[]);
+            assert!(parse_inner_request(&bytes).is_err(), "{control:?}");
+        }
+        let pseudo_trailer = message_with(CONTROL, &[], &[(b":x", b"1")]);
+        assert!(parse_inner_request(&pseudo_trailer).is_err());
+        let late_pseudo = message_with(CONTROL, &[(b"accept", b"x"), (b":x", b"1")], &[]);
+        assert!(parse_inner_request(&late_pseudo).is_err());
+        let bad_trailer = message_with(CONTROL, &[], &[(b"x-a", b"a\r\nb")]);
+        assert!(parse_inner_request(&bad_trailer).is_err());
+    }
+
+    /// Repeated `cookie` fields are folded into one, `; `-separated; an empty one adds nothing.
+    #[test]
+    fn cookie_fields_are_folded() {
+        let fields: Fields = &[
+            (b"cookie", b"a=1"),
+            (b"accept", b"x"),
+            (b"cookie", b"b=2"),
+            (b"cookie", b""),
+        ];
+        let request = parse_inner_request(&message_with(
+            [b"GET", b"https", b"gw.example", b"/"],
+            fields,
+            &[],
+        ))
+        .unwrap();
+        let cookie = ("cookie".to_string(), "a=1; b=2".to_string());
+        let accept = ("accept".to_string(), "x".to_string());
+        assert_eq!(request.headers, [cookie, accept]);
+    }
+
+    /// Where a request may end (RFC 9292 §3.8): a known-length one after any section (the
+    /// example request of RFC 9458 has control data only), an indeterminate-length one after
+    /// its control data, its header section or its content; never inside a section.
+    #[test]
+    fn a_request_may_end_between_sections_only() {
+        let control = [&b"GET"[..], b"https", b"gw.example", b"/"]
+            .iter()
+            .flat_map(|part| [&[part.len() as u8][..], *part].concat())
+            .collect::<Vec<u8>>();
+        let framed = |framing: u8, rest: &[u8]| [&[framing][..], &control[..], rest].concat();
+        // RFC 9458 §A: `GET https://example.com/`, known length, control data only.
+        let rfc_9458 = hex::decode("00034745540568747470730b6578616d706c652e636f6d012f").unwrap();
+        let request = parse_inner_request(&rfc_9458).unwrap();
+        assert_eq!(
+            (request.method.as_str(), request.authority.as_str()),
+            ("GET", "example.com")
+        );
+        let field = [&[6u8][..], b"accept", &[1], b"x"].concat();
+        let accepted = [
+            framed(2, &[]),
+            framed(2, &[&field[..], &[0]].concat()),
+            framed(2, &[&field[..], &[0, 2], b"ab", &[0]].concat()),
+            framed(2, &[&field[..], &[0, 2], b"ab", &[0, 0]].concat()),
+        ];
+        for bytes in &accepted {
+            let request =
+                parse_inner_request(bytes).unwrap_or_else(|e| panic!("{bytes:02x?}: {e}"));
+            assert_eq!(
+                (request.method.as_str(), request.path.as_str()),
+                ("GET", "/")
+            );
+        }
+        let refused = [
+            framed(2, &field),
+            framed(2, &[&field[..], &[0, 2], b"ab"].concat()),
+            framed(2, &[&field[..], &[0, 2], b"a"].concat()),
+            framed(0, &[field.len() as u8 + 1]),
+        ];
+        for bytes in &refused {
+            assert!(parse_inner_request(bytes).is_err(), "{bytes:02x?}");
         }
     }
 

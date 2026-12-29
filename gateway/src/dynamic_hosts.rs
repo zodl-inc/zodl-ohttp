@@ -2250,8 +2250,8 @@ fn next_wait(refresh: Duration, last: RefreshResult) -> Duration {
 }
 
 fn jittered(wait: Duration) -> Duration {
-    use rand::Rng;
-    wait.mul_f64(rand::thread_rng().gen_range(0.9..1.1))
+    use rand::RngExt as _;
+    wait.mul_f64(rand::rng().random_range(0.9..1.1))
 }
 
 fn parse_source(raw: RawSource, insecure_source_urls: bool) -> Result<SourceConfig> {

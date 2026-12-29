@@ -2,6 +2,36 @@
 
 [Keep a Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+### Changed
+
+- `base64` 0.23 (was 0.22), without its default feature `simd-unsafe` (only the scalar engine is
+  used), so a build without the feature `client` takes `base64` 0.23.1 with the features `alloc`
+  and `std`, as 0.22.1 had. The encodings the crate reads and writes (signed configurations,
+  relay weights, the envelope in DNS TXT records) are unchanged; a new test pins what the strict
+  and the lenient base64 policies accept. `client/dependency-graph.txt` (default and all
+  features) is unchanged: `hyper-util` already brought `base64` 0.23.1 with its default features,
+  and 0.22.1 stays there through `reqwest`.
+- Development dependency `criterion` 0.8 (was 0.7) for the benchmarks; it adds `alloca`,
+  `page_size` and, on Windows only, `winapi` to the lock file.
+- Lock file only: `tokio` 1.55.1 (was 1.53.4), `mio` 1.2.6 (was 1.2.3) and, for Windows targets
+  only, `windows-link` 0.101.0 (Rust 1.85; tokio 1.55 no longer uses `windows-sys` for its own
+  Windows bindings). These are in the client's normal dependency graph (through `hyper`, `hyper-rustls`,
+  `hyper-util`, `reqwest`, `tokio-rustls` and `tower`), so `client/dependency-graph.txt` is
+  regenerated. tokio 1.55 needs Rust 1.85, below the crate's MSRV (1.89); the manifest is
+  unchanged. The gateway's parking_lot 0.13 (a development dependency of the tests) adds
+  `parking_lot` 0.13.0, `parking_lot_core` 0.10.0, `lock_api` 0.5.0 and `redox_syscall` 0.9.5
+  next to the 0.12 line, which stays; they need Rust 1.95, so the client's tests in this
+  repository (which build the gateway) need the pinned toolchain, as before. The published
+  crate's tests do not build the gateway and still run on the MSRV.
+- Lock file only, for the gateway's bhttp update (the gateway is a development dependency of
+  the client's tests): `bhttp` 0.5.4 becomes 0.9.0, `thiserror` 1.0.69 and `thiserror-impl`
+  1.0.69 are removed. None of this is in the client's normal or build dependency graph
+  (`client/dependency-graph.txt` is unchanged). Two new tests encode requests under every profile
+  and parse them with the gateway's stricter parser: requests shaped like the wallets' pass, and
+  a raw non-ASCII path or a header value with white space at an end is refused.
+
 ## 4.0.0
 
 A breaking release: the RNG traits of the `*_with_rng` functions move to `rand_core` 0.10, the
@@ -56,6 +86,51 @@ byte for byte as before: every pinned request and response vector passes unchang
   only, is now also a normal one). `zeroize` no longer has its `aarch64` feature on (it was
   enabled through `aes` 0.8). The manifest no longer pins the 0.10 line (the `pin-*-0-*`
   entries and `aes-zeroize`, `ghash-zeroize`, `polyval-zeroize`, `aes-gcm-zeroize`).
+- Lock file only, for the gateway's rand update (the gateway is a development dependency of
+  the client's tests): `rand` 0.8.8 becomes 0.10.5, `chacha20` 0.10.2 is added, `rand_chacha`
+  0.3.1 and `ppv-lite86` 0.2.21 are removed; in the tests' build `getrandom` 0.4.3 gains its
+  `rand_core` 0.10 support and `rand_core` 0.6.4 no longer depends on `getrandom` 0.2.17. None of
+  this is in the client's normal or build dependency graph (`client/dependency-graph.txt` is
+  unchanged).
+- The exact pins of the hybrid suite's construction crates move to the newest release of each
+  one's line (docs/pq-pins.md, versions and checksums): `hpke` 0.15.3 (was 0.15.2), `ml-kem` 0.3.8
+  (0.3.4), `module-lattice` 0.2.7 (0.2.4), `keccak` 0.2.3 (0.2.2), `crypto-bigint` 0.7.12
+  (0.7.11), `hybrid-array` 0.4.16 (0.4.15), `ctutils` 0.4.9 (0.4.8), and `ml-dsa` 0.1.3 (0.1.2)
+  for the version 2 relay weights object. `cpufeatures` (0.3.2, was 0.3.1) is now pinned exactly
+  too (on the architectures it builds for), as it selects the code paths below. The bytes are
+  unchanged: every pinned request, response and relay weights vector passes as before. What
+  changes beneath them:
+  - `ml-kem` rewrites its arithmetic on every target: the NTT and inverse NTT on the shared
+    Montgomery kernels of `module-lattice`, compression and decompression, CBD and rejection
+    sampling, the 12-bit decoding of keys, and the K-PKE key generation, encryption and
+    decryption. On top of that, its NTT and inverse NTT run with NEON on little-endian AArch64
+    (always) and, with its NTT-domain products, with AVX2 on x86 and x86-64 when the CPU has it.
+    It samples the matrix and noise with parallel Keccak states (`keccak`'s `parallel` feature is
+    now enabled). Its new cache of an encapsulation key's expanded matrix needs its `alloc`
+    feature, which no build of this repository enables.
+  - `ml-dsa` (the relay weights object's ML-DSA-87 verification) moves its NTT, inverse NTT,
+    products, reduction and the division of its hint decomposition to the same kernels, on every
+    target; on 32-bit targets their 32-bit products are computed from 16-bit halves.
+  - `keccak` picks an AVX-512VL, AVX2 or portable backend at run time on x86-64, for every SHA3
+    and SHAKE use (the combiner, seed expansion, ML-DSA).
+  - `cpufeatures` 0.3.2 rewrites its CPU and OS feature detection, which also picks the AES,
+    carry-less multiplication and SHA-2 backends of the classic suite: on Linux and Android an
+    AArch64 feature now needs every capability bit it implies (Android also reads `ro.arch` and
+    reports only NEON, CRC, AES and SHA-2 on Exynos 9810 devices); on Apple platforms the new
+    `FEAT_*` sysctl keys are read next to the legacy ones and a failing query reads as absent
+    instead of panicking; on x86 CPU errata are masked. It also has a build script: it runs
+    `rustc --print target-features` for the `*-unknown-linux-gnu` triple of the target's
+    architecture (no target standard library needed) and fails the build if that fails.
+  - `ctutils` 0.4.9 changes the bound of `CtLookup`'s index to its new `CtIndex` trait, a
+    breaking change in a patch release. No crate of the client's graph uses it, but the exact pin
+    puts 0.4.9 in every consumer's graph: a consumer's own crate that looks up with a custom index
+    type needs `CtIndex` for it.
+  - `hpke` 0.15.3 changes only code outside the client's suites (an explicit guard and a zero nonce
+    size in the export-only AEAD, the SHAKE and TurboSHAKE one-stage KDFs, X-Wing key import).
+  - `crypto-bigint`'s fix is in `BoxedMontyParams::new`, which the suite does not use; the
+    constant-time hardening of `module-lattice` and `ml-dsa` (fixed-iteration multiplication,
+    Montgomery instead of wide Barrett products) is aimed at 32-bit RISC-V and Cortex-M3.
+  - `ml-kem` 0.3.8 and `keccak` 0.2.3 need Rust 1.89, the client's MSRV.
 - Lock file only, for the gateway's prost update (the gateway is a development dependency of
   the client's tests): `prost` and `prost-derive` 0.13.5 become 0.14.6. Neither is in the
   client's normal or build dependency graph (`client/dependency-graph.txt` is unchanged).

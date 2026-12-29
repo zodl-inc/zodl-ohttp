@@ -237,9 +237,11 @@ pub fn get_backend_semaphore(
 fn relay_id_log_key() -> &'static [u8; 32] {
     static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     KEY.get_or_init(|| {
-        use rand::RngCore;
+        use rand::TryRng as _;
         let mut key = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut key);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut key)
+            .expect("the operating system's random source failed");
         key
     })
 }

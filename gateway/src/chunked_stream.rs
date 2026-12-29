@@ -35,7 +35,7 @@ use crate::hpke::{ResponseContext, ResponseKey, Suite, N_N};
 use anyhow::{anyhow, Result};
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
-use rand::RngCore;
+use rand::TryRng as _;
 use std::time::Duration;
 
 const AAD_FINAL: &[u8] = b"final";
@@ -440,7 +440,9 @@ where
     async_stream::stream! {
         let nonce_len = ctx.suite.response_nonce_len();
         let mut response_nonce = vec![0u8; nonce_len];
-        rand::rngs::OsRng.fill_bytes(&mut response_nonce);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut response_nonce)
+            .expect("the operating system's random source failed");
         let sealer = match ChunkSealer::new(&ctx, &response_nonce) {
             Ok(s) => s,
             Err(e) => {

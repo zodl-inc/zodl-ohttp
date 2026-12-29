@@ -64,7 +64,7 @@ impl Drop for TempFile {
 /// A fresh key and its CDP key document (`{"id", "privateKey"}`, the 64-byte key pair).
 fn generated_key() -> (SigningKey, String) {
     let mut seed = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+    rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut seed).unwrap();
     let key = SigningKey::from_bytes(&seed);
     let mut pair = key.to_bytes().to_vec();
     pair.extend_from_slice(key.verifying_key().as_bytes());
