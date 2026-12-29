@@ -184,12 +184,12 @@ pub fn cache_key(network: &str, authority: &str, method: &str, path: &str, epoch
     let mut hasher = Sha256::new();
     hasher.update(path.as_bytes());
     format!(
-        "ohttp:{}:third_party:{}:{}:{}:{:x}",
+        "ohttp:{}:third_party:{}:{}:{}:{}",
         network,
         authority.to_ascii_lowercase(),
         epoch,
         method.to_ascii_uppercase(),
-        hasher.finalize()
+        hex::encode(hasher.finalize())
     )
 }
 
@@ -638,6 +638,17 @@ mod tests {
 
         // Different query strings should produce different keys
         assert_ne!(key1, key2);
+    }
+
+    /// The key is stored by every gateway that shares the cache: its bytes are pinned (the path
+    /// as the lowercase hex SHA-256 of its bytes, authority lowercased, method uppercased).
+    #[test]
+    fn test_cache_key_is_pinned() {
+        assert_eq!(
+            cache_key("mainnet", "API.example.com", "get", "/v1/data?foo=bar", 7),
+            "ohttp:mainnet:third_party:api.example.com:7:GET:\
+             f16ac2592f2b89c9ec11034dafeb133ec140a6e3577832cc603e98b0912be53f"
+        );
     }
 
     #[test]

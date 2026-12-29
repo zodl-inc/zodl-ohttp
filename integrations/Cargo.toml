@@ -20,13 +20,13 @@ toml = "1"
 # The Ed25519 key of a signed credential (JWT per request).
 ed25519-dalek = "3"
 # The double SHA-256 checksum of base58check values.
-sha2 = "0.10"
+sha2 = "0.11"
 # Key material wiped when dropped.
 zeroize = "1"
 # The wallet's signature of a coinbase session request: secp256k1 ECDSA public key recovery
 # (k256) and the HASH160 of the recovered key (RIPEMD-160 of its SHA-256).
 k256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
-ripemd = { version = "0.1", optional = true }
+ripemd = { version = "0.2", optional = true }
 
 [features]
 # One feature per provider kind beyond the generic one; the gateway builds with all of them.

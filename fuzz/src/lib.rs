@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::{CryptoRng, RngCore};
+use rand_core::Rng as _;
 use sha2::{Digest, Sha256};
 use zodl_ohttp_client::{ChunkedResponseOpener, KeyConfig, PqFloor, SuiteKeyConfig};
 use zodl_ohttp_gateway::{
@@ -99,27 +99,30 @@ pub fn key_config() -> KeyConfig {
 /// xorshift64*, so that sealed seeds and crash inputs reproduce.
 pub struct FixedRng(pub u64);
 
-impl RngCore for FixedRng {
-    fn next_u32(&mut self) -> u32 {
-        self.next_u64() as u32
+impl rand_core::TryRng for FixedRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.next_u64() as u32)
     }
 
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        Ok(self.0.wrapping_mul(0x2545_f491_4f6c_dd1d))
     }
 
-    fn fill_bytes(&mut self, dst: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
         for chunk in dst.chunks_mut(8) {
             let v = self.next_u64().to_le_bytes();
             chunk.copy_from_slice(&v[..chunk.len()]);
         }
+        Ok(())
     }
 }
 
-impl CryptoRng for FixedRng {}
+impl rand_core::TryCryptoRng for FixedRng {}
 
 /// `plaintext` sealed to the gateway's key as a chunked request, deterministically.
 pub fn seal_request(plaintext: &[u8]) -> (Vec<u8>, ChunkedResponseOpener) {

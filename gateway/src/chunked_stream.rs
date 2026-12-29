@@ -152,14 +152,14 @@ impl ChunkSealer {
             msg: plaintext,
             aad,
         };
-        let nonce = Nonce::from_slice(&chunk_nonce);
+        let nonce = Nonce::from(chunk_nonce);
         let sealed = match &self.aead_key {
             ResponseKey::Aes128(key) => Aes128Gcm::new_from_slice(key)
                 .map_err(|_| anyhow!("Invalid AEAD key"))?
-                .encrypt(nonce, payload),
+                .encrypt(&nonce, payload),
             ResponseKey::Aes256(key) => Aes256Gcm::new_from_slice(key)
                 .map_err(|_| anyhow!("Invalid AEAD key"))?
-                .encrypt(nonce, payload),
+                .encrypt(&nonce, payload),
         }
         .map_err(|_| anyhow!("AEAD seal failed"))?;
         self.counter += 1;
@@ -814,10 +814,10 @@ pub(crate) mod test_support {
         let decrypt = |nonce: &[u8], payload: Payload<'_, '_>| match &key {
             ResponseKey::Aes128(k) => Aes128Gcm::new_from_slice(k)
                 .unwrap()
-                .decrypt(Nonce::from_slice(nonce), payload),
+                .decrypt(&Nonce::try_from(nonce).unwrap(), payload),
             ResponseKey::Aes256(k) => Aes256Gcm::new_from_slice(k)
                 .unwrap()
-                .decrypt(Nonce::from_slice(nonce), payload),
+                .decrypt(&Nonce::try_from(nonce).unwrap(), payload),
         };
         let mut plaintext = Vec::new();
         let mut lengths = Vec::new();

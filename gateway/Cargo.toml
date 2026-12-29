@@ -76,9 +76,7 @@ pin-sec1 = { package = "sec1", version = "=0.8.1", default-features = false }
 pin-hybrid-array = { package = "hybrid-array", version = "=0.4.15", default-features = false }
 pin-ctutils = { package = "ctutils", version = "=0.4.8", default-features = false }
 pin-cmov = { package = "cmov", version = "=0.5.4", default-features = false }
-pin-hkdf = { package = "hkdf", version = "=0.13.0", default-features = false }
 pin-hmac = { package = "hmac", version = "=0.13.0", default-features = false }
-pin-sha2 = { package = "sha2", version = "=0.11.3", default-features = false }
 pin-digest = { package = "digest", version = "=0.11.3", default-features = false }
 pin-block-buffer = { package = "block-buffer", version = "=0.12.1", default-features = false }
 pin-crypto-common = { package = "crypto-common", version = "=0.2.2", default-features = false }
@@ -90,34 +88,24 @@ pin-ghash = { package = "ghash", version = "=0.6.0", default-features = false }
 pin-polyval = { package = "polyval", version = "=0.7.3", default-features = false }
 pin-universal-hash = { package = "universal-hash", version = "=0.6.1", default-features = false }
 pin-inout = { package = "inout", version = "=0.2.6", default-features = false }
-# The response direction of both suites (the chunked-response AEAD and its key derivation:
-# aes-gcm 0.10 and HKDF over sha2 0.10, here and below), pinned exactly like the request
-# direction (docs/pq-pins.md, table "Crates"): the crates beneath it renamed `pin-<crate>-<line>`.
-pin-aead-0-5 = { package = "aead", version = "=0.5.2", default-features = false }
-pin-block-buffer-0-10 = { package = "block-buffer", version = "=0.10.4", default-features = false }
-pin-cipher-0-4 = { package = "cipher", version = "=0.4.4", default-features = false }
-pin-crypto-common-0-1 = { package = "crypto-common", version = "=0.1.7", default-features = false }
-pin-ctr-0-9 = { package = "ctr", version = "=0.9.2", default-features = false }
-pin-digest-0-10 = { package = "digest", version = "=0.10.7", default-features = false }
-pin-generic-array-0-14 = { package = "generic-array", version = "=0.14.7", default-features = false }
-pin-hmac-0-12 = { package = "hmac", version = "=0.12.1", default-features = false }
-pin-inout-0-1 = { package = "inout", version = "=0.1.4", default-features = false }
-pin-universal-hash-0-5 = { package = "universal-hash", version = "=0.5.1", default-features = false }
+# The response direction of both suites: the chunked responses' AEAD (AES-128-GCM classic,
+# AES-256-GCM hybrid) and its key and nonce derivation (HKDF-SHA256 classic, HKDF-SHA384 hybrid),
+# on the same releases as hpke's AEAD and KDF above (docs/pq-pins.md, table "Crates"). `zeroize`:
+# the AES key schedule and the GHASH key of every response cipher, and of every HPKE receiver
+# context (the request chunks' opener), are wiped when it is dropped (hpke wipes its base nonce
+# and exporter secret itself).
 bhttp = "0.5"  # Binary HTTP for OHTTP encapsulation
-hkdf = "=0.12.4"
-sha2 = "=0.10.9"
-# The chunked responses' AEAD. `zeroize` here and on aes, ghash and polyval (features only, the
-# versions aes-gcm 0.10 resolves): the AES key schedule of every response cipher is wiped when it
-# is dropped, and so is its GHASH key on polyval 0.6's software backend (its CLMUL and PMULL
-# backends do not implement the wipe; aes-gcm 0.11's polyval 0.7, under hpke, does).
-aes-gcm = { version = "=0.10.3", features = ["zeroize"] }
-aes-zeroize = { package = "aes", version = "=0.8.4", default-features = false, features = ["zeroize"] }
-ghash-zeroize = { package = "ghash", version = "=0.5.1", default-features = false, features = ["zeroize"] }
-polyval-zeroize = { package = "polyval", version = "=0.6.2", default-features = false, features = ["zeroize"] }
-# hpke's AEAD (aes-gcm 0.11) with its `zeroize` feature: the AES key schedule and the GHASH key of
-# every HPKE receiver context (the request chunks' opener) are wiped when it is dropped (hpke
-# wipes its base nonce and exporter secret itself). Only the feature is used, not the crate.
-aes-gcm-zeroize = { package = "aes-gcm", version = "=0.11.1", default-features = false, features = ["zeroize"] }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+hkdf = { version = "=0.13.0", default-features = false }
+sha2 = "=0.11.3"
+# The hashes of `fips205` (the version 2 envelope's signer, below), an older RustCrypto line than
+# the suite's: pinned exactly like it (docs/pq-pins.md, table "Crate of the version 2 envelope's
+# signer"), renamed `pin-<crate>-<line>`; never used by name.
+pin-sha2-0-10 = { package = "sha2", version = "=0.10.9", default-features = false }
+pin-digest-0-10 = { package = "digest", version = "=0.10.7", default-features = false }
+pin-block-buffer-0-10 = { package = "block-buffer", version = "=0.10.4", default-features = false }
+pin-crypto-common-0-1 = { package = "crypto-common", version = "=0.1.7", default-features = false }
+pin-generic-array-0-14 = { package = "generic-array", version = "=0.14.7", default-features = false }
 rand = "0.8"
 bytes = "1.5"
 futures-util = "0.3"

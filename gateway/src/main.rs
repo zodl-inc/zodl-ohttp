@@ -4363,14 +4363,14 @@ mod handler_tests {
             hkdf.expand(b"key", &mut key).unwrap();
             hkdf.expand(b"nonce", &mut base_nonce).unwrap();
             let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).unwrap();
-            Box::new(move |n, p| cipher.decrypt(aes_gcm::Nonce::from_slice(n), p))
+            Box::new(move |n, p| cipher.decrypt(&aes_gcm::Nonce::try_from(n).unwrap(), p))
         } else {
             let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), secret);
             let mut key = [0u8; hpke::N_K];
             hkdf.expand(b"key", &mut key).unwrap();
             hkdf.expand(b"nonce", &mut base_nonce).unwrap();
             let cipher = aes_gcm::Aes128Gcm::new_from_slice(&key).unwrap();
-            Box::new(move |n, p| cipher.decrypt(aes_gcm::Nonce::from_slice(n), p))
+            Box::new(move |n, p| cipher.decrypt(&aes_gcm::Nonce::try_from(n).unwrap(), p))
         };
         let mut plain = Vec::new();
         let mut counter = 0u64;

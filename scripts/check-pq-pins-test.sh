@@ -17,9 +17,9 @@
 #
 # Negative fixtures for check-pq-pins.sh: the repository's own lock file passes, and each
 # changed copy of it fails: a second release on a pinned line, a wrong checksum, another release
-# of a line the table pins (sha2 0.10.8 beside 0.11.3), a pinned crate missing; the version 2
-# envelope's table is checked only with --envelope-v2, the relay weights object's only with
-# --relay-weights-v2.
+# of a line a table pins (sha2 0.10.8 beside 0.10.9, the signer's line), a pinned crate missing;
+# the version 2 envelope's table is checked only with --envelope-v2, the signer's only with
+# --signer, the relay weights object's only with --relay-weights-v2.
 #
 #   check-pq-pins-test.sh
 set -euo pipefail
@@ -54,11 +54,11 @@ grep -q "checksum = \"$zeros\"" "$dir/checksum.lock"
 expect fail "a wrong checksum" "$dir/checksum.lock"
 
 { cat "$lock"; package sha2 0.10.8 "$(printf 'b%.0s' {1..64})"; } > "$dir/sha2.lock"
-expect fail "sha2 0.10.8 beside 0.10.9 and 0.11.3" "$dir/sha2.lock"
+expect fail "sha2 0.10.8 beside 0.10.9, with the signer's table" "$dir/sha2.lock" --signer
 
 awk '/^\[\[package\]\]$/ {if (blk != "" && blk !~ /name = "sha2"\nversion = "0.10.9"/) printf "%s", blk; blk=""} {blk = blk $0 "\n"} END {if (blk !~ /name = "sha2"\nversion = "0.10.9"/) printf "%s", blk}' "$lock" > "$dir/sha2-replaced.lock"
 { cat "$dir/sha2-replaced.lock"; package sha2 0.10.8 "$(printf 'c%.0s' {1..64})"; } > "$dir/sha2-only-0108.lock"
-expect fail "sha2 0.10.8 instead of 0.10.9" "$dir/sha2-only-0108.lock"
+expect fail "sha2 0.10.8 instead of 0.10.9" "$dir/sha2-only-0108.lock" --signer
 
 grep -v '^name = "primefield"$' "$lock" > "$dir/missing.lock"
 expect fail "a pinned crate missing" "$dir/missing.lock"
@@ -73,6 +73,7 @@ expect fail "the signer's crate missing" "$dir/no-fips205.lock" --signer
 
 client_lock="$root/client/Cargo.lock"
 expect pass "the client's lock file with the version 2 relay weights object's crate" "$client_lock" --relay-weights-v2
+expect pass "the client's lock file with the signer's crates (its test dependencies)" "$client_lock" --signer
 grep -v '^name = "ml-dsa"$' "$client_lock" > "$dir/no-ml-dsa.lock"
 expect pass "a lock file without the version 2 relay weights object (a wallet build)" "$dir/no-ml-dsa.lock"
 expect fail "the version 2 relay weights object's crate missing" "$dir/no-ml-dsa.lock" --relay-weights-v2

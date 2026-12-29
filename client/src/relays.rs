@@ -1057,8 +1057,7 @@ fn held_key(relay_url: &str) -> String {
 /// still spread over the relays, though not of cryptographic quality (the choice
 /// guards nothing secret, it only spreads the load).
 fn random_draw() -> u64 {
-    use rand_core::{OsRng, TryRngCore as _};
-    OsRng.try_next_u64().unwrap_or_else(|_| fallback_draw())
+    getrandom::u64().unwrap_or_else(|_| fallback_draw())
 }
 
 /// The draw that picks the first envelope source (`OhttpConfig::order_key_sources`): random;

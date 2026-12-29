@@ -276,7 +276,7 @@ fn gateway_seals(chunks: &[&[u8]], enc: &[u8], secret: &[u8], nonce: [u8; 16]) -
         }
         let ct = cipher
             .encrypt(
-                Nonce::from_slice(&chunk_nonce),
+                &Nonce::from(chunk_nonce),
                 Payload {
                     msg: chunk,
                     aad: if last { b"final" } else { b"" },
