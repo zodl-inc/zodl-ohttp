@@ -37,7 +37,8 @@ jobs:
   fuzz:
     name: Fuzz
     runs-on: ${{ vars.LINUX_RUNNER_LONG || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 150
+    # The nightly run needs 10 min for each of the 17 targets, plus the build.
+    timeout-minutes: 240
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
