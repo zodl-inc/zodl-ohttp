@@ -10,7 +10,7 @@ COPY e2e-client ./e2e-client
 # environment (OHTTP_E2E_*_MAINNET / _TESTNET, see e2e-client/README.md).
 RUN cd e2e-client && cargo build --release --locked
 
-FROM python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+FROM python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/e2e-client/target/release/ohttp-e2e /usr/local/bin/ohttp-e2e
 USER 65534:65534
